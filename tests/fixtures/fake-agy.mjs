@@ -46,7 +46,9 @@ for await (const line of createInterface({ input: process.stdin })) {
   step(index++, 'user_input', 'DONE')
   if (content.startsWith('silent-crash')) process.exit(9)
   if (content.startsWith('stop-me')) await sleep(9000)
-  step(index++, 'tool', 'ACTIVE', { tool_name: 'fixture_tool' })
+  if (content.startsWith('wave-question')) step(index++, 'thinking', 'DONE', { text: 'synthetic private trace' })
+  const toolIndex = index++
+  step(toolIndex, 'tool', 'ACTIVE', { tool_name: 'fixture_tool' })
   if (content.startsWith('delegate')) {
     step(index++, 'tool', 'ACTIVE', { subagent_info: { subagents: [{ conversation_id: 'fixture-delegate', title: 'Проверка' }] } })
     step(index++, 'tool', 'DONE', { subagent_info: { subagents: [
@@ -61,7 +63,12 @@ for await (const line of createInterface({ input: process.stdin })) {
     if (bytes.subarray(0, 8).toString('hex') !== '89504e470d0a1a0a') process.exit(22)
     answer = 'Изображение прочитано: ' + bytes.length + ' байт'
   }
-  step(index++, 'tool', 'DONE', { tool_name: 'fixture_tool' })
+  if (content.startsWith('wave-question')) {
+    answer = '❓ Нужен ваш ответ: ' + content.split(' ')[1] + '\n\n[file](file:///workspace/notes.md)\n\n```text\nfixture output\n```'
+  }
+  const document = content.split('\n').find(text => /[a-f0-9]{64}\.txt$/.test(text))
+  if (document) answer = 'Документ прочитан: ' + readFileSync(document, 'utf8')
+  step(toolIndex, 'tool', 'DONE', { tool_name: 'fixture_tool' })
   step(index++, 'agent_response', 'ACTIVE', { text_delta: answer.slice(0, 10) })
   await sleep(content.startsWith('slow') ? 180 : 60)
   step(index++, 'agent_response', 'DONE', { text_delta: answer.slice(10), usage: { input_tokens: 300, context_limit: 1000 } })

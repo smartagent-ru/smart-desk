@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import type { Profile } from '../core/config.js'
-import { cliEnv, DriverEvents, imageData, promptText, Stdio, type JsonFrame } from './transport.js'
+import { cliEnv, DriverEvents, imageData, isImageAttachment, promptText, Stdio, type JsonFrame } from './transport.js'
 import type { Capabilities, Driver, DriverSession, NativeSession, SessionSpec, TurnInput } from './types.js'
 
 const exec = promisify(execFile)
@@ -43,7 +43,7 @@ class ClaudeSession implements DriverSession {
       messages: new Map(), tools: new Set(), seenTools: new Set() }
     this.turn = turn
     const text = promptText(input)
-    const images = await Promise.all(input.attachments.map(async file =>
+    const images = await Promise.all(input.attachments.filter(isImageAttachment).map(async file =>
       ({ type: 'image', source: { type: 'base64', ...await imageData(file.path) } })))
     if (turn.stopped || this.closed) {
       this.finish(turn)
@@ -75,8 +75,9 @@ class ClaudeSession implements DriverSession {
       turn.seenTools.add(id)
       turn.tools.add(id)
     } else turn.tools.delete(id)
-    this.output.emit({ type: 'toolStep', turnId: turn.id, action: block.name ?? 'Результат инструмента',
-      stepCount: turn.seenTools.size, activeToolCount: turn.tools.size })
+    this.output.emit({ type: 'toolStep', turnId: turn.id, action: typeof block.name === 'string' ? block.name : block.type === 'tool_use' ? 'Инструмент' : 'Результат инструмента',
+      stepCount: turn.seenTools.size, activeToolCount: turn.tools.size,
+      step: block.type === 'tool_use' ? { id, kind: 'tool_use' } : undefined })
   }
 
   private usage(turn: Turn, usage?: JsonFrame, limit: number | null = null) {
@@ -108,6 +109,10 @@ class ClaudeSession implements DriverSession {
         this.accept(turn)
         turn.text += event.delta.text
         this.output.emit({ type: 'textDelta', turnId: turn.id, text: event.delta.text })
+      } else if (event?.type === 'content_block_start' && event.content_block?.type === 'thinking') {
+        this.output.emit({ type: 'toolStep', turnId: turn.id, action: 'Анализ задачи',
+          stepCount: turn.seenTools.size, activeToolCount: turn.tools.size,
+          step: { id: `thinking:${event.index}`, kind: 'thinking' } })
       } else if (event?.type === 'content_block_start' && event.content_block?.type === 'tool_use') {
         this.accept(turn)
         this.tool(turn, event.content_block)

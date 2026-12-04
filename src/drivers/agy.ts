@@ -3,7 +3,7 @@ import { EventEmitter, on } from 'node:events'
 import { createInterface } from 'node:readline'
 import { promisify } from 'node:util'
 import { setTimeout as delay } from 'node:timers/promises'
-import { cliEnv, promptText } from './transport.js'
+import { cliEnv, isImageAttachment, promptText } from './transport.js'
 import type { Profile } from '../core/config.js'
 import type { Capabilities, Driver, DriverEvent, DriverSession, NativeSession, SessionSpec as Spec, TurnInput } from './types.js'
 
@@ -111,7 +111,7 @@ class AgySession implements DriverSession {
 
   private async write(turn: Turn) {
     const process = this.current ?? this.launch()
-    const { attachments } = turn.input
+    const attachments = turn.input.attachments.filter(isImageAttachment)
     const parts = [promptText(turn.input)]
     if (attachments.length) {
       // The public NDJSON protocol accepts text blocks. Keep bytes on disk for native file tools.
@@ -161,8 +161,13 @@ class AgySession implements DriverSession {
       if (step.state === 'ACTIVE') turn.tools.add(index)
       else turn.tools.delete(index)
     }
-    this.emit({ type: 'toolStep', action: tool || (step.step_type === 'user_input' ? 'Запрос принят' : 'Агент работает'),
-      stepCount: turn.steps.size, activeToolCount: turn.tools.size })
+    const thinking = step.step_type === 'thinking' || step.step_type === 'reasoning'
+    const action = thinking ? 'Анализ задачи' : tool || (step.step_type === 'tool' ? 'Инструмент' :
+      step.step_type === 'user_input' ? 'Запрос принят' : 'Агент работает')
+    this.emit({ type: 'toolStep', action,
+      stepCount: turn.steps.size, activeToolCount: turn.tools.size,
+      step: index !== undefined && (thinking || step.step_type === 'tool')
+        ? { id: String(index), kind: thinking ? 'thinking' : 'tool_use' } : undefined })
     if (typeof step.text_delta === 'string' && step.text_delta && step.step_type === 'agent_response') {
       turn.text += step.text_delta
       this.emit({ type: 'textDelta', text: step.text_delta })

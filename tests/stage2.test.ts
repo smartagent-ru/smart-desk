@@ -139,7 +139,8 @@ test('Claude stream-json delivers deltas and usage, resumes across processes and
   const chat = await s.create('claude')
   const first = await s.send(chat, 'first')
   await s.waitForReceipt(chat, first.ticket, 'completed')
-  assert.deepEqual(s.events(chat, 'delta').map(event => event.text), ['Claude: ', 'first'])
+  // The queue may coalesce adjacent deltas when the event loop is busy.
+  assert.equal(s.events(chat, 'delta').map(event => event.text).join(''), 'Claude: first')
   assert.equal((await s.messages(chat)).find(row => row.role === 'assistant')?.text, 'Claude: first')
   const usage = (await s.summary(chat)).usage
   assert.equal(usage?.used, 25)

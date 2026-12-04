@@ -8,12 +8,12 @@ import { loadConfig, type ImportSource } from '../src/core/config.js'
 import { importJsonl } from '../src/adapters/legacy-jsonl.js'
 import { createChat } from '../src/storage/history.js'
 import { openDb } from '../src/storage/db.js'
-import type { HistoryMessage, Receipt } from '../src/shared/protocol.js'
+import { answerPrefix, type HistoryMessage, type Receipt } from '../src/shared/protocol.js'
 import { fixture, png, scratch, until } from './helpers.mjs'
 
 const alice = { 'x-cockpit-user': 'alice' }
 const bob = { 'x-cockpit-user': 'bob' }
-type Inject = { method?: 'GET' | 'PUT' | 'POST'; url: string; headers?: Record<string, string>; payload?: string | Buffer | object }
+type Inject = { method?: 'GET' | 'PUT' | 'POST' | 'PATCH' | 'DELETE'; url: string; headers?: Record<string, string>; payload?: string | Buffer | object }
 
 async function fixtureConfig(directory: string, env: NodeJS.ProcessEnv = {}) {
   const configPath = join(directory, 'test.toml')
@@ -268,4 +268,147 @@ test('history anchors and cursor pagination, delegates and goal lifecycle', asyn
   assert.equal((await call({ method: 'POST', url: target, payload: { status: 'paused' } })).json().status, 'paused')
   await call({ method: 'POST', url: target + '/clear' })
   assert.equal((await call({ url: target })).json(), null)
+})
+
+test('Wave 1: personal folders, pin order, rename, archive, and delete', async t => {
+  const { call, config, create, db } = await setup(t)
+  const older = await create('Original')
+  const newer = await create('Recent')
+  db.prepare('UPDATE chats SET updated_at=1 WHERE id=?').run(older)
+  const route = `/api/chats/${older}`
+  const created = await call({ method: 'POST', url: '/api/folders', payload: { name: ' Project ' } })
+  assert.equal(created.statusCode, 201)
+  const folder = created.json()
+  assert.equal(folder.name, 'Project')
+  assert.deepEqual((await call({ url: '/api/folders' })).json(), [folder])
+  assert.deepEqual((await call({ url: '/api/folders', headers: bob })).json(), [])
+  assert.equal((await call({ method: 'DELETE', url: '/api/folders/' + folder.id, headers: bob })).statusCode, 404)
+  config.acl.bob = [older]
+  assert.equal((await call({ method: 'PATCH', url: route, headers: bob, payload: { title: 'Denied' } })).statusCode, 403)
+  const change = await call({ method: 'PATCH', url: route, payload: { title: 'Renamed', folder: folder.id, pinned: true } })
+  assert.equal(change.statusCode, 200)
+  assert.equal(change.json().title, 'Renamed')
+  assert.equal(change.json().folder, folder.id)
+  assert.ok(change.json().pinned_at > 0)
+  assert.deepEqual((await call({ url: '/api/chats' })).json().map(chat => chat.id), [older, newer])
+  assert.equal((await call({ method: 'DELETE', url: '/api/folders', payload: { id: folder.id } })).statusCode, 200)
+  const archived = await call({ method: 'PATCH', url: route, payload: { archived: true, pinned: false } })
+  assert.equal(archived.json().archived, true)
+  assert.equal(archived.json().folder, null)
+  assert.equal(archived.json().pinned_at, null)
+  assert.deepEqual((await call({ url: '/api/chats' })).json().map(chat => chat.id), [newer, older])
+  assert.equal((await call({ method: 'PATCH', url: route, payload: { archived: false } })).json().archived, false)
+  assert.equal((await call({ method: 'DELETE', url: route })).statusCode, 200)
+  assert.equal((await call({ url: route + '/messages' })).statusCode, 404)
+  assert.equal((await call({ method: 'POST', url: `/api/sessions/${older}/queue`, payload: { text: 'Deleted' } })).statusCode, 404)
+  assert.deepEqual((await call({ url: '/api/chats' })).json().map(chat => chat.id), [newer])
+})
+
+test('Wave 1: exact unread sequence and prefix navigation across history pages', async t => {
+  const { call, config, create, db } = await setup(t)
+  const chat = await create()
+  config.acl.bob = [chat]
+  const route = `/api/chats/${chat}`
+  const insert = db.prepare('INSERT INTO messages(id,chat_id,role,text,created_at) VALUES (?,?,?,?,?)')
+  insert.run('first', chat, 'assistant', answerPrefix + ' first', 10)
+  insert.run('inside', chat, 'assistant', 'Quoted ' + answerPrefix, 10)
+  for (let i = 0; i < 80; i++) insert.run('history-' + i, chat, 'user', 'History', 10)
+  const read = await call({ method: 'PUT', url: route + '/preferences', payload: { seen: true } })
+  assert.equal(read.json().unread_count, 0)
+  insert.run('second', chat, 'assistant', answerPrefix + ' second', 10)
+  insert.run('other', chat, 'assistant', 'Other reply', 9)
+  const [ours] = (await call({ url: '/api/chats' })).json()
+  const [theirs] = (await call({ url: '/api/chats', headers: bob })).json()
+  assert.equal(ours.unread_count, 2)
+  assert.equal(theirs.unread_count, 4)
+  assert.equal(ours.question_count, 2)
+  for (const [query, expected] of [['up', 'second'], ['up&from=second', 'first'], ['down', 'first'],
+    ['down&from=first', 'second'], ['down&from=second', null]]) {
+    assert.equal((await call({ url: route + '/questions?direction=' + query })).json().messageId, expected)
+  }
+  const { messages: around } = (await call({ url: route + '/messages?anchor=first&limit=5' })).json()
+  assert.ok(around.some(message => message.id === 'first'))
+})
+
+test('Wave 1: durable paused queue lets urgent work overtake, edit and cancel', async t => {
+  const { call, config, create, db, inputs, messages, send } = await setup(t)
+  const chat = await create()
+  const route = `/api/chats/${chat}`
+  config.acl.bob = [chat]
+  const pause = async (paused: boolean) => {
+    const response = await call({ method: 'POST', url: route + '/queue/pause', payload: { paused } })
+    assert.equal(response.statusCode, 200)
+    assert.equal(response.json().paused, paused)
+  }
+  await pause(true)
+  const mail = await call({ method: 'POST', url: `/api/sessions/${chat}/queue`,
+    payload: { text: 'normal', clientMessageId: 'mail' } })
+  const cancelled = (await send(chat, 'cancel', 'no')).json()
+  const urgent = (await send(chat, 'urgent', 'yes', { urgent: true })).json()
+  const next = (await send(chat, 'urgent next', 'next', { urgent: true })).json()
+  const queueUrl = route + '/queue'
+  const editUrl = queueUrl + '/' + urgent.ticket
+  const queue = (await call({ url: queueUrl })).json()
+  assert.equal(queue.paused, true)
+  assert.deepEqual(queue.items.map(item => item.ticket), [urgent.ticket, next.ticket, mail.json().ticket, cancelled.ticket])
+  assert.equal((await call({ method: 'PATCH', url: editUrl, headers: bob, payload: { text: 'Denied' } })).statusCode, 404)
+  assert.equal((await call({ method: 'PATCH', url: editUrl, payload: { text: 'urgent edited' } })).statusCode, 200)
+  assert.equal((await call({ method: 'DELETE', url: queueUrl + '/' + cancelled.ticket })).json().status, 'cancelled')
+  assert.equal((await send(chat, 'urgent', 'yes', { urgent: true })).json().ticket, urgent.ticket)
+  assert.equal((await send(chat, 'urgent', 'yes')).statusCode, 409)
+  assert.equal(db.prepare('SELECT count(*) AS n FROM queue_items WHERE attempt>0').get()?.n, 0)
+  await pause(false)
+  const rows = await until(async () => {
+    const rows = await messages(chat)
+    return rows.filter(row => row.receipt?.outcome === 'completed').length === 3 && rows
+  })
+  assert.equal(rows.find(row => row.id === urgent.messageId)?.text, 'urgent edited')
+  assert.deepEqual((await inputs()).map(row => row.content), ['urgent edited', 'urgent next', 'normal'])
+  assert.deepEqual((await call({ url: queueUrl })).json(), { paused: false, items: [] })
+})
+
+test('Wave 1: document attachment uses a private stored path and a downloadable name', async t => {
+  const { call, create, directory, messages, send } = await setup(t)
+  const chat = await create()
+  const bytes = Buffer.from('synthetic document')
+  const upload = (name: string, payload = bytes) => call({
+    method: 'POST', url: '/api/attachments?' + new URLSearchParams({ name }),
+    headers: { 'content-type': 'application/octet-stream' }, payload
+  })
+  assert.equal((await upload('script.exe')).statusCode, 415)
+  assert.equal((await upload('large.txt', Buffer.alloc(25 * 1024 * 1024 + 1))).statusCode, 413)
+  const boundary = await upload('limit.txt', Buffer.alloc(25 * 1024 * 1024, 65))
+  assert.equal(boundary.statusCode, 201)
+  assert.equal(boundary.json().size, 25 * 1024 * 1024)
+  const result = await upload('subfolder/Fixture.txt')
+  assert.equal(result.statusCode, 201)
+  const info = result.json()
+  assert.equal(info.name, 'Fixture.txt')
+  assert.deepEqual(await readFile(join(directory, 'attachments', info.id)), bytes)
+  assert.equal((await call({ url: '/api/attachments/' + info.id, headers: bob })).statusCode, 404)
+  const downloaded = await call({ url: '/api/attachments/' + info.id })
+  assert.equal(downloaded.headers['content-disposition'], "attachment; filename*=UTF-8''Fixture.txt")
+  assert.deepEqual(downloaded.rawPayload, bytes)
+  const queued = await send(chat, '', 'doc', { attachments: [info.id] })
+  assert.equal(queued.statusCode, 202)
+  const rows = await until(async () => {
+    const rows = await messages(chat)
+    return rows.some(row => row.text === 'Документ прочитан: synthetic document') && rows
+  })
+  assert.deepEqual(rows.find(row => row.id === queued.json().messageId)?.attachmentInfo, [info])
+})
+
+test('Wave 1: concise thinking and tool summaries survive reopening SQLite', async t => {
+  const { create, directory, messages, send } = await setup(t)
+  const chat = await create()
+  await send(chat, 'wave-question sample', 'steps')
+  const assistant = await until(async () => (await messages(chat)).find(row => row.role === 'assistant'))
+  assert.ok(assistant.text.startsWith(answerPrefix))
+  const steps = [{ kind: 'thinking', label: 'Анализ задачи' }, { kind: 'tool_use', label: 'fixture_tool' }]
+  assert.deepEqual(assistant.toolSteps, steps)
+  const reopened = openDb(directory)
+  try {
+    assert.equal(reopened.prepare('SELECT tool_steps FROM messages WHERE id=?').get(assistant.id)?.tool_steps,
+      JSON.stringify(steps))
+  } finally { reopened.close() }
 })

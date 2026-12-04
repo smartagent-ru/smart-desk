@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto'
 import Fastify, { type FastifyRequest } from 'fastify'
 import websocket from '@fastify/websocket'
 import { createReadStream } from 'node:fs'
@@ -6,8 +7,8 @@ import { dirname, extname, join, relative, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { openDb, transaction } from '../storage/db.js'
-import { Attachments, maxImageBytes } from '../storage/attachments.js'
-import { chatById, createChat, history, quoteFor, readDraft, storeDraft, type Chat } from '../storage/history.js'
+import { Attachments, maxAttachmentBytes } from '../storage/attachments.js'
+import { chatById, createChat, history, messageCounts, nextQuestion, quoteFor, readDraft, storeDraft, type Chat } from '../storage/history.js'
 import { createDrivers, modelCapabilities } from '../drivers/registry.js'
 import type { Driver } from '../drivers/types.js'
 import { HttpError } from '../core/errors.js'
@@ -16,12 +17,12 @@ import { Hub } from '../core/hub.js'
 import { Queue } from '../core/queue.js'
 import { importJsonl } from '../adapters/legacy-jsonl.js'
 import { enqueueMail, resolveSession } from '../adapters/chat-send.js'
-import type { ChatSummary, Goal } from '../shared/protocol.js'
+import type { ChatSummary, Folder, Goal } from '../shared/protocol.js'
 
 type Params = { id: string; ticket: string }
 type Query = { cursor?: string; after?: string; anchor?: string; limit?: string; sinceSeq?: string; refresh?: string }
 const publicDir = resolve(dirname(fileURLToPath(import.meta.url)), '../public')
-const imageMimes = ['image/png', 'image/jpeg', 'image/gif', 'image/webp', 'application/octet-stream']
+const uploadMimes = ['image/png', 'image/jpeg', 'image/gif', 'image/webp', 'application/octet-stream']
 
 function body(request: FastifyRequest) {
   if (!request.body || typeof request.body !== 'object' || Array.isArray(request.body)) {
@@ -33,6 +34,10 @@ function string(value: unknown, limit: number, allowEmpty = false) {
   if (typeof value !== 'string' || value.length > limit || (!allowEmpty && !value.trim())) {
     throw new HttpError(400, 'Invalid text field')
   }
+  return value
+}
+function flag(value: unknown) {
+  if (typeof value !== 'boolean') throw new HttpError(400, 'Invalid boolean field')
   return value
 }
 function integer(value: unknown, max = Number.MAX_SAFE_INTEGER) {
@@ -91,14 +96,19 @@ export async function createServer(config: Config, driver?: Driver) {
     void reply.code(status).send({ error: status === 500 ? 'Internal server error' : error.message,
       ...(error instanceof HttpError ? error.details : {}) })
   })
-  app.addContentTypeParser(imageMimes, { parseAs: 'buffer', bodyLimit: maxImageBytes }, (_req, data, done) => done(null, data))
-  const canRead = (user: string, chat: Chat | undefined): chat is Chat => Boolean(chat && allowed(config, user, chat))
+  app.addContentTypeParser(uploadMimes, { parseAs: 'buffer', bodyLimit: maxAttachmentBytes }, (_req, data, done) => done(null, data))
+  const canRead = (user: string, chat: Chat | undefined): chat is Chat => Boolean(chat && chat.deleted_at === null && allowed(config, user, chat))
   const requireChat = (request: FastifyRequest, legacy = false) => {
     const user = identity(request)
     const { id } = param(request)
     const chat = legacy ? resolveSession(db, id) : chatById(db, id)
     if (!canRead(user, chat)) throw new HttpError(404, 'Chat not found')
     return { user, chat }
+  }
+  const ownChat = (request: FastifyRequest) => {
+    const { chat, user } = requireChat(request)
+    if (chat.owner !== user) throw new HttpError(403, 'Chat owner required')
+    return { chat, user }
   }
   const getGoal = (id: string) => queue.goalSnapshot(id)
   const chatCapabilities = (chat: Chat) => {
@@ -109,7 +119,8 @@ export async function createServer(config: Config, driver?: Driver) {
     const profile = config.profiles[chat.profile_id]
     const latest = db.prepare(`SELECT text,role,created_at FROM messages WHERE chat_id=?
       ORDER BY created_at DESC,row_id DESC LIMIT 1`).get(chat.id)
-    const prefs = db.prepare('SELECT seen_at,pinned FROM user_chats WHERE user_id=? AND chat_id=?').get(user, chat.id)
+    const prefs = db.prepare('SELECT last_read_seq,pinned FROM user_chats WHERE user_id=? AND chat_id=?').get(user, chat.id)
+    const counts = messageCounts(db, chat.id, Number(prefs?.last_read_seq ?? 0))
     const usage = db.prepare(`SELECT used,context_limit AS "limit",updated_at AS updatedAt FROM chat_usage WHERE chat_id=?`)
       .get(chat.id) as ChatSummary['usage'] | undefined
     const machine = db.prepare('SELECT model FROM session_segments WHERE chat_id=? AND writable=1 ORDER BY id DESC LIMIT 1').get(chat.id)
@@ -118,8 +129,9 @@ export async function createServer(config: Config, driver?: Driver) {
     return { id: chat.id, title: chat.title, profileId: chat.profile_id, profileLabel: profile?.label ?? chat.profile_id,
       model: chat.selected_model ?? profile?.model ?? null, actualModel: typeof machine?.model === 'string' ? machine.model : null, effort: chat.effort ?? profile?.effort ?? null, updatedAt: chat.updated_at,
       preview: String(latest?.text ?? '').slice(0, 240), progress, usage: usage ?? null,
-      activeGoal: getGoal(chat.id)?.status === 'active', pinned: Boolean(prefs?.pinned),
-      unread: latest?.role === 'assistant' && Number(latest.created_at) > Number(prefs?.seen_at ?? 0),
+      activeGoal: getGoal(chat.id)?.status === 'active', pinned: Boolean(chat.pinned_at || prefs?.pinned),
+      folder: chat.owner === user ? chat.folder : null, owner: chat.owner === user, archived: Boolean(chat.archived),
+      pinned_at: chat.pinned_at, unread: counts.unread_count > 0, ...counts,
       sleeping: processState === 'asleep', processState, driver: profile?.driver ?? 'agy', approvals: queue.approvals(chat.id),
       canPauseGoal: chatCapabilities(chat)?.goalPause ?? !chatCapabilities(chat)?.nativeGoal,
       images: chatCapabilities(chat)?.images ?? false }
@@ -139,7 +151,7 @@ export async function createServer(config: Config, driver?: Driver) {
   }))
   app.get('/api/chats', async request => {
     const user = identity(request)
-    return (db.prepare('SELECT * FROM chats ORDER BY updated_at DESC,id').all() as Chat[])
+    return (db.prepare('SELECT * FROM chats WHERE deleted_at IS NULL ORDER BY updated_at DESC,id').all() as Chat[])
       .filter(chat => canRead(user, chat)).map(chat => summary(chat, user))
       .sort((a, b) => Number(b.pinned) - Number(a.pinned))
   })
@@ -156,6 +168,54 @@ export async function createServer(config: Config, driver?: Driver) {
     })
     hub.notify()
     return reply.code(201).send(summary(chat, user))
+  })
+  app.get('/api/folders', async request => db.prepare('SELECT id,name FROM folders WHERE owner=? ORDER BY name,id')
+    .all(identity(request)) as Folder[])
+  app.post('/api/folders', async (request, reply) => {
+    const user = identity(request)
+    const name = string(body(request).name, 100).trim()
+    const folder = { id: randomUUID(), name }
+    const result = db.prepare('INSERT INTO folders(id,owner,name) VALUES (?,?,?) ON CONFLICT(owner,name) DO NOTHING')
+      .run(folder.id, user, name)
+    if (!result.changes) throw new HttpError(409, 'Folder already exists')
+    return reply.code(201).send(folder)
+  })
+  const deleteFolder = (user: string, id: string) => {
+    transaction(db, () => {
+      const chats = db.prepare('SELECT id FROM chats WHERE folder=? AND owner=?').all(id, user)
+      if (!db.prepare('DELETE FROM folders WHERE id=? AND owner=?').run(id, user).changes) {
+        throw new HttpError(404, 'Folder not found')
+      }
+      for (const chat of chats) hub.append(String(chat.id), 'chat', {}, user)
+    })
+    hub.notify()
+    return { deleted: true }
+  }
+  app.delete('/api/folders/:id', async request => deleteFolder(identity(request), param(request).id))
+  app.delete('/api/folders', async request => deleteFolder(identity(request), string(body(request).id, 100)))
+  app.patch('/api/chats/:id', async request => {
+    const { chat, user } = ownChat(request)
+    const data = body(request)
+    const title = data.title === undefined ? chat.title : string(data.title, 160).trim()
+    const folder = data.folder === undefined ? chat.folder : data.folder === null ? null : string(data.folder, 100)
+    if (folder && !db.prepare('SELECT 1 FROM folders WHERE id=? AND owner=?').get(folder, user)) {
+      throw new HttpError(404, 'Folder not found')
+    }
+    const pinnedAt = data.pinned === undefined ? chat.pinned_at : flag(data.pinned) ? chat.pinned_at ?? Date.now() : null
+    const archived = data.archived === undefined ? chat.archived : Number(flag(data.archived))
+    transaction(db, () => {
+      db.prepare('UPDATE chats SET title=?,folder=?,pinned_at=?,archived=? WHERE id=?')
+        .run(title, folder, pinnedAt, archived, chat.id)
+      if (data.pinned !== undefined) db.prepare('UPDATE user_chats SET pinned=0 WHERE chat_id=? AND user_id=?').run(chat.id, user)
+      hub.append(chat.id, 'chat', {})
+    })
+    hub.notify()
+    return summary(chatById(db, chat.id)!, user)
+  })
+  app.delete('/api/chats/:id', async request => {
+    const { chat } = ownChat(request)
+    queue.deleteChat(chat.id)
+    return { deleted: true }
   })
   app.put('/api/chats/:id/profile', async request => {
     const { chat, user } = requireChat(request)
@@ -180,13 +240,42 @@ export async function createServer(config: Config, driver?: Driver) {
   app.put('/api/chats/:id/preferences', async request => {
     const { chat, user } = requireChat(request)
     const data = body(request)
-    const old = db.prepare('SELECT pinned,seen_at FROM user_chats WHERE user_id=? AND chat_id=?').get(user, chat.id)
-    const latest = db.prepare('SELECT max(created_at) AS at FROM messages WHERE chat_id=?').get(chat.id)
-    const seen = data.seen === true ? Number(latest?.at ?? 0) : Number(old?.seen_at ?? 0)
-    const pinned = typeof data.pinned === 'boolean' ? Number(data.pinned) : Number(old?.pinned ?? 0)
-    db.prepare(`INSERT INTO user_chats VALUES (?,?,?,?) ON CONFLICT(user_id,chat_id) DO UPDATE SET
-      pinned=excluded.pinned,seen_at=excluded.seen_at`).run(user, chat.id, seen, pinned)
+    transaction(db, () => {
+      const old = db.prepare('SELECT pinned,seen_at,last_read_seq FROM user_chats WHERE user_id=? AND chat_id=?').get(user, chat.id)
+      const latest = data.seen === true && db.prepare('SELECT max(row_id) AS seq FROM messages WHERE chat_id=?').get(chat.id)
+      const seen = latest ? Date.now() : Number(old?.seen_at ?? 0)
+      const seq = latest ? Number(latest.seq ?? 0) : Number(old?.last_read_seq ?? 0)
+      const pinned = typeof data.pinned === 'boolean' ? Number(data.pinned) : Number(old?.pinned ?? 0)
+      db.prepare(`INSERT INTO user_chats(user_id,chat_id,seen_at,pinned,last_read_seq) VALUES (?,?,?,?,?)
+        ON CONFLICT(user_id,chat_id) DO UPDATE SET pinned=excluded.pinned,seen_at=excluded.seen_at,
+        last_read_seq=excluded.last_read_seq`).run(user, chat.id, seen, pinned, seq)
+      hub.append(chat.id, 'chat', {}, user)
+    })
+    hub.notify()
     return summary(chat, user)
+  })
+  app.get('/api/chats/:id/questions', async request => {
+    const { chat } = requireChat(request)
+    const { direction, from } = request.query as { direction?: string; from?: string }
+    if (direction !== 'up' && direction !== 'down') throw new HttpError(400, 'Invalid direction')
+    return nextQuestion(db, chat.id, direction, from === undefined ? undefined : string(from, 200))
+  })
+  app.get('/api/chats/:id/queue', async request => {
+    const { chat, user } = requireChat(request)
+    return queue.snapshot(chat.id, user)
+  })
+  app.post('/api/chats/:id/queue/pause', async request => {
+    const { chat, user } = requireChat(request)
+    queue.pause(chat.id, flag(body(request).paused))
+    return queue.snapshot(chat.id, user)
+  })
+  app.patch('/api/chats/:id/queue/:ticket', async request => {
+    const { chat, user } = requireChat(request)
+    return queue.updateWaiting(chat.id, user, param(request).ticket, string(body(request).text, 100_000, true))
+  })
+  app.delete('/api/chats/:id/queue/:ticket', async request => {
+    const { chat, user } = requireChat(request)
+    return queue.updateWaiting(chat.id, user, param(request).ticket)
   })
   app.get('/api/chats/:id/messages', async request => {
     const { chat } = requireChat(request)
@@ -201,6 +290,7 @@ export async function createServer(config: Config, driver?: Driver) {
     const receipt = queue.enqueue(chat.id, user, { text: string(data.text ?? '', 100_000, true),
       clientMessageId: string(data.clientMessageId, 200), attachments: attachments(data.attachments),
       quote: quoteId ? quoteFor(db, chat.id, string(quoteId, 200)) : null,
+      urgent: data.urgent === undefined ? false : flag(data.urgent),
       draftRevision: data.draftRevision === undefined ? undefined : integer(data.draftRevision) })
     return reply.code(202).send(receipt)
   })
@@ -236,13 +326,22 @@ export async function createServer(config: Config, driver?: Driver) {
     hub.notify()
     return result
   })
-  app.post('/api/attachments', { bodyLimit: maxImageBytes }, async (request, reply) => {
-    if (!Buffer.isBuffer(request.body)) throw new HttpError(415, 'Send raw image bytes')
-    return reply.code(201).send(await files.put(identity(request), request.body))
+  app.post('/api/attachments', { bodyLimit: maxAttachmentBytes }, async (request, reply) => {
+    if (!Buffer.isBuffer(request.body)) throw new HttpError(415, 'Send raw attachment bytes')
+    const { name } = request.query as { name?: string }
+    return reply.code(201).send(await files.put(identity(request), request.body, name === undefined ? undefined : string(name, 512)))
+  })
+  app.get('/api/attachments/:id/info', async request => {
+    const user = identity(request)
+    return files.info(user, param(request).id, chat => allowed(config, user, chat))
   })
   app.get('/api/attachments/:id', async (request, reply) => {
     const user = identity(request)
     const file = await files.get(user, param(request).id, chat => allowed(config, user, chat))
+    if (file.name) {
+      const name = encodeURIComponent(file.name).replace(/['()*]/g, char => `%${char.charCodeAt(0).toString(16)}`)
+      void reply.header('Content-Disposition', `attachment; filename*=UTF-8''${name}`)
+    }
     return reply.type(file.mime).header('Content-Length', file.size).header('Cache-Control', 'private, no-store')
       .header('X-Content-Type-Options', 'nosniff').send(file.stream)
   })
@@ -287,7 +386,10 @@ export async function createServer(config: Config, driver?: Driver) {
     const user = identity(request)
     const value = query(request).sinceSeq
     const since = value === undefined ? undefined : Number(value)
-    hub.subscribe(socket, user, id => canRead(user, chatById(db, id)),
+    hub.subscribe(socket, user, (id, type) => {
+      const chat = chatById(db, id)
+      return type === 'chat_deleted' ? Boolean(chat && allowed(config, user, chat)) : canRead(user, chat)
+    },
       since !== undefined && Number.isSafeInteger(since) && since >= 0 ? since : undefined)
   })
   const types: Record<string, string> = { '.js': 'text/javascript', '.css': 'text/css', '.html': 'text/html',

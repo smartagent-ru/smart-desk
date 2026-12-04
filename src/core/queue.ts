@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto'
 import type { ApprovalDecision, Driver, DriverEvent, DriverSession, GoalAction } from '../drivers/types.js'
-import type { Account, Approval, Goal, Progress, Quote, Receipt, TurnOutcome } from '../shared/protocol.js'
+import type { Account, Approval, Goal, Progress, Quote, Receipt, QueueView, ToolStep, TurnOutcome } from '../shared/protocol.js'
 import type { Attachments } from '../storage/attachments.js'
 import { transaction, type Db } from '../storage/db.js'
 import { attachmentIds, chatById, messageById, readDraft, receipt, storeDraft, type QueueRow } from '../storage/history.js'
@@ -12,11 +12,12 @@ import type { Hub } from './hub.js'
 
 export type Enqueue = {
   text: string; clientMessageId: string; attachments: string[]; quote: Quote | null; draftRevision?: number
+  urgent?: boolean
   metadata?: { sender?: string; replyAddress?: string }
 }
 type Segment = { id: number; native_id: string | null; driver: DriverName; profile_id: string
   selected_model: string | null; carry_text: string | null; carry_sent: number }
-type Active = { row: QueueRow; segment: Segment; stopped: boolean; wait: AbortController; done: (end: End) => void; progress: Progress }
+type Active = { row: QueueRow; segment: Segment; stopped: boolean; wait: AbortController; done: (end: End) => void; progress: Progress; steps: Map<string, ToolStep> }
 type End = { outcome: Exclude<TurnOutcome, 'pending'>; text: string; safeToRetry: boolean }
 type ChatWorker = { running?: Promise<void>; session?: DriverSession; active?: Active; generation: number;
   sleep: Sleep; closing?: Promise<void>; opening?: Promise<DriverSession>; stream?: Promise<void>
@@ -39,8 +40,10 @@ export class Queue {
   }
 
   enqueue(chatId: string, user: string, input: Enqueue): Receipt {
-    const { clientMessageId, text, quote, attachments, draftRevision, metadata } = input
-    const hash = createHash('sha256').update(JSON.stringify([text, quote, attachments, metadata])).digest('hex')
+    const { clientMessageId, text, quote, attachments, draftRevision, metadata, urgent = false } = input
+    // Keep idempotency keys issued before priority was added valid.
+    const fields = [text, quote, attachments, metadata]
+    const hash = createHash('sha256').update(JSON.stringify(urgent ? [...fields, true] : fields)).digest('hex')
     const result = transaction(this.db, () => {
       const known = this.db.prepare('SELECT * FROM queue_items WHERE chat_id=? AND author=? AND client_id=?')
         .get(chatId, user, clientMessageId) as QueueRow | undefined
@@ -48,7 +51,7 @@ export class Queue {
         if (known.input_hash !== hash) throw new HttpError(409, 'clientMessageId already has different content')
         return receipt(known)
       }
-      if (!text.trim() && !attachments.length) throw new HttpError(400, 'Message or image required')
+      if (!text.trim() && !attachments.length) throw new HttpError(400, 'Message or attachment required')
       for (const id of attachments) {
         if (!this.files.owns(user, id)) throw new HttpError(404, 'Attachment not found')
       }
@@ -59,8 +62,9 @@ export class Queue {
         VALUES (?,?,?,'user',?,?,?,?)`).run(messageId, chatId, user, text, quote?.messageId ?? null, quote?.text ?? null, now)
       const link = this.db.prepare('INSERT INTO message_attachments VALUES (?,?,?)')
       attachments.forEach((id, index) => link.run(messageId, id, index))
-      this.db.prepare(`INSERT INTO queue_items(ticket,chat_id,author,client_id,message_id,input_hash,metadata,status)
-        VALUES (?,?,?,?,?,?,?,'queued')`).run(ticket, chatId, user, clientMessageId, messageId, hash, metadata ? JSON.stringify(metadata) : null)
+      this.db.prepare(`INSERT INTO queue_items(ticket,chat_id,author,client_id,message_id,input_hash,metadata,status,urgent)
+        VALUES (?,?,?,?,?,?,?,'queued',?)`).run(ticket, chatId, user, clientMessageId, messageId, hash,
+          metadata ? JSON.stringify(metadata) : null, Number(urgent))
       this.db.prepare('UPDATE chats SET updated_at=? WHERE id=?').run(now, chatId)
       this.hub.append(chatId, 'message', messageById(this.db, messageId))
       if (draftRevision !== undefined && readDraft(this.db, user, chatId).revision === draftRevision) {
@@ -72,6 +76,57 @@ export class Queue {
     this.hub.notify()
     this.kick(chatId)
     return result
+  }
+
+  snapshot(chatId: string, user: string): QueueView {
+    return { paused: Boolean(chatById(this.db, chatId)?.queue_paused), items: this.db.prepare(`
+      SELECT q.ticket,m.text,q.urgent,q.author=? AS editable,
+        EXISTS(SELECT 1 FROM message_attachments WHERE message_id=m.id) AS hasAttachments
+      FROM queue_items q JOIN messages m ON m.id=q.message_id
+      WHERE q.chat_id=? AND q.status='queued' ORDER BY q.urgent DESC,q.position`).all(user, chatId)
+      .map(row => ({ ticket: String(row.ticket), text: String(row.text), urgent: Boolean(row.urgent),
+        editable: Boolean(row.editable), hasAttachments: Boolean(row.hasAttachments) })) }
+  }
+
+  pause(chatId: string, paused: boolean) {
+    transaction(this.db, () => {
+      this.db.prepare('UPDATE chats SET queue_paused=? WHERE id=?').run(Number(paused), chatId)
+      this.hub.append(chatId, 'queue', {})
+    })
+    this.hub.notify()
+    if (!paused) this.kick(chatId)
+  }
+
+  updateWaiting(chatId: string, user: string, ticket: string, text?: string) {
+    const result = transaction(this.db, () => {
+      const row = this.get(ticket)
+      if (!row || row.chat_id !== chatId || row.author !== user) throw new HttpError(404, 'Ticket not found')
+      if (text === undefined && row.status === 'cancelled') return receipt(row)
+      if (row.status !== 'queued') throw new HttpError(409, 'Ticket is no longer waiting')
+      if (text === undefined) {
+        this.db.prepare("UPDATE queue_items SET status='cancelled',outcome='interrupted',finished_at=? WHERE ticket=?")
+          .run(Date.now(), ticket)
+        this.publish(this.get(ticket))
+      } else {
+        if (!text.trim() && !attachmentIds(this.db, row.message_id).length) throw new HttpError(400, 'Message or attachment required')
+        this.db.prepare('UPDATE messages SET text=? WHERE id=?').run(text, row.message_id)
+        this.hub.append(chatId, 'message_updated', messageById(this.db, row.message_id))
+      }
+      return receipt(this.get(ticket))
+    })
+    this.hub.notify()
+    return result
+  }
+
+  deleteChat(chatId: string) {
+    transaction(this.db, () => {
+      const now = Date.now()
+      this.db.prepare("UPDATE queue_items SET status='cancelled',outcome='interrupted',finished_at=? WHERE chat_id=? AND status='queued'")
+        .run(now, chatId)
+      this.db.prepare('UPDATE chats SET deleted_at=?,folder=NULL WHERE id=?').run(now, chatId)
+      this.hub.append(chatId, 'chat_deleted', {})
+    })
+    this.hub.notify()
   }
 
   recover() {
@@ -230,7 +285,7 @@ export class Queue {
 
   private watch(chatId: string, worker: ChatWorker) {
     worker.sleep.watch(() => !this.stopping && !worker.running && !worker.controls && !worker.active &&
-      !worker.approvals.size && !worker.background && !worker.dependent.size && !this.hasWork(chatId),
+      !worker.approvals.size && !worker.background && !worker.dependent.size && (!this.canDispatch(chatId) || !this.hasWork(chatId)),
     () => { void this.closeSession(chatId, worker) })
     this.cleanWorker(chatId, worker)
   }
@@ -241,7 +296,7 @@ export class Queue {
   }
 
   private kick(chatId: string) {
-    if (this.stopping) return
+    if (this.stopping || !this.canDispatch(chatId)) return
     const worker = this.worker(chatId)
     if (worker.running || !this.hasWork(chatId)) { this.cleanWorker(chatId, worker); return }
     worker.sleep.activity()
@@ -305,10 +360,16 @@ export class Queue {
     return worker.opening
   }
 
+  private canDispatch(chatId: string) {
+    const chat = chatById(this.db, chatId)
+    return chat && !chat.queue_paused && chat.deleted_at === null
+  }
+
   private claim(chatId: string) {
     return transaction(this.db, () => {
+      if (!this.canDispatch(chatId)) return
       const row = this.db.prepare(`SELECT ticket FROM queue_items WHERE chat_id=? AND status='queued'
-        ORDER BY position LIMIT 1`).get(chatId)
+        ORDER BY urgent DESC,position LIMIT 1`).get(chatId)
       if (!row) return
       const ticket = String(row.ticket)
       this.db.prepare(`UPDATE queue_items SET status='dispatching',attempt=attempt+1,started_at=?
@@ -333,7 +394,7 @@ export class Queue {
       this.db.prepare('UPDATE messages SET segment_id=? WHERE id=?').run(segment.id, row.message_id)
       let done!: Active['done']
       const completed = new Promise<End>(resolve => { done = resolve })
-      const active: Active = { row, segment, stopped: false, wait: new AbortController(), done, progress }
+      const active: Active = { row, segment, stopped: false, wait: new AbortController(), done, progress, steps: new Map() }
       worker.active = active
       this.hub.append(chatId, 'progress', progress)
       this.hub.notify()
@@ -358,14 +419,16 @@ export class Queue {
       const end = await completed
       clearTimeout(worker.flush)
       worker.flush = undefined
+      const trailingDelta = worker.delta
       worker.delta = ''
       worker.active = undefined
       transaction(this.db, () => {
+        if (trailingDelta) this.hub.append(chatId, 'delta', { ticket: row.ticket, text: trailingDelta })
         const item = this.get(row.ticket)
         const status = item.status === 'delivered' ? 'delivered' : 'uncertain'
         this.db.prepare('UPDATE queue_items SET status=?,outcome=?,finished_at=?,retry_safe=? WHERE ticket=?')
           .run(status, end.outcome, Date.now(), Number(end.safeToRetry), row.ticket)
-        if (end.text) this.saveAnswer(chatId, segment.id, end.text)
+        if (end.text || active.steps.size) this.saveAnswer(chatId, segment.id, end.text, [...active.steps.values()])
         this.publish(this.get(row.ticket))
         this.hub.append(chatId, 'progress', null)
       })
@@ -467,17 +530,20 @@ export class Queue {
         this.hub.notify()
       }, 45)
     } else if (event.type === 'toolStep') {
+      if (event.step && (active.steps.size < 100 || active.steps.has(event.step.id))) {
+        active.steps.set(event.step.id, { kind: event.step.kind, label: event.action.slice(0, 160) })
+      }
       Object.assign(active.progress, { action: event.action, stepCount: event.stepCount, activeToolCount: event.activeToolCount })
       this.hub.append(chatId, 'progress', active.progress)
     } else if (event.type === 'turnEnd') active.done(event)
     this.hub.notify()
   }
 
-  private saveAnswer(chatId: string, segmentId: number, text: string) {
+  private saveAnswer(chatId: string, segmentId: number, text: string, steps: ToolStep[] = []) {
     const id = randomUUID()
     const now = Date.now()
-    this.db.prepare(`INSERT INTO messages(id,chat_id,segment_id,role,text,created_at)
-      VALUES (?,?,?,'assistant',?,?)`).run(id, chatId, segmentId, text, now)
+    this.db.prepare(`INSERT INTO messages(id,chat_id,segment_id,role,text,created_at,tool_steps)
+      VALUES (?,?,?,'assistant',?,?,?)`).run(id, chatId, segmentId, text, now, JSON.stringify(steps))
     this.db.prepare('UPDATE chats SET updated_at=? WHERE id=?').run(now, chatId)
     this.hub.append(chatId, 'message', messageById(this.db, id))
   }

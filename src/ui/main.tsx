@@ -1,15 +1,20 @@
-import { Fragment, render } from 'preact'
+import { Fragment, render, type JSX } from 'preact'
 import { useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks'
-import type { Approval, ChatSummary, Delegate, Draft, Goal, HistoryMessage, LiveEvent, ProcessState, Progress, Receipt, Usage } from '../shared/protocol'
+import type { Approval, AttachmentInfo, ChatSummary, Delegate, Draft, Folder, Goal, HistoryMessage, LiveEvent, ProcessState, Progress, QueueView, Receipt, Usage } from '../shared/protocol'
 import { api, ApiError, imageUrl, type Page, type Profile } from './api'
-import { date, duration, Icon, Message, ProgressBar, time } from './components'
+import { date, duration, fileLabel, Icon, isImageId, Message, ProgressBar, time } from './components'
 import { Drafts, emptyDraft } from './drafts'
+import { ChatControls, FolderControls, Modal, WaitingQueue } from './wave-controls'
 import './styles.css'
 
 type Theme = 'auto' | 'light' | 'dark'
 type Tab = 'delegates' | 'goal' | 'session'
 type Filter = 'all' | 'running' | 'unread' | 'asleep'
 type View = { page: Page; scroll: number }
+const documents = '.txt,.md,.json,.log,.csv,.pdf,.yaml,.yml,.xml'
+const images = 'image/png,image/jpeg,image/gif,image/webp'
+const clampWidth = (width: number) => Math.round(Math.max(220, Math.min(480, width)))
+const linkedChat = () => new URL(location.href).searchParams.get('chat')
 const emptyPage: Page = { messages: [], cursor: null, nextCursor: null }
 const themes: [Theme, string][] = [['auto', 'Авто'], ['light', 'Светлая'], ['dark', 'Тёмная']]
 const tabs: [Tab, string][] = [['delegates', 'Делегаты'], ['goal', 'Цель'], ['session', 'Сеанс']]
@@ -32,7 +37,8 @@ function merge(first: HistoryMessage[], second: HistoryMessage[]) {
 function App() {
   const [chats, setChats] = useState<ChatSummary[]>([])
   const [profiles, setProfiles] = useState<Profile[]>([])
-  const [id, setId] = useState(() => sessionStorage.getItem('cockpit.chat') ?? '')
+  const initialChat = useRef(linkedChat() ?? sessionStorage.getItem('cockpit.chat'))
+  const [id, setId] = useState('')
   const selected = useRef(id)
   const [page, setPage] = useState<Page>(emptyPage)
   const historyCache = useRef(new Map<string, View>())
@@ -41,6 +47,23 @@ function App() {
   const [offline, setOffline] = useState(false)
   const [search, setSearch] = useState('')
   const [filter, setFilter] = useState<Filter>('all')
+  const [folders, setFolders] = useState<Folder[]>([])
+  const [folder, setFolder] = useState('')
+  const [collapsed, setCollapsed] = useState(() => localStorage.getItem('cockpit.sidebarCollapsed') === 'true')
+  const [sidebarWidth, setSidebarWidth] = useState(() => {
+    const saved = Number(localStorage.getItem('cockpit.sidebarWidth'))
+    return saved ? clampWidth(saved) : null
+  })
+  const drag = useRef<{ x: number; width: number }>()
+  const [waveDialog, setWaveDialog] = useState<'chat' | 'folders' | 'editor' | 'settings' | null>(null)
+  const [enterSends, setEnterSends] = useState(() => localStorage.getItem('cockpit.enterSends') === 'true')
+  const [urgent, setUrgent] = useState(false)
+  const [queue, setQueue] = useState<{ chatId: string; value: QueueView }>()
+  const queueRequest = useRef(0)
+  const [awayFromBottom, setAwayFromBottom] = useState(false)
+  const [questionAnchor, setQuestionAnchor] = useState<string>()
+  const [attachmentInfo, setAttachmentInfo] = useState<Record<string, AttachmentInfo>>({})
+  const uploading = useRef(false)
   const [drawer, setDrawer] = useState(false)
   const [panel, setPanel] = useState<Tab | null>(null)
   const [carryContext, setCarryContext] = useState(false)
@@ -56,7 +79,7 @@ function App() {
   const [delta, setDelta] = useState('')
   const [now, setNow] = useState(Date.now)
   const [sending, setSending] = useState(false)
-  const [filePreview, setFilePreview] = useState<{ chatId: string; url: string; name: string } | null>(null)
+  const [filePreview, setFilePreview] = useState<{ chatId: string; url: string | null; name: string } | null>(null)
   const [title, setTitle] = useState('')
   const [newProfile, setNewProfile] = useState('default')
   const [draftVersion, setDraftVersion] = useState(0)
@@ -107,8 +130,23 @@ function App() {
   async function refreshList() {
     const all = await api.chats()
     setChats(all)
-    if (!all.some(entry => entry.id === selected.current)) select(all[0]?.id ?? '')
+    if (!all.some(entry => entry.id === selected.current)) {
+      const match = all.find(entry => entry.id === initialChat.current)
+      select(match?.id ?? all.find(entry => !entry.archived)?.id ?? all[0]?.id ?? '', false)
+    }
+    initialChat.current = null
     return all
+  }
+  async function refreshFolders() {
+    const all = await api.folders()
+    setFolders(all)
+    setFolder(current => current === 'archive' || current === 'unfiled' || all.some(entry => entry.id === current) ? current : '')
+  }
+  async function refreshQueue(chatId: string) {
+    if (selected.current !== chatId) return
+    const request = ++queueRequest.current
+    const value = await api.queue(chatId)
+    if (selected.current === chatId && request === queueRequest.current) setQueue({ chatId, value })
   }
   const listTimer = useRef<number>()
   function scheduleList() {
@@ -121,8 +159,14 @@ function App() {
   function patchChat(chatId: string, patch: Partial<ChatSummary>) {
     setChats(all => all.map(entry => entry.id === chatId ? { ...entry, ...patch } : entry))
   }
-  function select(chatId: string) {
-    if (selected.current !== chatId && selected.current) {
+  function select(chatId: string, rememberPrevious = true) {
+    if (selected.current !== chatId && linkedChat() !== chatId) {
+      const url = new URL(location.href)
+      url.searchParams.delete('chat')
+      url.hash = ''
+      if (linkedChat() || location.hash) history.replaceState(null, '', url)
+    }
+    if (rememberPrevious && selected.current !== chatId && selected.current) {
       historyCache.current.set(selected.current, { page: pageRef.current, scroll: feed.current?.scrollTop ?? 0 })
       if (historyCache.current.size > 12) historyCache.current.delete(historyCache.current.keys().next().value!)
       void book.save(selected.current).catch(report)
@@ -166,20 +210,27 @@ function App() {
     setGoalText('')
     setDelegates([])
     setDelta('')
+    setUrgent(false)
+    setAwayFromBottom(false)
+    setQuestionAnchor(undefined)
     historyRequest.current?.abort()
-    if (!id) { usePage(emptyPage); setLoading(false); return }
+    if (!id) { usePage(emptyPage); return }
     const controller = new AbortController()
     historyRequest.current = controller
     const cached = historyCache.current.get(id)
     usePage(cached?.page ?? emptyPage)
     setLoading(!cached)
     if (cached) adjustScroll(element => { element.scrollTop = cached.scroll })
-    void loadLatest(id, controller.signal, Boolean(cached)).catch(report).finally(() => {
+    void loadLatest(id, controller.signal, Boolean(cached)).then(() => {
+      if (!controller.signal.aborted && linkedChat() === id && location.hash.startsWith('#msg-')) {
+        return jump(decodeURIComponent(location.hash.slice(5)))
+      }
+    }).catch(report).finally(() => {
       if (!controller.signal.aborted) setLoading(false)
     })
     void book.load(id).catch(report)
     void details(id).catch(report)
-    void api.prefs(id, { seen: true }).then(value => patchChat(id, { unread: value.unread })).catch(report)
+    void refreshQueue(id).catch(report)
     return () => controller.abort()
   }, [id])
   useEffect(() => {
@@ -194,14 +245,21 @@ function App() {
       box.style.height = 'auto'
       box.style.height = `${Math.min(box.scrollHeight, 140)}px`
     }
-  }, [draft.text])
+  }, [draft.text, sidebarWidth, collapsed])
+  const missingFiles = draft.attachments.filter(file => !isImageId(file) && !attachmentInfo[file]).join(',')
+  useEffect(() => {
+    if (!missingFiles) return
+    for (const file of missingFiles.split(',')) {
+      void api.attachmentInfo(file).then(info => setAttachmentInfo(all => ({ ...all, [file]: info }))).catch(report)
+    }
+  }, [missingFiles])
   useEffect(() => {
     const url = filePreview?.url
     return () => { if (url) URL.revokeObjectURL(url) }
   }, [filePreview?.url])
   useLayoutEffect(() => {
     function close(event: KeyboardEvent) {
-      if (event.key !== 'Escape') return
+      if (event.key !== 'Escape' || document.querySelector('.wave-dialog[open]')) return
       if (image) setImage(null)
       else if (dialog) setDialog(null)
       else if (context) setContext(false)
@@ -240,11 +298,21 @@ function App() {
       const message = frame.payload as HistoryMessage
       if (active) {
         append(message)
-        if (message.role === 'assistant' && nearEnd()) void api.prefs(frame.chatId, { seen: true }).catch(report)
+        if (message.role === 'user') void refreshQueue(frame.chatId).catch(report)
       }
       scheduleList()
+    } else if (frame.type === 'message_updated') {
+      const message = frame.payload as HistoryMessage
+      if (active && pageRef.current.messages.some(known => known.id === message.id)) {
+        usePage({ ...pageRef.current, messages: merge(pageRef.current.messages, [message]) })
+      }
+      scheduleList()
+      if (active) void refreshQueue(frame.chatId).catch(report)
+    } else if (frame.type === 'queue' && active) {
+      void refreshQueue(frame.chatId).catch(report)
     } else if (frame.type === 'receipt' && active) {
       const receipt = frame.payload as Receipt
+      void refreshQueue(frame.chatId).catch(report)
       usePage({ ...pageRef.current, messages: pageRef.current.messages.map(message =>
         message.id === receipt.messageId ? { ...message, receipt } : message) })
     } else if (frame.type === 'draft') book.receive(frame.chatId, frame.payload as Draft)
@@ -254,7 +322,7 @@ function App() {
       if (active) { setGoal(value); setGoalText(value?.text ?? '') }
     } else if (frame.type === 'delegate' && active) {
       void api.delegates(frame.chatId).then(runs => { if (selected.current === frame.chatId) setDelegates(runs) }).catch(report)
-    } else if (frame.type === 'chat' || frame.type === 'history') {
+    } else if (frame.type === 'chat' || frame.type === 'chat_deleted' || frame.type === 'history') {
       scheduleList()
       if (active && frame.type === 'history') void loadLatest(frame.chatId, undefined, true).catch(report)
     }
@@ -281,7 +349,9 @@ function App() {
         if (frame.type === 'snapshot') {
           setDelta('')
           void refreshList().then(() => {
-            if (selected.current) return loadLatest(selected.current, undefined, true)
+            if (selected.current) return Promise.all([
+              loadLatest(selected.current, undefined, true), refreshQueue(selected.current)
+            ])
           }).catch(report)
         } else if (!['connected', 'cursor'].includes(frame.type)) event(frame)
       }
@@ -294,7 +364,8 @@ function App() {
       socket.onerror = () => socket.close()
     }
     connect()
-    void refreshList().catch(report).finally(() => setLoading(false))
+    void refreshFolders().catch(report)
+    void refreshList().catch(report).finally(() => { if (!selected.current) setLoading(false) })
     void api.profiles().then(items => { setProfiles(items); setNewProfile(items[0]?.id ?? '') }).catch(report)
     void api.health().then(({ user }) => {
       const current = themes.find(([value]) => value === localStorage.getItem(`cockpit.theme:${user}`))
@@ -328,8 +399,10 @@ function App() {
     } else usePage(result)
   }
   async function jump(messageId: string) {
+    const chatId = selected.current
     if (!pageRef.current.messages.some(message => message.id === messageId)) await pageAround({ anchor: messageId }, 'anchor')
     requestAnimationFrame(() => {
+      if (selected.current !== chatId) return
       const element = document.getElementById(`msg-${messageId}`)
       element?.focus({ preventScroll: true })
       element?.scrollIntoView({ block: 'center', behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth' })
@@ -338,18 +411,73 @@ function App() {
     })
   }
   function copy(text: string) { void navigator.clipboard.writeText(text).then(() => toast('Скопировано')).catch(report) }
+  function copyLink(messageId?: string) {
+    const url = new URL(location.href)
+    url.searchParams.set('chat', id)
+    url.hash = messageId ? `msg-${encodeURIComponent(messageId)}` : ''
+    copy(url.href)
+  }
+  async function jumpQuestion(direction: 'up' | 'down') {
+    const chatId = selected.current
+    const { messageId } = await api.question(chatId, direction, questionAnchor)
+    if (selected.current !== chatId) return
+    if (!messageId) { toast(direction === 'up' ? 'Выше вопросов нет' : 'Ниже вопросов нет'); return }
+    await jump(messageId)
+    if (selected.current === chatId) setQuestionAnchor(messageId)
+  }
+  async function jumpBottom() {
+    const chatId = selected.current
+    if (pageRef.current.nextCursor) {
+      historyRequest.current?.abort()
+      await loadLatest(chatId)
+    }
+    if (selected.current !== chatId) return
+    setQuestionAnchor(undefined)
+    adjustScroll(element => { element.scrollTo({ top: element.scrollHeight, behavior: 'instant' }); setAwayFromBottom(false) })
+  }
+  function resizeSidebar(width: number) {
+    const value = clampWidth(width)
+    setSidebarWidth(value)
+    localStorage.setItem('cockpit.sidebarWidth', String(value))
+  }
   function closePanel() { setPanel(null); panelTrigger.current?.focus() }
   function closeDrawer() { setDrawer(false); chatsTrigger.current?.focus() }
 
-  async function upload(file?: File) {
+  async function upload(files: File[]) {
     const chatId = selected.current
-    if (!file || !chatId) return
-    setFilePreview({ chatId, url: URL.createObjectURL(file), name: file.name })
+    if (!files.length || !chatId || uploading.current) return
+    if (files.length > 8 - book.get(chatId).attachments.length) {
+      toast('Можно прикрепить до восьми файлов')
+      return
+    }
+    uploading.current = true
     try {
-      const stored = await api.upload(file)
-      book.update(chatId, { attachments: [...new Set([...book.get(chatId).attachments, stored.id])] })
+      for (const file of files) {
+        const image = file.type.startsWith('image/')
+        setFilePreview({ chatId, url: image ? URL.createObjectURL(file) : null, name: file.name })
+        const stored = await api.upload(file)
+        setAttachmentInfo(all => ({ ...all, [stored.id]: stored }))
+        book.update(chatId, { attachments: [...new Set([...book.get(chatId).attachments, stored.id])] })
+      }
+    } finally {
+      uploading.current = false
+      setFilePreview(null)
       await book.save(chatId)
-    } finally { setFilePreview(null) }
+    }
+  }
+  function pasteImages(event: JSX.TargetedClipboardEvent<HTMLTextAreaElement>) {
+    if (!chat?.images) return
+    const files = Array.from(event.clipboardData?.files ?? []).filter(file => file.type.startsWith('image/'))
+    if (!files.length) return
+    event.preventDefault()
+    void upload(files).catch(report)
+  }
+  function composerKey(event: JSX.TargetedKeyboardEvent<HTMLTextAreaElement>) {
+    if (event.key !== 'Enter' || event.isComposing || event.shiftKey || event.altKey) return
+    if (event.ctrlKey || event.metaKey || enterSends) {
+      event.preventDefault()
+      void send().catch(report)
+    }
   }
 
   async function setCurrentGoal(text: string, status: Goal['status'] = 'active') {
@@ -361,7 +489,7 @@ function App() {
 
   async function send() {
     const chatId = selected.current
-    if (!chatId || sending || filePreview?.chatId === chatId) return
+    if (!chatId || sending || uploading.current) return
     const value = book.get(chatId)
     if (!value.text.trim() && !value.attachments.length) return
     setSending(true)
@@ -382,17 +510,22 @@ function App() {
       const identity = user || (await api.health()).user
       const slot = `cockpit.outbox:${identity}:${chatId}`
       const fingerprint = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(
-        JSON.stringify([saved.text, saved.quote?.messageId, saved.attachments])))
+        JSON.stringify([saved.text, saved.quote?.messageId, saved.attachments, ...(urgent ? [true] : [])])))
       const key = Array.from(new Uint8Array(fingerprint)).map(byte => byte.toString(16).padStart(2, '0')).join('')
       const pending = sessionStorage.getItem(slot)?.split(':')
       const clientMessageId = pending?.[0] === key ? pending[1] : crypto.randomUUID()
       sessionStorage.setItem(slot, `${key}:${clientMessageId}`)
       const receipt = await api.send(chatId, { clientMessageId, text: saved.text, attachments: saved.attachments,
-        quoteId: saved.quote?.messageId, draftRevision: book.conflicted(chatId) ? undefined : saved.revision })
+        quoteId: saved.quote?.messageId, urgent, draftRevision: book.conflicted(chatId) ? undefined : saved.revision })
       sessionStorage.removeItem(slot)
+      if (selected.current === chatId) {
+        setUrgent(false)
+        if (waveDialog === 'editor') setWaveDialog(null)
+        void refreshQueue(chatId).catch(report)
+      }
       if (selected.current === chatId && !pageRef.current.messages.some(message => message.id === receipt.messageId)) {
         append({ id: receipt.messageId, role: 'user', text: saved.text, attachments: saved.attachments,
-          quote: saved.quote, receipt, createdAt: Date.now() })
+          quote: saved.quote, receipt, attachmentInfo: saved.attachments.map(file => attachmentInfo[file]).filter(Boolean), createdAt: Date.now() })
       }
       await book.sent(chatId, saved)
     } finally { setSending(false) }
@@ -413,7 +546,8 @@ function App() {
     if (selected.current === id) { setGoal(value); setGoalText(value?.text ?? '') }
   }
   const pct = chat?.usage?.limit ? Math.min(100, Math.round(100 * chat.usage.used / chat.usage.limit)) : null
-  const shown = chats.filter(chat => (
+  const shown = chats.filter(chat => (folder === 'archive' ? chat.archived :
+    !chat.archived && (!folder || chat.folder === (folder === 'unfiled' ? null : folder))) && (
     !search || `${chat.title} ${chat.preview}`.toLowerCase().includes(search.toLowerCase())
   ) && (filter === 'all' || (filter === 'running' && chat.progress) || (filter === 'unread' && chat.unread) ||
     (filter === 'asleep' && chat.sleeping)))
@@ -422,15 +556,25 @@ function App() {
     jump: (messageId: string) => { void jump(messageId).catch(report) },
     retry: (receipt: Receipt) => { void retry(receipt).catch(report) },
     reply: (message: HistoryMessage) => {
-      book.update(id, { quote: { messageId: message.id, text: message.text.slice(0, 320) || 'Изображение' } })
+      book.update(id, { quote: { messageId: message.id, text: message.text.slice(0, 320) || 'Вложение' } })
       input.current?.focus()
-    }, showImage: setImage, copy
+    }, showImage: setImage, copy, copyLink
+  }
+
+  const sendDisabled = sending || Boolean(filePreview) || (!draft.text.trim() && !draft.attachments.length)
+  const sendTitle = enterSends ? 'Отправить (Enter)' : 'Отправить (Ctrl+Enter / Cmd+Enter)'
+  const urgentButton = <button class="wave-urgent" aria-pressed={urgent} title="Отправить срочно"
+    onClick={() => setUrgent(!urgent)}><span aria-hidden="true">⚡</span> Срочно</button>
+  const composerEvents = {
+    onInput: (event: JSX.TargetedInputEvent<HTMLTextAreaElement>) => book.update(id, { text: event.currentTarget.value }),
+    onKeyDown: composerKey, onPaste: pasteImages
   }
 
   return <>
-    <div class="app-stage"><div class="app-shell">
+    <div class="app-stage"><div class={`app-shell${collapsed ? ' is-sidebar-collapsed' : ''}`}
+      style={sidebarWidth ? { '--sidebar-w': `${sidebarWidth}px` } : undefined}>
       {drawer && <button class="backdrop mobile-only" aria-label="Закрыть список чатов" onClick={closeDrawer} />}
-      <aside class={`sidebar${drawer ? ' is-open' : ''}`} aria-label="Список чатов">
+      <aside class={`sidebar${drawer ? ' is-open' : ''}`} id="chat-sidebar" aria-label="Список чатов">
         <div class="sidebar__header">
           <div class="brand"><span class="brand__mark"><Icon name="panel" /></span>
             <div class="brand__text"><span class="brand__name">Cockpit Lite</span><span class="brand__sub">Пульт агентов</span></div>
@@ -450,18 +594,29 @@ function App() {
               class={`filter-pill${value === filter ? ' is-active' : ''}`} onClick={() => setFilter(value)}>{name}</button>)}
           </div>
         </div>
+        <div class="folder-bar">
+          <select aria-label="Папка в списке чатов" value={folder} onChange={event => setFolder(event.currentTarget.value)}>
+            <option value="">Все папки</option>
+            {folders.map(entry => <option key={entry.id} value={entry.id}>{entry.name}</option>)}
+            <option value="unfiled">Без папки</option>
+            <option value="archive">Архив</option>
+          </select>
+          <button class="icon-btn" aria-label="Управление папками" title="Управление папками"
+            onClick={() => { setWaveDialog('folders'); void refreshFolders().catch(report) }}>▱</button>
+        </div>
         <div class="chat-list" role="list">
           {shown.map(entry => <div key={entry.id} role="listitem">
             <button class={`chat-item${entry.id === id ? ' is-active' : ''}`} onClick={() => select(entry.id)}
                 aria-current={entry.id === id ? 'page' : undefined}>
               <span class="chat-item__top"><span class="chat-item__title-wrap"><span class="chat-item__title">
-                {entry.pinned && '★ '}{entry.title}</span></span><time class="chat-item__time">{time(entry.updatedAt)}</time></span>
+                {entry.pinned && '📎 '}{entry.title}</span></span><time class="chat-item__time">{time(entry.updatedAt)}</time></span>
               <span class="chat-item__preview">{entry.preview || 'История пока пуста'}</span>
               <span class="chat-item__bottom">
                 <span class={`status-tag status-tag--${entry.progress ? 'running' : entry.sleeping ? 'asleep' : 'ready'}`}>
                   {statusLabel(entry)}
                 </span>
-                {entry.unread && <span class="unread-badge" aria-label="Непрочитанное">•</span>}
+                {entry.unread_count > 0 && <span class="unread-badge" aria-label={`Непрочитанных: ${entry.unread_count}`}>{entry.unread_count}</span>}
+                {entry.question_count > 0 && <span class="question-badge" aria-label={`Нужен ваш ответ: ${entry.question_count}`}>❓ {entry.question_count}</span>}
                 {entry.activeGoal && <span class="goal-chip">Цель активна</span>}
               </span>
             </button>
@@ -474,11 +629,33 @@ function App() {
         </div></div>
       </aside>
 
+      {!collapsed && <div class="sidebar-splitter desktop-only" role="separator" aria-label="Ширина списка чатов"
+        aria-orientation="vertical" aria-valuemin={220} aria-valuemax={480} aria-valuenow={sidebarWidth ?? (innerWidth < 1200 ? 272 : 296)}
+        aria-controls="chat-sidebar" tabIndex={0} onPointerDown={event => {
+          if (event.button !== 0) return
+          const width = document.getElementById('chat-sidebar')!.getBoundingClientRect().width
+          drag.current = { x: event.clientX, width }
+          event.currentTarget.setPointerCapture(event.pointerId)
+        }} onPointerMove={event => {
+          if (drag.current) resizeSidebar(drag.current.width + event.clientX - drag.current.x)
+        }} onLostPointerCapture={() => { drag.current = undefined }} onKeyDown={event => {
+          const value = document.getElementById('chat-sidebar')!.getBoundingClientRect().width
+          const widths: Record<string, number> = { ArrowLeft: value - 10, ArrowRight: value + 10, Home: 220, End: 480 }
+          if (widths[event.key] === undefined) return
+          event.preventDefault()
+          resizeSidebar(widths[event.key])
+        }} />}
       <main class="main-area" aria-label="Активный чат">
         <header class="chat-header">
           <div class="chat-header__left">
             <button class="icon-btn mobile-only" aria-label="Назад к списку чатов" title="Список чатов"
               onClick={() => setDrawer(true)}><Icon name="back" /></button>
+            <button class="icon-btn desktop-only" aria-controls="chat-sidebar" aria-expanded={!collapsed}
+              aria-label={collapsed ? 'Развернуть список чатов' : 'Свернуть список чатов'}
+              title={collapsed ? 'Развернуть список чатов' : 'Свернуть список чатов'} onClick={() => {
+                setCollapsed(!collapsed)
+                localStorage.setItem('cockpit.sidebarCollapsed', String(!collapsed))
+              }}><Icon name="panel" /></button>
             <div class="chat-header__title-wrap">
               <div class="chat-header__title-row"><h1 class="chat-header__title">{chat?.title ?? 'Cockpit Lite'}</h1>
                 {chat?.activeGoal && <button class="goal-chip" onClick={() => setPanel('goal')}>Цель активна</button>}</div>
@@ -486,6 +663,8 @@ function App() {
             </div>
           </div>
           <div class="chat-header__actions">
+            {chat && <button class="icon-btn" aria-label="Управление чатом" title="Управление чатом"
+              onClick={() => { setWaveDialog('chat'); void refreshFolders().catch(report) }}>⋯</button>}
             {chat && <button class="pill-btn model-pill" aria-haspopup="dialog" aria-expanded={dialog === 'model'}
               title="Модель, усилие и аккаунт" onClick={() => { setCarryContext(false); setDialog('model') }}>
               <span class="model-pill__dot" /><span class="model-pill__text">{chat.model ?? chat.actualModel ?? drivers[chat.driver]}
@@ -502,7 +681,20 @@ function App() {
         </header>
         {offline && <div class="status-banners"><div class="banner banner--offline" role="status">◷ Восстанавливаем соединение</div></div>}
 
-        <section ref={feed} class="feed" aria-label="Лента сообщений" onTouchStart={event => {
+        {chat && (chat.question_count > 0 || chat.unread_count > 0) && <div class="feed-tools">
+          {chat.question_count > 0 && <div class="wave-actions" aria-label="Вопросы агента">
+            <span class="question-badge">❓ {chat.question_count}</span>
+            <button class="icon-btn" aria-label="Предыдущий вопрос" title="Предыдущий вопрос"
+              onClick={() => { void jumpQuestion('up').catch(report) }}>↑</button>
+            <button class="icon-btn" aria-label="Следующий вопрос" title="Следующий вопрос"
+              onClick={() => { void jumpQuestion('down').catch(report) }}>↓</button>
+          </div>}
+          {chat.unread_count > 0 && <button class="text-btn" onClick={() => {
+            void api.prefs(id, { seen: true }).then(value => patchChat(id, { unread: value.unread, unread_count: value.unread_count })).catch(report)
+          }}>Прочитано ({chat.unread_count})</button>}
+        </div>}
+
+        <div class="feed-window"><section ref={feed} class="feed" aria-label="Лента сообщений" onScroll={() => setAwayFromBottom(!nearEnd())} onTouchStart={event => {
           touch.current = { x: event.touches[0].clientX, y: event.touches[0].clientY }
         }} onTouchEnd={event => {
           const start = touch.current
@@ -541,7 +733,12 @@ function App() {
             </div>}
           </div>
         </section>
+        {chat && (awayFromBottom || page.nextCursor) && <button class="btn-secondary jump-bottom"
+          onClick={() => { void jumpBottom().catch(report) }}>↓ Вниз к новым</button>}
+        </div>
 
+        {chat && queue?.chatId === id && <WaitingQueue key={id} id={id} value={queue.value}
+          refresh={() => refreshQueue(id)} report={report} />}
         {progress && <ProgressBar value={progress} now={now} stop={() => { void api.stop(id, progress.ticket).catch(report) }} />}
         <footer class="composer-wrap"><div class="composer">
           {id && book.conflicted(id) && <div class="banner banner--offline" role="status">
@@ -557,12 +754,12 @@ function App() {
           </div>}
           {(draft.attachments.length > 0 || filePreview?.chatId === id) && <div class="composer-attach">
             {filePreview?.chatId === id && <div class="composer-attach__item">
-              <img src={filePreview.url} alt="Загружаемое изображение" />
+              {filePreview.url && <img src={filePreview.url} alt="Загружаемое изображение" />}
               <span class="composer-attach__name">{filePreview.name} · Загружаем</span>
             </div>}
             {draft.attachments.map(attachment => <div key={attachment} class="composer-attach__item">
-              <img src={imageUrl(attachment)} alt="Прикреплённое изображение" />
-              <div class="composer-attach__info"><span class="composer-attach__name">Изображение</span>
+              {isImageId(attachment) && <img src={imageUrl(attachment)} alt="Прикреплённое изображение" />}
+              <div class="composer-attach__info"><span class="composer-attach__name">{isImageId(attachment) ? 'Изображение' : fileLabel(attachment, attachmentInfo[attachment])}</span>
                 <span class="composer-attach__meta">Готово к отправке</span></div>
               <button class="icon-btn icon-btn--xs" aria-label="Удалить вложение" title="Удалить вложение"
                 onClick={() => book.update(id, { attachments: draft.attachments.filter(value => value !== attachment) })}><Icon name="close" size={14} /></button>
@@ -571,25 +768,21 @@ function App() {
           {chat && <div class="composer__input-row">
             <textarea ref={input} class="composer__textarea" rows={1} placeholder="Написать сообщение агенту…"
               aria-label="Текст сообщения" value={draft.text} maxLength={100000}
-              onInput={event => book.update(id, { text: event.currentTarget.value })}
-              onKeyDown={event => {
-                if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
-                  event.preventDefault()
-                  void send().catch(report)
-                }
-              }} />
+              {...composerEvents} />
+            <button class="icon-btn" aria-label="Развернуть редактор" title="Развернуть редактор"
+              onClick={() => setWaveDialog('editor')}>⤢</button>
           </div>}
           <div class="composer__toolbar">
             <div class="composer__toolbar-left">
               <button ref={chatsTrigger} class="thumb-chats-btn mobile-only" aria-label="Открыть список чатов"
                 aria-expanded={drawer} onClick={() => setDrawer(!drawer)}><Icon name="menu" />Чаты</button>
-              {chat?.images && <button class="icon-btn" aria-label="Прикрепить картинку" title="Прикрепить картинку"
-                disabled={Boolean(filePreview) || draft.attachments.length >= 8} onClick={() => picker.current?.click()}><Icon name="image" /></button>}
-              <input ref={picker} type="file" accept="image/png,image/jpeg,image/gif,image/webp" hidden
+              {chat && <button class="icon-btn" aria-label="Прикрепить файл" title="Прикрепить файл"
+                disabled={Boolean(filePreview) || draft.attachments.length >= 8} onClick={() => picker.current?.click()}>📎</button>}
+              <input ref={picker} type="file" accept={chat?.images ? images + ',' + documents : documents} multiple hidden
                 onChange={event => {
-                  const file = event.currentTarget.files?.[0]
+                  const files = Array.from(event.currentTarget.files ?? [])
                   event.currentTarget.value = ''
-                  void upload(file).catch(report)
+                  void upload(files).catch(report)
                 }} />
               <button class="context-ring-btn" aria-haspopup="dialog" aria-expanded={context}
                 aria-label="Заполненность контекста" title="Заполненность контекста" onClick={() => setContext(!context)}>
@@ -600,9 +793,13 @@ function App() {
                 </svg><span class="context-ring__pct">{pct === null ? '—' : `${pct}%`}</span>
               </button>
             </div>
-            {chat && <div class="composer__toolbar-right"><button class="send-btn" aria-label="Отправить сообщение" title="Отправить (Enter)"
-              disabled={sending || filePreview?.chatId === id || (!draft.text.trim() && !draft.attachments.length)}
-              onClick={() => { void send().catch(report) }}><Icon name="send" /></button></div>}
+            {chat && <div class="composer__toolbar-right">
+              <button class="icon-btn" aria-label="Настройки композера" title="Настройки композера"
+                onClick={() => setWaveDialog('settings')}>⚙</button>
+              {urgentButton}
+              <button class="send-btn" aria-label="Отправить сообщение" title={sendTitle} disabled={sendDisabled}
+                onClick={() => { void send().catch(report) }}><Icon name="send" /></button>
+            </div>}
           </div>
         </div></footer>
       </main>
@@ -640,14 +837,37 @@ function App() {
             {panel === 'session' && <div class="detail-card">
               <p>{statusLabel(chat)}</p><p>{chat.profileLabel}</p>
               <p>{chat.actualModel ?? 'Модель по умолчанию CLI'}</p>
-              <button class="btn-secondary" onClick={() => {
-                void api.prefs(id, { pinned: !chat.pinned }).then(() => refreshList()).catch(report)
-              }}>{chat.pinned ? 'Открепить чат' : 'Закрепить чат'}</button>
+              <button class="btn-secondary" onClick={() => setWaveDialog('chat')}>Управление чатом</button>
             </div>}
           </div>
         </aside>
       </>}
     </div></div>
+
+    {waveDialog === 'chat' && chat && <ChatControls key={id} chat={chat} folders={folders}
+      close={() => setWaveDialog(null)} changed={refreshList} copy={() => copyLink()} report={report} />}
+    {waveDialog === 'folders' && <FolderControls folders={folders} close={() => setWaveDialog(null)} report={report}
+      reload={() => Promise.all([refreshFolders(), refreshList()])} />}
+    {waveDialog === 'settings' && <Modal title="Настройки композера" close={() => setWaveDialog(null)}>
+      <div class="wave-dialog__body"><label class="carry-context"><input type="checkbox" checked={enterSends}
+        onChange={event => {
+          const checked = event.currentTarget.checked
+          setEnterSends(checked)
+          localStorage.setItem('cockpit.enterSends', String(checked))
+        }} />Отправлять по Enter</label></div>
+    </Modal>}
+    {waveDialog === 'editor' && chat && <Modal title="Редактор сообщения" full close={() => setWaveDialog(null)}>
+      <div class="wave-editor">
+        <textarea autoFocus aria-label="Текст в полноэкранном редакторе" value={draft.text} maxLength={100000}
+          {...composerEvents} />
+        <div class="wave-actions wave-editor__actions">
+          {(draft.attachments.length > 0 || filePreview) && <span>Вложения ({draft.attachments.length})</span>}
+          {urgentButton}
+          <button class="btn-primary" title={sendTitle} disabled={sendDisabled}
+            onClick={() => { void send().catch(report) }}>Отправить сообщение</button>
+        </div>
+      </div>
+    </Modal>}
 
     {context && <div class="popover context-popover" role="dialog" aria-label="Информация о контексте">
       <div class="popover__header"><span class="popover__title">Контекст сеанса</span>
@@ -687,7 +907,7 @@ function App() {
             event.preventDefault()
             void api.create(title, newProfile).then(created => {
               setChats(all => [created, ...all.filter(entry => entry.id !== created.id)])
-              setTitle(''); setDialog(null); select(created.id)
+              setTitle(''); setDialog(null); setFolder(''); setFilter('all'); setSearch(''); select(created.id)
             }).catch(report)
           }}>
             <input autoFocus aria-label="Название чата" placeholder="Название чата" value={title} required maxLength={160}

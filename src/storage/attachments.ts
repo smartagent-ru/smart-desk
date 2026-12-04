@@ -1,11 +1,17 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { mkdir, open, rename, rm } from 'node:fs/promises'
-import { join } from 'node:path'
+import { extname, join } from 'node:path'
 import { transaction, type Db } from './db.js'
 import { HttpError } from '../core/errors.js'
 
 export const maxImageBytes = 10 * 1024 * 1024
-const idPattern = /^[a-f0-9]{64}\.(png|jpe?g|gif|webp)$/
+export const maxAttachmentBytes = 25 * 1024 * 1024
+const documents = new Map([
+  ['txt', 'text/plain'], ['md', 'text/markdown'], ['json', 'application/json'], ['log', 'text/plain'],
+  ['csv', 'text/csv'], ['pdf', 'application/pdf'], ['yaml', 'application/yaml'], ['yml', 'application/yaml'],
+  ['xml', 'application/xml']
+])
+const idPattern = new RegExp(`^[a-f0-9]{64}\\.(png|jpe?g|gif|webp|${[...documents.keys()].join('|')})$`)
 const png = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10])
 function identify(bytes: Buffer) {
   if (bytes.subarray(0, 8).equals(png)) return ['png', 'image/png']
@@ -19,11 +25,19 @@ function identify(bytes: Buffer) {
 
 export class Attachments {
   constructor(private readonly db: Db, private readonly dataDir: string) {}
-  async put(user: string, bytes: Buffer) {
-    if (bytes.length > maxImageBytes) throw new HttpError(413, 'Image exceeds 10 MiB')
-    const [ext, mime] = identify(bytes)
+  async put(user: string, bytes: Buffer, filename?: string) {
+    if (bytes.length > maxAttachmentBytes) throw new HttpError(413, 'Attachment exceeds 25 MiB')
+    const name = filename?.split(/[\\/]/).at(-1)?.normalize()
+    const extension = name && extname(name).slice(1).toLowerCase()
+    const documentMime = extension && documents.get(extension)
+    if (documentMime && (name!.length > 255 || /[\p{Cc}\p{Cf}]/u.test(name!))) {
+      throw new HttpError(400, 'Invalid attachment name')
+    }
+    if (!documentMime && bytes.length > maxImageBytes) throw new HttpError(413, 'Image exceeds 10 MiB')
+    const [ext, mime] = documentMime ? [extension, documentMime] : identify(bytes)
     const sha = createHash('sha256').update(bytes).digest('hex')
-    const id = `${sha}.${ext}`
+    const key = documentMime ? createHash('sha256').update(JSON.stringify([sha, name])).digest('hex') : sha
+    const id = `${key}.${ext}`
     const directory = join(this.dataDir, 'attachments')
     await mkdir(directory, { recursive: true, mode: 0o700 })
     const temporary = join(directory, `.${randomUUID()}.tmp`)
@@ -38,10 +52,11 @@ export class Attachments {
       try { await directoryHandle.sync() } finally { await directoryHandle.close() }
     } finally { await rm(temporary, { force: true }) }
     transaction(this.db, () => {
-      this.db.prepare('INSERT OR IGNORE INTO attachments VALUES (?, ?, ?, ?, ?)').run(id, sha, ext, mime, bytes.length)
+      this.db.prepare('INSERT OR IGNORE INTO attachments(id,sha256,ext,mime,size,name) VALUES (?,?,?,?,?,?)')
+        .run(id, sha, ext, mime, bytes.length, documentMime ? name! : null)
       this.db.prepare('INSERT OR IGNORE INTO attachment_owners VALUES (?, ?)').run(id, user)
     })
-    return { id, mime, size: bytes.length }
+    return { id, mime, size: bytes.length, name: documentMime ? name! : null }
   }
   owns(user: string, id: string) {
     return idPattern.test(id) && Boolean(this.db.prepare(
@@ -53,17 +68,20 @@ export class Attachments {
     return join(this.dataDir, 'attachments', id)
   }
   async get(user: string, id: string, canRead: (chat: { id: string; owner: string }) => boolean) {
-    const path = this.path(id)
-    const file = this.db.prepare('SELECT mime, size FROM attachments WHERE id=?').get(id)
-    const chats = this.db.prepare(`
-      SELECT DISTINCT c.id,c.owner FROM message_attachments a
-      JOIN messages m ON m.id=a.message_id JOIN chats c ON c.id=m.chat_id WHERE a.id=?
-    `).all(id) as { id: string; owner: string }[]
-    if (!file || (!this.owns(user, id) && !chats.some(canRead))) throw new HttpError(404, 'Attachment not found')
-    const handle = await open(path, 'r').catch(error => {
+    const file = this.info(user, id, canRead)
+    const handle = await open(this.path(id), 'r').catch(error => {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') throw new HttpError(404, 'Attachment not found')
       throw error
     })
-    return { stream: handle.createReadStream(), mime: String(file.mime), size: Number(file.size) }
+    return { ...file, stream: handle.createReadStream() }
+  }
+  info(user: string, id: string, canRead: (chat: { id: string; owner: string }) => boolean) {
+    const file = idPattern.test(id) && this.db.prepare('SELECT mime,size,name FROM attachments WHERE id=?').get(id)
+    const chats = this.db.prepare(`
+      SELECT DISTINCT c.id,c.owner FROM message_attachments a
+      JOIN messages m ON m.id=a.message_id JOIN chats c ON c.id=m.chat_id WHERE a.id=? AND c.deleted_at IS NULL
+    `).all(id) as { id: string; owner: string }[]
+    if (!file || (!this.owns(user, id) && !chats.some(canRead))) throw new HttpError(404, 'Attachment not found')
+    return { id, mime: String(file.mime), size: Number(file.size), name: file.name === null ? null : String(file.name) }
   }
 }

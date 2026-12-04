@@ -1,20 +1,20 @@
 import { randomUUID } from 'node:crypto'
 import type { Db } from './db.js'
-import type { Draft, HistoryMessage, Quote, QueueStatus, Receipt, TurnOutcome } from '../shared/protocol.js'
+import type { AttachmentInfo, Draft, HistoryMessage, Quote, QueueStatus, Receipt, TurnOutcome } from '../shared/protocol.js'
 import { HttpError } from '../core/errors.js'
 
-export type Chat = { id: string; title: string; owner: string; profile_id: string; updated_at: number; effort: string | null; selected_model: string | null }
+export type Chat = { id: string; title: string; owner: string; profile_id: string; updated_at: number; effort: string | null; selected_model: string | null; folder: string | null; pinned_at: number | null; archived: number; deleted_at: number | null; queue_paused: number }
 export type QueueRow = {
   ticket: string; chat_id: string; author: string; client_id: string; message_id: string; input_hash: string
   status: QueueStatus; outcome: TurnOutcome; native_id: string | null; attempt: number; started_at: number | null
-  finished_at: number | null; retry_safe: number
+  finished_at: number | null; retry_safe: number; urgent: number
 }
 export type MessageRow = {
   row_id: number; id: string; role: 'user' | 'assistant'; text: string; created_at: number
-  quote_id: string | null; quote_text: string | null
+  quote_id: string | null; quote_text: string | null; tool_steps: string
 }
 export function receipt(row: QueueRow): Receipt {
-  const kinds = { queued: 'sqlite', dispatching: 'dispatch', delivered: 'native', uncertain: 'uncertain' } as const
+  const kinds = { queued: 'sqlite', dispatching: 'dispatch', delivered: 'native', uncertain: 'uncertain', cancelled: 'cancelled' } as const
   return { outcome: row.outcome, status: row.status, ticket: row.ticket, nativeId: row.native_id,
     sessionId: row.chat_id, clientMessageId: row.client_id, receiptKind: kinds[row.status],
     messageId: row.message_id, retryRequiresConfirmation: row.status === 'uncertain' && !row.retry_safe }
@@ -34,9 +34,11 @@ export function attachmentIds(db: Db, messageId: string) {
 }
 export function message(db: Db, row: MessageRow): HistoryMessage {
   const item = db.prepare('SELECT * FROM queue_items WHERE message_id=?').get(row.id) as QueueRow | undefined
+  const attachmentInfo = db.prepare(`SELECT a.id,a.mime,a.size,a.name FROM message_attachments ma
+    JOIN attachments a ON a.id=ma.id WHERE ma.message_id=? ORDER BY ma.position`).all(row.id) as AttachmentInfo[]
   return { id: row.id, role: row.role, text: row.text, createdAt: row.created_at,
     quote: row.quote_id ? { messageId: row.quote_id, text: row.quote_text ?? '' } : null,
-    attachments: attachmentIds(db, row.id), ...(item && { receipt: receipt(item) }) }
+    attachments: attachmentInfo.map(file => file.id), attachmentInfo, toolSteps: JSON.parse(row.tool_steps), ...(item && { receipt: receipt(item) }) }
 }
 export function messageById(db: Db, id: string) {
   const row = db.prepare('SELECT * FROM messages WHERE id=?').get(id) as MessageRow | undefined
@@ -70,7 +72,7 @@ export function history(db: Db, chatId: string, limit: number, before?: string, 
 export function quoteFor(db: Db, chatId: string, id: string): Quote {
   const row = db.prepare('SELECT text,role FROM messages WHERE id=? AND chat_id=?').get(id, chatId)
   if (!row) throw new HttpError(404, 'Quoted message not found')
-  return { messageId: id, text: String(row.text).slice(0, 320) || 'Изображение' }
+  return { messageId: id, text: String(row.text).slice(0, 320) || 'Вложение' }
 }
 
 export function readDraft(db: Db, user: string, chatId: string): Draft {
@@ -86,4 +88,22 @@ export function storeDraft(db: Db, user: string, chatId: string, draft: Draft) {
     .run(user, chatId, stored.revision, stored.text, stored.quote?.messageId ?? null, stored.quote?.text ?? null,
       JSON.stringify(stored.attachments))
   return stored
+}
+
+export function messageCounts(db: Db, chatId: string, lastReadSeq: number) {
+  return db.prepare(`SELECT
+    (SELECT count(*) FROM messages WHERE chat_id=? AND role='assistant' AND row_id>?) AS unread_count,
+    (SELECT count(*) FROM messages WHERE chat_id=? AND needs_answer=1) AS question_count`)
+    .get(chatId, lastReadSeq, chatId) as { unread_count: number; question_count: number }
+}
+
+export function nextQuestion(db: Db, chatId: string, direction: 'up' | 'down', from?: string) {
+  const anchor = from && db.prepare('SELECT created_at,row_id FROM messages WHERE chat_id=? AND id=?').get(chatId, from)
+  if (from && !anchor) throw new HttpError(404, 'Message not found')
+  const order = direction === 'up' ? 'DESC' : 'ASC'
+  const comparison = direction === 'up' ? '<' : '>'
+  const row = db.prepare(`SELECT id FROM messages WHERE chat_id=? AND needs_answer=1 ${anchor ? `AND (created_at,row_id)${comparison}(?,?)` : ''}
+    ORDER BY created_at ${order},row_id ${order} LIMIT 1`)
+    .get(chatId, ...(anchor ? [anchor.created_at, anchor.row_id] : []))
+  return { messageId: row?.id ?? null }
 }

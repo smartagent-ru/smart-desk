@@ -1,5 +1,5 @@
 import { Marked } from 'marked'
-import type { HistoryMessage, Progress, Receipt } from '../shared/protocol'
+import type { AttachmentInfo, HistoryMessage, Progress, Receipt } from '../shared/protocol'
 import { imageUrl } from './api'
 
 const paths = {
@@ -36,6 +36,12 @@ const markdown = new Marked({
       const title = this.parser.parseInline(token.tokens)
       try {
         const url = new URL(token.href)
+        if (url.protocol === 'file:' && !url.host) {
+          let path = url.pathname
+          try { path = decodeURIComponent(path) } catch { /* keep the original encoding */ }
+          const name = path.split('/').filter(Boolean).at(-1) ?? path
+          return `<span class="file-reference"><a href="${escape(url.href)}" title="${escape(path)}"><strong>${escape(name)}</strong><small>${escape(path)}</small></a><button type="button" class="msg-action-btn" data-copy-path="${escape(path)}">Копировать путь</button></span>`
+        }
         if (url.protocol === 'https:' || url.protocol === 'http:') {
           return `<a href="${escape(url.href)}" target="_blank" rel="noopener noreferrer">${title}</a>`
         }
@@ -51,6 +57,8 @@ function RichText({ value, copy }: { value: string; copy: (value: string) => voi
   return <div class="msg__text" onClick={event => {
     const button = (event.target as Element).closest('[data-copy-code]')
     if (button) copy(button.closest('.code-block')?.querySelector('code')?.textContent ?? '')
+    const file = (event.target as Element).closest<HTMLElement>('[data-copy-path]')
+    if (file?.dataset.copyPath) copy(file.dataset.copyPath)
   }} dangerouslySetInnerHTML={{ __html: markdown.parse(value, { async: false }) }} />
 }
 function ReceiptView({ receipt, retry }: { receipt: Receipt; retry: (receipt: Receipt) => void }) {
@@ -59,7 +67,7 @@ function ReceiptView({ receipt, retry }: { receipt: Receipt; retry: (receipt: Re
   const labels = {
     queued: ['◷', 'В очереди', 'queued'], dispatching: ['↗', 'Передаём движку', 'queued'],
     delivered: ['✓', finished ? 'Доставлено' : 'Получено движком', finished ? 'delivered' : 'received'],
-    uncertain: ['⚠', 'Спорная доставка', 'uncertain']
+    uncertain: ['⚠', 'Спорная доставка', 'uncertain'], cancelled: ['×', 'Отменено в очереди', 'queued']
   }
   const [icon, label, style] = labels[receipt.status]
   return <>
@@ -71,9 +79,15 @@ function ReceiptView({ receipt, retry }: { receipt: Receipt; retry: (receipt: Re
     {receipt.status === 'uncertain' && <button class="retry-btn" onClick={() => retry(receipt)}>Повторить</button>}
   </>
 }
-export function Message({ entry, jump, reply, retry, showImage, copy }: {
+export function isImageId(id: string) { return /\.(?:png|jpe?g|gif|webp)$/i.test(id) }
+
+export function fileLabel(id: string, info?: AttachmentInfo) {
+  return info?.name ?? `Документ · ${id.split('.').at(-1)?.toUpperCase()}`
+}
+
+export function Message({ entry, jump, reply, retry, showImage, copy, copyLink }: {
   entry: HistoryMessage; jump: (id: string) => void; reply: (entry: HistoryMessage) => void
-  retry: (entry: Receipt) => void; showImage: (id: string) => void; copy: (text: string) => void
+  retry: (entry: Receipt) => void; showImage: (id: string) => void; copy: (text: string) => void; copyLink: (id: string) => void
 }) {
   return <article id={`msg-${entry.id}`} data-msg-id={entry.id} tabIndex={-1}
       class={`msg msg--${entry.role === 'user' ? 'user' : 'assistant'}`}>
@@ -87,14 +101,22 @@ export function Message({ entry, jump, reply, retry, showImage, copy }: {
       </button>}
       {entry.text && (entry.role === 'assistant' ? <RichText value={entry.text} copy={copy} /> :
         <div class="msg__text"><p>{entry.text}</p></div>)}
-      {entry.attachments.map(id => <button key={id} class="msg-image-btn" onClick={() => showImage(id)}
-        aria-label="Открыть изображение"><img src={imageUrl(id)} alt="Вложение" loading="lazy" /></button>)}
+      {entry.attachments.map(id => isImageId(id) ? <button key={id} class="msg-image-btn" onClick={() => showImage(id)}
+        aria-label="Открыть изображение"><img src={imageUrl(id)} alt="Вложение" loading="lazy" /></button> :
+        <a key={id} href={imageUrl(id)} class="file-card" download>
+          <span aria-hidden="true">▤</span><span>{fileLabel(id, entry.attachmentInfo?.find(file => file.id === id))}</span>
+        </a>)}
+      {Boolean(entry.toolSteps?.length) && <details class="agent-steps">
+        <summary>Шаги агента ({entry.toolSteps!.length})</summary>
+        <ol>{entry.toolSteps!.map((step, index) => <li key={index}>{step.label}</li>)}</ol>
+      </details>}
     </div>
     <div class="msg__footer">
       {entry.receipt && <ReceiptView receipt={entry.receipt} retry={retry} />}
       <div class="msg-actions">
         <button class="msg-action-btn" onClick={() => reply(entry)}>Ответить</button>
         {entry.text && <button class="msg-action-btn" onClick={() => copy(entry.text)}>Копировать</button>}
+        <button class="msg-action-btn" onClick={() => copyLink(entry.id)}>Копировать ссылку</button>
       </div>
     </div>
   </article>

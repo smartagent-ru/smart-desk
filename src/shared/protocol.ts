@@ -1,4 +1,4 @@
-export type QueueStatus = 'queued' | 'dispatching' | 'delivered' | 'uncertain'
+export type QueueStatus = 'queued' | 'dispatching' | 'delivered' | 'uncertain' | 'cancelled'
 export type TurnOutcome = 'pending' | 'completed' | 'failed' | 'interrupted'
 export type Receipt = {
   outcome: TurnOutcome
@@ -7,14 +7,21 @@ export type Receipt = {
   nativeId: string | null
   sessionId: string
   clientMessageId: string
-  receiptKind: 'sqlite' | 'dispatch' | 'native' | 'uncertain'
+  receiptKind: 'sqlite' | 'dispatch' | 'native' | 'uncertain' | 'cancelled'
   messageId: string
   retryRequiresConfirmation?: boolean
 }
 export type Quote = { messageId: string; text: string }
+export const answerPrefix = '❓ Нужен ваш ответ:'
+export type ToolStep = { kind: 'tool_use' | 'thinking'; label: string }
+export type AttachmentInfo = { id: string; mime: string; size: number; name: string | null }
+export type Folder = { id: string; name: string }
+export type QueueView = { paused: boolean; items: {
+  ticket: string; text: string; urgent: boolean; editable: boolean; hasAttachments: boolean
+}[] }
 export type HistoryMessage = {
   id: string; role: 'user' | 'assistant'; text: string; createdAt: number
-  quote: Quote | null; attachments: string[]; receipt?: Receipt
+  quote: Quote | null; attachments: string[]; attachmentInfo?: AttachmentInfo[]; toolSteps?: ToolStep[]; receipt?: Receipt
 }
 export type Draft = { text: string; quote: Quote | null; attachments: string[]; revision: number }
 export type Goal = { text: string; status: 'active' | 'paused' | 'completed' | 'blocked' | 'usageLimited' | 'budgetLimited'; updatedAt: number }
@@ -29,6 +36,8 @@ export type ChatSummary = {
   id: string; title: string; profileId: string; profileLabel: string; model: string | null
   effort: string | null; actualModel: string | null; updatedAt: number; preview: string; progress: Progress | null; usage: Usage | null
   activeGoal: boolean; unread: boolean; pinned: boolean; sleeping: boolean; processState: ProcessState; driver: string; approvals: Approval[]
+  folder: string | null; pinned_at: number | null; archived: boolean; unread_count: number; question_count: number;
+  owner: boolean;
   canPauseGoal: boolean; images: boolean
 }
 export type LiveEvent = { seq: number; chatId: string; type: string; payload: unknown; at: number }

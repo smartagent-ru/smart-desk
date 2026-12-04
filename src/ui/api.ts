@@ -1,4 +1,4 @@
-import type { Account, ChatSummary, Delegate, Draft, Goal, HistoryMessage, Receipt } from '../shared/protocol'
+import type { Account, AttachmentInfo, ChatSummary, Delegate, Draft, Folder, Goal, HistoryMessage, QueueView, Receipt } from '../shared/protocol'
 
 export type Page = { messages: HistoryMessage[]; cursor: string | null; nextCursor: string | null }
 export type Profile = { id: string; label: string; model: string | null; effort: string | null; driver: string; account: Account | null
@@ -11,7 +11,7 @@ export class ApiError extends Error {
 async function request<T>(path: string, method = 'GET', body?: unknown, signal?: AbortSignal): Promise<T> {
   const blob = body instanceof Blob
   const response = await fetch(path, { method, signal, cache: 'no-store',
-    headers: body === undefined ? undefined : { 'Content-Type': blob ? body.type || 'application/octet-stream' : 'application/json' },
+    headers: body === undefined ? undefined : { 'Content-Type': blob ? 'application/octet-stream' : 'application/json' },
     body: body === undefined ? undefined : blob ? body : JSON.stringify(body) })
   const data = await response.json()
   if (!response.ok) throw new ApiError(response.status, data)
@@ -22,6 +22,19 @@ export const imageUrl = (id: string) => `/api/attachments/${encodeURIComponent(i
 export const api = {
   health: () => request<{ user: string }>('/api/health'),
   chats: () => request<ChatSummary[]>('/api/chats'),
+  folders: () => request<Folder[]>('/api/folders'),
+  createFolder: (name: string) => request<Folder>('/api/folders', 'POST', { name }),
+  deleteFolder: (id: string) => request('/api/folders/' + encodeURIComponent(id), 'DELETE'),
+  updateChat: (id: string, patch: { title?: string; folder?: string | null; pinned?: boolean; archived?: boolean }) =>
+    request<ChatSummary>(chat(id), 'PATCH', patch),
+  deleteChat: (id: string) => request(chat(id), 'DELETE'),
+  question: (id: string, direction: 'up' | 'down', from?: string) =>
+    request<{ messageId: string | null }>(chat(id) + '/questions?' + new URLSearchParams({ direction, ...(from && { from }) })),
+  queue: (id: string) => request<QueueView>(chat(id) + '/queue'),
+  pauseQueue: (id: string, paused: boolean) => request<QueueView>(chat(id) + '/queue/pause', 'POST', { paused }),
+  editQueued: (id: string, ticket: string, text: string) =>
+    request<Receipt>(chat(id) + '/queue/' + encodeURIComponent(ticket), 'PATCH', { text }),
+  cancelQueued: (id: string, ticket: string) => request<Receipt>(chat(id) + '/queue/' + encodeURIComponent(ticket), 'DELETE'),
   profiles: () => request<Profile[]>('/api/profiles'),
   create: (title: string, profileId: string) => request<ChatSummary>('/api/chats', 'POST', { title, profileId }),
   profile: (id: string, profileId: string, options: { effort?: string | null; model?: string | null; carryContext?: boolean }) =>
@@ -31,7 +44,7 @@ export const api = {
   messages: (id: string, options: Record<string, string> = {}, signal?: AbortSignal) =>
     request<Page>(chat(id) + '/messages?' + new URLSearchParams(options), 'GET', undefined, signal),
   send: (id: string, input: { clientMessageId: string; text: string; attachments: string[];
-    quoteId?: string; draftRevision?: number }) => request<Receipt>(chat(id) + '/messages', 'POST', input),
+    quoteId?: string; draftRevision?: number; urgent?: boolean }) => request<Receipt>(chat(id) + '/messages', 'POST', input),
   retry: (id: string, ticket: string, confirm: boolean) =>
     request<Receipt>(chat(id) + '/retry/' + encodeURIComponent(ticket), 'POST', { confirm }),
   stop: (id: string, ticket: string) => request(chat(id) + '/stop', 'POST', { ticket }),
@@ -39,7 +52,8 @@ export const api = {
   saveDraft: (id: string, draft: Draft) => request<Draft>(chat(id) + '/draft', 'PUT', {
     revision: draft.revision, text: draft.text, quoteId: draft.quote?.messageId, attachments: draft.attachments
   }),
-  upload: (file: File) => request<{ id: string }>('/api/attachments', 'POST', file),
+  upload: (file: File) => request<AttachmentInfo>('/api/attachments?' + new URLSearchParams({ name: file.name }), 'POST', file),
+  attachmentInfo: (id: string) => request<AttachmentInfo>(imageUrl(id) + '/info'),
   goal: (id: string, refresh = false) => request<Goal | null>(chat(id) + '/goal' + (refresh ? '?refresh=1' : '')),
   setGoal: (id: string, goal: Pick<Goal, 'text' | 'status'>) => request<Goal>(chat(id) + '/goal', 'POST', goal),
   goalAction: (id: string, action: 'clear' | 'pause' | 'resume') =>

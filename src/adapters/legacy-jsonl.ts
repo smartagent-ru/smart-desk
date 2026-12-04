@@ -59,6 +59,7 @@ export async function importJsonl(db: Db, source: ImportSource, hub?: Hub, files
       const read = await descriptor.read(probe, 0, probe.length, position - probe.length)
       return createHash('sha256').update(probe.subarray(0, read.bytesRead)).digest('hex')
     }
+    if (chatById(db, source.chatId)?.deleted_at != null) return { inserted: 0, skipped: 0 }
     const saved = db.prepare('SELECT * FROM import_cursors WHERE source_id=?').get(source.id)
     let offset = saved?.inode === inode && Number(saved.offset) <= info.size ? Number(saved.offset) : 0
     if (offset && await fingerprint(offset) !== saved?.fingerprint) offset = 0

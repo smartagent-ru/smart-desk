@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto'
 import type { Profile } from '../core/config.js'
 import { confirmedContext, textCost } from '../storage/context.js'
 import type { Db } from '../storage/db.js'
-import { DriverEvents, imageData, promptText } from './transport.js'
+import { DriverEvents, imageData, isImageAttachment, promptText } from './transport.js'
 import type { Capabilities, Driver, DriverSession, NativeSession, SessionSpec, TurnInput } from './types.js'
 
 export const compatCapabilities: Capabilities = { lifecycle: 'http', resume: true, images: false,
@@ -78,8 +78,8 @@ class CompatSession implements DriverSession {
     try {
       const model = this.spec.profile.models.find(model => model.id === this.spec.model)!
       const endpoint = this.spec.profile.endpoint!
-      if (input.attachments.length && !model.images) throw new Error('Model does not support images')
-      const images = await Promise.all(input.attachments.map(async file => {
+      if (input.attachments.some(isImageAttachment) && !model.images) throw new Error('Model does not support images')
+      const images = await Promise.all(input.attachments.filter(isImageAttachment).map(async file => {
         const { media_type, data } = await imageData(file.path)
         return { type: 'image_url', image_url: { url: `data:${media_type};base64,${data}` } }
       }))

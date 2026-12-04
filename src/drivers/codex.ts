@@ -6,7 +6,7 @@ import { join } from 'node:path'
 import { promisify } from 'node:util'
 import type { Profile } from '../core/config.js'
 import type { Account, Goal } from '../shared/protocol.js'
-import { cliEnv, DriverEvents, promptText, Stdio, type JsonFrame } from './transport.js'
+import { cliEnv, DriverEvents, isImageAttachment, promptText, Stdio, type JsonFrame } from './transport.js'
 import type { ApprovalDecision, Capabilities, Driver, DriverSession, GoalAction, NativeSession, SessionSpec, TurnInput } from './types.js'
 
 export const codexCapabilities: Capabilities = { lifecycle: 'shared-process', resume: true, images: true,
@@ -194,7 +194,7 @@ class CodexSession implements DriverSession {
     const turn = this.active = { ...newTurn(), inputId: input.id }
     const text = promptText(input)
     const blocks = [...(text ? [{ type: 'text', text }] : []),
-      ...input.attachments.map(({ path }) => ({ type: 'localImage', path }))]
+      ...input.attachments.filter(isImageAttachment).map(({ path }) => ({ type: 'localImage', path }))]
     this.starting = this.connection.request('turn/start', { threadId: this.threadId, input: blocks,
       clientUserMessageId: input.id, model: this.spec.model, effort: this.spec.effort }).then(response => {
       if (typeof response.turn?.id !== 'string') throw new Error('Missing Codex turn ID')
@@ -317,10 +317,12 @@ class CodexSession implements DriverSession {
     } else if (method === 'item/completed' && p.item?.type === 'agentMessage' && typeof p.item.text === 'string') {
       turn.messages.set(p.item.id, p.item.text)
     } else if ((method === 'item/started' || method === 'item/completed') && p.item && turnId
-      && ['commandExecution', 'fileChange', 'mcpToolCall', 'webSearch', 'dynamicToolCall'].includes(p.item.type)) {
+      && ['commandExecution', 'fileChange', 'mcpToolCall', 'webSearch', 'dynamicToolCall', 'reasoning'].includes(p.item.type)) {
       if (method === 'item/started') { turn.steps++; turn.tools.add(p.item.id) }
       else turn.tools.delete(p.item.id)
-      this.output.emit({ type: 'toolStep', turnId, action: p.item.type, stepCount: turn.steps, activeToolCount: turn.tools.size })
+      this.output.emit({ type: 'toolStep', turnId, action: p.item.type === 'reasoning' ? 'Анализ задачи' : p.item.type,
+        stepCount: turn.steps, activeToolCount: turn.tools.size, step: method === 'item/started'
+          ? { id: p.item.id, kind: p.item.type === 'reasoning' ? 'thinking' : 'tool_use' } : undefined })
     } else if (method === 'turn/completed') {
       const text = [...turn.messages.values()].join('\n\n') || turn.text
       if (turnId) {

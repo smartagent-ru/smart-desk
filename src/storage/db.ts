@@ -1,6 +1,7 @@
 import { DatabaseSync } from 'node:sqlite'
 import { mkdirSync } from 'node:fs'
 import { join } from 'node:path'
+import { answerPrefix } from '../shared/protocol.js'
 
 const migrations = [`
   CREATE TABLE chats (
@@ -79,6 +80,28 @@ const migrations = [`
   ALTER TABLE session_segments ADD COLUMN carry_text TEXT;
   ALTER TABLE session_segments ADD COLUMN carry_sent INTEGER NOT NULL DEFAULT 0;
   CREATE INDEX messages_segment_page ON messages(segment_id, created_at, row_id);
+`, `
+  CREATE TABLE folders (
+    id TEXT PRIMARY KEY, owner TEXT NOT NULL, name TEXT NOT NULL, UNIQUE(owner, name)
+  );
+  ALTER TABLE chats ADD COLUMN folder TEXT REFERENCES folders(id) ON DELETE SET NULL;
+  ALTER TABLE chats ADD COLUMN pinned_at INTEGER;
+  ALTER TABLE chats ADD COLUMN archived INTEGER NOT NULL DEFAULT 0;
+  ALTER TABLE chats ADD COLUMN deleted_at INTEGER;
+  ALTER TABLE chats ADD COLUMN queue_paused INTEGER NOT NULL DEFAULT 0;
+  ALTER TABLE user_chats ADD COLUMN last_read_seq INTEGER NOT NULL DEFAULT 0;
+  CREATE INDEX messages_chat_seq ON messages(chat_id, row_id) WHERE role='assistant';
+  ALTER TABLE messages ADD COLUMN needs_answer INTEGER GENERATED ALWAYS AS (
+    role='assistant' AND substr(text,1,length('${answerPrefix}'))='${answerPrefix}'
+  ) VIRTUAL;
+  CREATE INDEX messages_questions ON messages(chat_id, created_at, row_id) WHERE needs_answer=1;
+  UPDATE user_chats SET last_read_seq=coalesce((
+    SELECT max(row_id) FROM messages WHERE chat_id=user_chats.chat_id AND created_at<=user_chats.seen_at
+  ), 0);
+  ALTER TABLE messages ADD COLUMN tool_steps TEXT NOT NULL DEFAULT '[]';
+  ALTER TABLE queue_items ADD COLUMN urgent INTEGER NOT NULL DEFAULT 0;
+  CREATE INDEX dispatch_priority ON queue_items(chat_id, urgent DESC, position) WHERE status='queued';
+  ALTER TABLE attachments ADD COLUMN name TEXT;
 `]
 
 export function transaction<T>(db: DatabaseSync, run: () => T): T {

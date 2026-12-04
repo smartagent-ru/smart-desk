@@ -3,7 +3,7 @@ import type { LiveEvent } from '../shared/protocol.js'
 import type { Db } from '../storage/db.js'
 
 type EventRow = { seq: number; chat_id: string; type: string; payload: string; audience: string | null; at: number }
-type Client = { socket: WebSocket; cursor: number; user: string; canRead: (chat: string) => boolean; scheduled: boolean }
+type Client = { socket: WebSocket; cursor: number; user: string; canRead: (chat: string, type: string) => boolean; scheduled: boolean }
 const maxPending = 512 * 1024
 
 export class Hub {
@@ -33,7 +33,7 @@ export class Hub {
           return
         }
         client.cursor = row.seq
-        if ((row.audience !== null && row.audience !== client.user) || !client.canRead(row.chat_id)) continue
+        if ((row.audience !== null && row.audience !== client.user) || !client.canRead(row.chat_id, row.type)) continue
         const event: LiveEvent = { seq: row.seq, chatId: row.chat_id, type: row.type, payload: JSON.parse(row.payload), at: row.at }
         client.socket.send(JSON.stringify(event))
       }

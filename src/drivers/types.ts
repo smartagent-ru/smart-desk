@@ -1,5 +1,5 @@
 import type { Profile } from '../core/config.js'
-import type { Account, Delegate, Goal, Quote, TurnOutcome } from '../shared/protocol.js'
+import type { Account, Delegate, Goal, Quote, ToolStep, TurnOutcome } from '../shared/protocol.js'
 
 export interface Capabilities {
   lifecycle: 'process-per-chat' | 'process-per-turn' | 'shared-process' | 'http'
@@ -43,7 +43,7 @@ export type DriverEvent = Event & (
   | { type: 'background'; busy: boolean }
   | { type: 'backgroundEnd'; text: string }
   | { type: 'textDelta'; text: string }
-  | { type: 'toolStep'; action: string; stepCount: number; activeToolCount: number }
+  | { type: 'toolStep'; action: string; stepCount: number; activeToolCount: number; step?: { id: string; kind: ToolStep['kind'] } }
   | { type: 'usage'; used: number; limit: number | null }
   | { type: 'delegate'; delegate: Delegate; dependent?: boolean }
   | { type: 'goal'; goal: GoalSnapshot }

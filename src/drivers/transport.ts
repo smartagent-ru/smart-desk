@@ -12,8 +12,14 @@ export function cliEnv(profile: Profile): NodeJS.ProcessEnv {
   return { ...Object.fromEntries(keys.map(key => [key, process.env[key]])), ...profile.env }
 }
 
-export function promptText({ text, quote, goal, context }: TurnInput) {
+export function isImageAttachment(file: TurnInput['attachments'][number]) {
+  return /\.(?:png|jpe?g|gif|webp)$/i.test(file.id)
+}
+
+export function promptText({ text, quote, goal, context, attachments }: TurnInput) {
+  const documents = attachments.filter(file => !isImageAttachment(file))
   return [context && `Confirmed transcript from an earlier session:\n${context}`, text,
+    documents.length && `Attached documents:\n${documents.map(file => file.path).join('\n')}`,
     quote && `Quoted message:\n${quote.text}`, goal && `Current goal for this conversation:\n${goal}`]
     .filter(Boolean).join('\n\n')
 }
