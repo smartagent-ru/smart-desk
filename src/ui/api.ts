@@ -1,7 +1,8 @@
-import type { ChatSummary, Delegate, Draft, Goal, HistoryMessage, Receipt } from '../shared/protocol'
+import type { Account, ChatSummary, Delegate, Draft, Goal, HistoryMessage, Receipt } from '../shared/protocol'
 
 export type Page = { messages: HistoryMessage[]; cursor: string | null; nextCursor: string | null }
-export type Profile = { id: string; label: string; model: string | null; effort: string | null; driver: string }
+export type Profile = { id: string; label: string; model: string | null; effort: string | null; driver: string; account: Account | null
+  models: { id: string | null; capabilities: { images: boolean; contextUsage: boolean; efforts: string[] } }[] }
 export class ApiError extends Error {
   constructor(public readonly status: number, public readonly data: Record<string, unknown>) {
     super(typeof data.error === 'string' ? data.error : `HTTP ${status}`)
@@ -23,8 +24,8 @@ export const api = {
   chats: () => request<ChatSummary[]>('/api/chats'),
   profiles: () => request<Profile[]>('/api/profiles'),
   create: (title: string, profileId: string) => request<ChatSummary>('/api/chats', 'POST', { title, profileId }),
-  profile: (id: string, profileId: string, effort?: string | null) =>
-    request<ChatSummary>(chat(id) + '/profile', 'PUT', { profileId, effort }),
+  profile: (id: string, profileId: string, options: { effort?: string | null; model?: string | null; carryContext?: boolean }) =>
+    request<ChatSummary>(chat(id) + '/profile', 'PUT', { profileId, ...options }),
   prefs: (id: string, prefs: { seen?: boolean; pinned?: boolean }) =>
     request<ChatSummary>(chat(id) + '/preferences', 'PUT', prefs),
   messages: (id: string, options: Record<string, string> = {}, signal?: AbortSignal) =>
@@ -39,8 +40,11 @@ export const api = {
     revision: draft.revision, text: draft.text, quoteId: draft.quote?.messageId, attachments: draft.attachments
   }),
   upload: (file: File) => request<{ id: string }>('/api/attachments', 'POST', file),
-  goal: (id: string) => request<Goal | null>(chat(id) + '/goal'),
+  goal: (id: string, refresh = false) => request<Goal | null>(chat(id) + '/goal' + (refresh ? '?refresh=1' : '')),
   setGoal: (id: string, goal: Pick<Goal, 'text' | 'status'>) => request<Goal>(chat(id) + '/goal', 'POST', goal),
-  clearGoal: (id: string) => request<null>(chat(id) + '/goal/clear', 'POST'),
+  goalAction: (id: string, action: 'clear' | 'pause' | 'resume') =>
+    request<Goal | null>(chat(id) + '/goal/' + action, 'POST'),
+  approval: (id: string, requestId: string, decision: 'allow' | 'deny') =>
+    request(chat(id) + '/approval', 'POST', { requestId, decision }),
   delegates: (id: string) => request<Delegate[]>(chat(id) + '/delegates')
 }

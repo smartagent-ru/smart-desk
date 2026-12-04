@@ -3,20 +3,15 @@ import { EventEmitter, on } from 'node:events'
 import { createInterface } from 'node:readline'
 import { promisify } from 'node:util'
 import { setTimeout as delay } from 'node:timers/promises'
+import { cliEnv, promptText } from './transport.js'
 import type { Profile } from '../core/config.js'
 import type { Capabilities, Driver, DriverEvent, DriverSession, NativeSession, SessionSpec as Spec, TurnInput } from './types.js'
 
 const exec = promisify(execFile)
-const capabilities: Capabilities = {
+export const agyCapabilities: Capabilities = {
   lifecycle: 'process-per-chat', resume: true, images: true, contextUsage: true,
   delegates: true, interruptTurn: true, nativeGoal: false, approvals: false
 }
-function cliEnv(profile: Profile): NodeJS.ProcessEnv {
-  const keys = ['PATH', 'HOME', 'USER', 'LANG', 'LC_ALL', 'TMPDIR', 'XDG_CONFIG_HOME',
-    'XDG_DATA_HOME', 'XDG_CACHE_HOME', 'XDG_STATE_HOME']
-  return { ...Object.fromEntries(keys.map(key => [key, process.env[key]])), ...profile.env }
-}
-
 export class AgyDriver implements Driver {
   constructor(private readonly binary: string) {}
   async probe(profile: Profile) {
@@ -26,7 +21,7 @@ export class AgyDriver implements Driver {
     if (!['stream-json', '--input-format', '--conversation'].every(flag => help.includes(flag))) {
       throw new Error('agy is missing the stream-json resume protocol')
     }
-    return capabilities
+    return agyCapabilities
   }
   async open(spec: Spec, resume?: NativeSession) {
     if (resume && resume.profileId !== spec.profile.id) throw new Error('Native session belongs to another profile')
@@ -116,10 +111,8 @@ class AgySession implements DriverSession {
 
   private async write(turn: Turn) {
     const process = this.current ?? this.launch()
-    const { text, quote, attachments, goal } = turn.input
-    const parts = [text]
-    if (quote) parts.push(`Quoted message:\n${quote.text}`)
-    if (goal) parts.push(`Current goal for this conversation:\n${goal}`)
+    const { attachments } = turn.input
+    const parts = [promptText(turn.input)]
     if (attachments.length) {
       // The public NDJSON protocol accepts text blocks. Keep bytes on disk for native file tools.
       parts.push(`Read these attached images with your image/file tool before responding:\n${attachments.map(file => file.path).join('\n')}`)

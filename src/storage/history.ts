@@ -3,7 +3,7 @@ import type { Db } from './db.js'
 import type { Draft, HistoryMessage, Quote, QueueStatus, Receipt, TurnOutcome } from '../shared/protocol.js'
 import { HttpError } from '../core/errors.js'
 
-export type Chat = { id: string; title: string; owner: string; profile_id: string; updated_at: number; effort: string | null }
+export type Chat = { id: string; title: string; owner: string; profile_id: string; updated_at: number; effort: string | null; selected_model: string | null }
 export type QueueRow = {
   ticket: string; chat_id: string; author: string; client_id: string; message_id: string; input_hash: string
   status: QueueStatus; outcome: TurnOutcome; native_id: string | null; attempt: number; started_at: number | null

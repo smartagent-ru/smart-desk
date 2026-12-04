@@ -8,10 +8,10 @@ import { setTimeout as sleep } from 'node:timers/promises'
 import { openDb, transaction } from '../storage/db.js'
 import { Attachments, maxImageBytes } from '../storage/attachments.js'
 import { chatById, createChat, history, quoteFor, readDraft, storeDraft, type Chat } from '../storage/history.js'
-import { AgyDriver } from '../drivers/agy.js'
+import { createDrivers, modelCapabilities } from '../drivers/registry.js'
 import type { Driver } from '../drivers/types.js'
 import { HttpError } from '../core/errors.js'
-import { allowed, loadConfig, type Config } from '../core/config.js'
+import { allowed, efforts, loadConfig, type Config } from '../core/config.js'
 import { Hub } from '../core/hub.js'
 import { Queue } from '../core/queue.js'
 import { importJsonl } from '../adapters/legacy-jsonl.js'
@@ -19,7 +19,7 @@ import { enqueueMail, resolveSession } from '../adapters/chat-send.js'
 import type { ChatSummary, Goal } from '../shared/protocol.js'
 
 type Params = { id: string; ticket: string }
-type Query = { cursor?: string; after?: string; anchor?: string; limit?: string; sinceSeq?: string }
+type Query = { cursor?: string; after?: string; anchor?: string; limit?: string; sinceSeq?: string; refresh?: string }
 const publicDir = resolve(dirname(fileURLToPath(import.meta.url)), '../public')
 const imageMimes = ['image/png', 'image/jpeg', 'image/gif', 'image/webp', 'application/octet-stream']
 
@@ -49,11 +49,17 @@ function attachments(value: unknown): string[] {
 function param(request: FastifyRequest) { return request.params as Params }
 function query(request: FastifyRequest) { return request.query as Query }
 
-export async function createServer(config: Config, driver: Driver = new AgyDriver(config.binaries.agy)) {
+export async function createServer(config: Config, driver?: Driver) {
   const db = openDb(config.dataDir)
   const files = new Attachments(db, config.dataDir)
   const hub = new Hub(db)
-  const queue = new Queue(db, hub, files, driver, config)
+  const drivers = createDrivers(config, db, driver)
+  const capabilities = new Map<string, Awaited<ReturnType<Driver['probe']>>>()
+  await Promise.all(Object.values(config.profiles).filter(profile => profile.driver === 'codex').map(async profile => {
+    try { capabilities.set(profile.id, await drivers.codex.probe(profile)) }
+    catch { /* doctor reports CLI contract diagnostics */ }
+  }))
+  const queue = new Queue(db, hub, files, drivers, config)
   const app = Fastify({ logger: false, bodyLimit: 256 * 1024 })
   app.decorateRequest('cockpitUser', '')
   await app.register(websocket, { options: { maxPayload: 16 * 1024, perMessageDeflate: false } })
@@ -93,8 +99,10 @@ export async function createServer(config: Config, driver: Driver = new AgyDrive
     if (!canRead(user, chat)) throw new HttpError(404, 'Chat not found')
     return { user, chat }
   }
-  function getGoal(id: string) {
-    return db.prepare('SELECT text,status,updated_at AS updatedAt FROM goals WHERE chat_id=?').get(id) as Goal | undefined
+  const getGoal = (id: string) => queue.goalSnapshot(id)
+  const chatCapabilities = (chat: Chat) => {
+    const profile = config.profiles[chat.profile_id]
+    return profile && modelCapabilities(profile, chat.selected_model ?? profile.model, capabilities.get(profile.id))
   }
   function summary(chat: Chat, user: string): ChatSummary {
     const profile = config.profiles[chat.profile_id]
@@ -105,18 +113,26 @@ export async function createServer(config: Config, driver: Driver = new AgyDrive
       .get(chat.id) as ChatSummary['usage'] | undefined
     const machine = db.prepare('SELECT model FROM session_segments WHERE chat_id=? AND writable=1 ORDER BY id DESC LIMIT 1').get(chat.id)
     const progress = queue.progress(chat.id)
+    const processState = queue.state(chat.id)
     return { id: chat.id, title: chat.title, profileId: chat.profile_id, profileLabel: profile?.label ?? chat.profile_id,
-      model: profile?.model ?? null, actualModel: typeof machine?.model === 'string' ? machine.model : null, effort: chat.effort ?? profile?.effort ?? null, updatedAt: chat.updated_at,
+      model: chat.selected_model ?? profile?.model ?? null, actualModel: typeof machine?.model === 'string' ? machine.model : null, effort: chat.effort ?? profile?.effort ?? null, updatedAt: chat.updated_at,
       preview: String(latest?.text ?? '').slice(0, 240), progress, usage: usage ?? null,
       activeGoal: getGoal(chat.id)?.status === 'active', pinned: Boolean(prefs?.pinned),
       unread: latest?.role === 'assistant' && Number(latest.created_at) > Number(prefs?.seen_at ?? 0),
-      sleeping: !progress && !queue.isWarm(chat.id) }
+      sleeping: processState === 'asleep', processState, driver: profile?.driver ?? 'agy', approvals: queue.approvals(chat.id),
+      canPauseGoal: chatCapabilities(chat)?.goalPause ?? !chatCapabilities(chat)?.nativeGoal,
+      images: chatCapabilities(chat)?.images ?? false }
   }
-  app.get('/api/health', async request => ({ status: 'ok', stage: 1, user: identity(request) }))
+  app.get('/api/health', async request => ({ status: 'ok', stage: 2, user: identity(request) }))
   const profilesFor = (user: string) => Object.values(config.profiles)
     .filter(profile => !profile.users || profile.users.includes(user))
-  app.get('/api/profiles', async request => profilesFor(identity(request)).map(({ id, label, model, effort }) =>
-    ({ id, label, model: model ?? null, effort: effort ?? null, driver: 'agy' })))
+  app.get('/api/profiles', async request => profilesFor(identity(request)).map(profile => {
+    const { id, label, driver, model, effort } = profile
+    const base = capabilities.get(id)
+    return { id, label, driver, model: model ?? null, effort: effort ?? null, account: queue.account(id),
+      models: (profile.models.length ? profile.models.map(entry => entry.id) : [model ?? null])
+        .map(id => ({ id, capabilities: modelCapabilities(profile, id, base) })) }
+  }))
   app.get('/api/chats', async request => {
     const user = identity(request)
     return (db.prepare('SELECT * FROM chats ORDER BY updated_at DESC,id').all() as Chat[])
@@ -142,12 +158,19 @@ export async function createServer(config: Config, driver: Driver = new AgyDrive
     if (chat.owner !== user) throw new HttpError(403, 'Chat owner required')
     const data = body(request)
     const profileId = string(data.profileId, 100)
-    if (!profilesFor(user).some(profile => profile.id === profileId)) throw new HttpError(404, 'Profile not found')
+    const profile = profilesFor(user).find(profile => profile.id === profileId)
+    if (!profile) throw new HttpError(404, 'Profile not found')
+    const model = data.model === undefined && chat.profile_id === profileId ? chat.selected_model
+      : data.model == null ? null : string(data.model, 160)
+    if (model && model !== profile.model && !profile.models.some(entry => entry.id === model)) {
+      throw new HttpError(400, 'Unknown model')
+    }
+    const available = modelCapabilities(profile, model ?? profile.model, capabilities.get(profileId)).efforts
     const effort = data.effort ?? null
-    if (effort !== null && (typeof effort !== 'string' || !['low', 'medium', 'high', 'xhigh', 'max'].includes(effort))) {
+    if (effort !== null && (typeof effort !== 'string' || !efforts.some(level => level === effort) || !available.includes(effort))) {
       throw new HttpError(400, 'Invalid effort')
     }
-    await queue.changeProfile(chat.id, profileId, effort)
+    await queue.changeProfile(chat.id, profileId, effort, model, data.carryContext === true)
     return summary(chatById(db, chat.id)!, user)
   })
   app.put('/api/chats/:id/preferences', async request => {
@@ -219,30 +242,33 @@ export async function createServer(config: Config, driver: Driver = new AgyDrive
     return reply.type(file.mime).header('Content-Length', file.size).header('Cache-Control', 'private, no-store')
       .header('X-Content-Type-Options', 'nosniff').send(file.stream)
   })
-  app.get('/api/chats/:id/goal', async request => getGoal(requireChat(request).chat.id) ?? null)
+  app.get('/api/chats/:id/goal', async request => {
+    const { chat } = requireChat(request)
+    return query(request).refresh === '1' ? queue.goal(chat.id, { type: 'get' }, Boolean(chatCapabilities(chat)?.nativeGoal))
+      : getGoal(chat.id)
+  })
   app.post('/api/chats/:id/goal', async request => {
     const { chat } = requireChat(request)
     const data = body(request)
     const status = data.status ?? 'active'
     if (status !== 'active' && status !== 'paused' && status !== 'completed') throw new HttpError(400, 'Invalid goal status')
     const goal: Goal = { text: string(data.text ?? getGoal(chat.id)?.text, 3000), status, updatedAt: Date.now() }
-    transaction(db, () => {
-      db.prepare(`INSERT INTO goals VALUES (?,?,?,?) ON CONFLICT(chat_id) DO UPDATE SET
-        text=excluded.text,status=excluded.status,updated_at=excluded.updated_at`)
-        .run(chat.id, goal.text, goal.status, goal.updatedAt)
-      hub.append(chat.id, 'goal', goal)
-    })
-    hub.notify()
-    return goal
+    return queue.goal(chat.id, { type: 'set', goal }, Boolean(chatCapabilities(chat)?.nativeGoal))
   })
-  app.post('/api/chats/:id/goal/clear', async request => {
+  app.post('/api/chats/:id/goal/:action', async request => {
     const { chat } = requireChat(request)
-    transaction(db, () => {
-      db.prepare('DELETE FROM goals WHERE chat_id=?').run(chat.id)
-      hub.append(chat.id, 'goal', null)
-    })
-    hub.notify()
-    return null
+    const { action } = request.params as Params & { action: string }
+    if (action !== 'pause' && action !== 'resume' && action !== 'clear') throw new HttpError(404, 'Unknown goal action')
+    const caps = chatCapabilities(chat)
+    if (action !== 'clear' && caps?.nativeGoal && !caps.goalPause) throw new HttpError(409, 'Goal pause is unavailable')
+    return queue.goal(chat.id, { type: action }, Boolean(caps?.nativeGoal))
+  })
+  app.post('/api/chats/:id/approval', async request => {
+    const { chat } = requireChat(request)
+    const data = body(request)
+    if (data.decision !== 'allow' && data.decision !== 'deny') throw new HttpError(400, 'Invalid approval response')
+    await queue.replyToApproval(chat.id, string(data.requestId, 100), data.decision)
+    return { answered: true }
   })
   app.get('/api/chats/:id/delegates', async request => db.prepare(`SELECT id,title,status,detail,message_id AS messageId,
     started_at AS startedAt,finished_at AS finishedAt FROM delegates WHERE chat_id=? ORDER BY started_at DESC LIMIT 100`)

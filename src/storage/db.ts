@@ -73,7 +73,13 @@ const migrations = [`
     chat_id TEXT PRIMARY KEY REFERENCES chats(id), used INTEGER NOT NULL,
     context_limit INTEGER, updated_at INTEGER NOT NULL
   );
-`, `ALTER TABLE chats ADD COLUMN effort TEXT;`]
+`, `ALTER TABLE chats ADD COLUMN effort TEXT;`, `
+  ALTER TABLE chats ADD COLUMN selected_model TEXT;
+  ALTER TABLE session_segments ADD COLUMN selected_model TEXT;
+  ALTER TABLE session_segments ADD COLUMN carry_text TEXT;
+  ALTER TABLE session_segments ADD COLUMN carry_sent INTEGER NOT NULL DEFAULT 0;
+  CREATE INDEX messages_segment_page ON messages(segment_id, created_at, row_id);
+`]
 
 export function transaction<T>(db: DatabaseSync, run: () => T): T {
   db.exec('BEGIN IMMEDIATE')

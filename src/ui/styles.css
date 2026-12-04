@@ -2414,3 +2414,30 @@ textarea:focus-visible,
 @media (min-width: 1200px) {
   .backdrop--panel { display: none; }
 }
+
+.process-note {
+  width: fit-content;
+  max-width: 100%;
+  margin: 0 auto var(--sp-3);
+  padding: var(--sp-1) var(--sp-2);
+  border-radius: var(--r-sm);
+  color: var(--status-sleep);
+  background: var(--status-sleep-bg);
+  font-size: 13px;
+}
+.approval-card {
+  margin-bottom: var(--sp-3);
+  border-radius: var(--r-lg);
+  padding: var(--sp-3);
+  background: var(--status-warn-bg);
+  color: var(--status-warn);
+}
+.approval-card pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 12rem; overflow: auto; }
+.approval-actions { display: flex; flex-wrap: wrap; gap: var(--sp-2); }
+.driver-group, .profile-group { display: grid; min-width: 0; gap: var(--sp-2); }
+.driver-group + .driver-group { margin-top: var(--sp-4); }
+.driver-group h3 { margin: 0; }
+.profile-group__name { color: var(--text-secondary); font-size: 14px; overflow-wrap: anywhere; }
+.carry-context { display: flex; gap: var(--sp-2); min-height: 44px; align-items: center; font-size: 14px; }
+.quota { display: grid; gap: var(--sp-1); font-size: 13px; }
+.quota progress { width: 100%; accent-color: var(--accent); }

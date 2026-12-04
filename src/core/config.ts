@@ -3,9 +3,16 @@ import { resolve, sep } from 'node:path'
 import { parse } from 'smol-toml'
 
 export type Identity = { id: string }
+export const driverNames = ['agy', 'codex', 'claude', 'openai-compat'] as const
+export type DriverName = typeof driverNames[number]
+export const efforts = ['low', 'medium', 'high', 'xhigh', 'max'] as const
+export type Model = { id: string; images?: boolean; contextTokens?: number; efforts?: string[] }
 export type Profile = {
   id: string
   label: string
+  driver: DriverName
+  models: Model[]
+  endpoint?: { baseUrl: string; apiKeyEnv?: string; streamUsage: boolean }
   cwd: string
   model?: string
   effort?: string
@@ -53,6 +60,14 @@ function integer(value: unknown, min: number, max: number) {
   return number
 }
 
+function idleMinutes(value: unknown) {
+  const minutes = typeof value === 'string' && value.trim() ? Number(value) : value
+  if (typeof minutes !== 'number' || !Number.isFinite(minutes) || minutes < 0 || minutes > 1440) {
+    throw new Error('Expected idle_minutes between 0 and 1440')
+  }
+  return minutes * 60_000
+}
+
 export function loadConfig(env: NodeJS.ProcessEnv = process.env) {
   // Explicit environment wins over the local dotenv file in start.sh.
   const path = resolve(env.COCKPIT_CONFIG ?? 'config.toml')
@@ -86,9 +101,31 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env) {
       if (env[key] !== undefined) profileEnv[key] = env[key]
     }
     const effort = optional(profile.effort)
-    if (effort && !['low', 'medium', 'high', 'xhigh', 'max'].includes(effort)) throw new Error('Invalid profile effort')
+    if (effort && !efforts.some(level => level === effort)) throw new Error('Invalid profile effort')
     const cwd = resolve(string((id === 'default' ? env.COCKPIT_CWD : undefined) ?? profile.cwd, '.'))
-    profiles[id] = { id, label: string(profile.label, id), cwd, model: optional(profile.model), effort,
+    const driver = string(profile.driver, 'agy') as DriverName
+    if (!driverNames.includes(driver)) throw new Error('Unknown driver')
+    const models = Object.entries(object(profile.models)).map(([id, value]): Model => {
+      const model = object(value)
+      if (model.images !== undefined && typeof model.images !== 'boolean') throw new Error('Expected model.images boolean')
+      const levels = model.efforts === undefined ? undefined : strings(model.efforts)
+      if (levels?.some(level => !efforts.some(effort => level === effort))) throw new Error('Invalid model effort')
+      return { id, images: model.images as boolean | undefined, efforts: levels,
+        contextTokens: model.context_tokens === undefined ? undefined : integer(model.context_tokens, 32, 10_000_000) }
+    })
+    let endpoint: Profile['endpoint']
+    if (driver === 'openai-compat') {
+      const base = new URL(string(profile.base_url))
+      if (!['http:', 'https:'].includes(base.protocol) || base.username || base.password || base.search || base.hash) {
+        throw new Error('Invalid OpenAI-compatible base URL')
+      }
+      endpoint = { baseUrl: base.href.replace(/\/$/, ''), apiKeyEnv: optional(profile.api_key_env),
+        streamUsage: profile.stream_usage === true }
+      if (!models.length) throw new Error('Configure at least one OpenAI-compatible model')
+    }
+    const model = optional(profile.model) ?? models[0]?.id
+    if (model && models.length && !models.some(entry => entry.id === model)) throw new Error('Default model is missing from the catalog')
+    profiles[id] = { id, label: string(profile.label, id), cwd, driver, models, endpoint, model, effort,
       env: profileEnv, args: strings(profile.args), users: profile.users === undefined ? undefined : strings(profile.users) }
   }
   if (legacy.sources !== undefined && !Array.isArray(legacy.sources)) throw new Error('Expected legacy.sources array')
@@ -110,7 +147,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env) {
   return {
     host, port: integer(env.COCKPIT_PORT ?? server.port ?? 4310, 0, 65535),
     dataDir: resolve(string(env.COCKPIT_DATA_DIR ?? server.data_dir, './var')),
-    idleMs: integer(env.COCKPIT_IDLE_MINUTES ?? server.idle_minutes ?? 0, 0, 1440) * 60_000,
+    idleMs: idleMinutes(env.COCKPIT_IDLE_MINUTES ?? server.idle_minutes ?? 5),
     mode, localUser: string(env.COCKPIT_LOCAL_USER ?? auth.local_user, 'local'),
     trustedProxies: strings(env.COCKPIT_TRUSTED_PROXIES?.split(',').map(s => s.trim()) ?? auth.trusted_proxies, loopback),
     origin: optional(env.COCKPIT_ORIGIN ?? server.origin),

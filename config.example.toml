@@ -2,9 +2,9 @@
 host = "127.0.0.1"
 port = 4310
 data_dir = "./var"
-# Idle time of 0 closes the CLI after draining the current queue.
-idle_minutes = 0
-# origin = "https://cockpit.example.org"
+# Minutes before sleeping after the queue drains. Use 0 for immediate sleep.
+idle_minutes = 5
+# origin = "https://cockpit.example"
 
 [auth]
 mode = "local"
@@ -22,13 +22,45 @@ codex = "codex"
 claude = "claude"
 
 [profiles.default]
-label = "Локальный профиль"
+label = "Antigravity"
+driver = "agy"
 cwd = "."
 # model = "your-agy-model"
 # effort = "medium"
 # users = ["local"]  # Optional profile-specific access list
 # pass_env = ["GEMINI_API_KEY"]
 # env = { XDG_CONFIG_HOME = "./var/agy-config" }
+
+# Uncomment the profiles for the drivers you use.
+# [profiles.codex]
+# label = "Codex"
+# driver = "codex"
+# cwd = "."
+# model = "your-codex-model"
+# effort = "medium"
+# pass_env = ["CODEX_HOME"]
+
+# [profiles.claude]
+# label = "Claude"
+# driver = "claude"
+# cwd = "."
+# model = "your-claude-model"
+# effort = "medium"
+# pass_env = ["CLAUDE_CONFIG_DIR"]
+
+# [profiles.api]
+# label = "OpenAI-compatible"
+# driver = "openai-compat"
+# cwd = "."
+# base_url = "http://127.0.0.1:8080/v1"
+# api_key_env = "COCKPIT_COMPAT_API_KEY"
+# stream_usage = true
+# model = "your-api-model"
+#
+# [profiles.api.models."your-api-model"]
+# context_tokens = 8192
+# images = false
+# efforts = ["low", "medium", "high"]
 
 # [[legacy.sources]]
 # id = "example-transcript"

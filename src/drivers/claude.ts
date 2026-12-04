@@ -1,0 +1,153 @@
+import { execFile } from 'node:child_process'
+import { promisify } from 'node:util'
+import type { Profile } from '../core/config.js'
+import { cliEnv, DriverEvents, imageData, promptText, Stdio, type JsonFrame } from './transport.js'
+import type { Capabilities, Driver, DriverSession, NativeSession, SessionSpec, TurnInput } from './types.js'
+
+const exec = promisify(execFile)
+const streamArgs = ['-p', '--verbose', '--input-format', 'stream-json', '--output-format', 'stream-json', '--include-partial-messages']
+export const claudeCapabilities: Capabilities = { lifecycle: 'process-per-turn', resume: true, images: true,
+  contextUsage: true, delegates: false, interruptTurn: true, nativeGoal: false, approvals: false }
+
+export class ClaudeDriver implements Driver {
+  constructor(private readonly binary: string) {}
+  async probe(profile: Profile) {
+    const { stdout } = await exec(this.binary, ['--help'], { cwd: profile.cwd, env: cliEnv(profile), timeout: 5000 })
+    if (!['--resume', '--include-partial-messages', '--input-format', '--output-format', 'stream-json'].every(flag => stdout.includes(flag))) {
+      throw new Error('Claude is missing the stream-json resume protocol')
+    }
+    return claudeCapabilities
+  }
+  async open(spec: SessionSpec, resume?: NativeSession) {
+    if (resume && resume.profileId !== spec.profile.id) throw new Error('Native session belongs to another profile')
+    return new ClaudeSession(this.binary, spec, resume?.id)
+  }
+}
+
+type Turn = { id: string; io?: Stdio; staged: boolean; initialized?: boolean; stopped: boolean; accepted: boolean; text: string;
+  messages: Map<string, string>; tools: Set<string>; seenTools: Set<string>; used?: number; terminal?: JsonFrame }
+
+class ClaudeSession implements DriverSession {
+  private readonly output: DriverEvents
+  readonly events
+  private turn?: Turn
+  private closed = false
+  constructor(private readonly binary: string, private readonly spec: SessionSpec, private nativeId?: string) {
+    this.output = new DriverEvents(spec.generation)
+    this.events = this.output.read()
+  }
+
+  async send(input: TurnInput) {
+    if (this.closed || this.turn) throw new Error('Claude session is unavailable')
+    const turn: Turn = { id: input.id, staged: false, stopped: false, accepted: false, text: '',
+      messages: new Map(), tools: new Set(), seenTools: new Set() }
+    this.turn = turn
+    const text = promptText(input)
+    const images = await Promise.all(input.attachments.map(async file =>
+      ({ type: 'image', source: { type: 'base64', ...await imageData(file.path) } })))
+    if (turn.stopped || this.closed) {
+      this.finish(turn)
+      return
+    }
+    const args = [...streamArgs]
+    if (this.nativeId) args.push('--resume', this.nativeId)
+    if (this.spec.model) args.push('--model', this.spec.model)
+    if (this.spec.effort) args.push('--effort', this.spec.effort)
+    const io = new Stdio(this.binary, [...args, ...this.spec.profile.args], this.spec.profile, frame => this.line(turn, frame))
+    turn.io = io
+    void io.exited.then(() => this.finish(turn))
+    turn.staged = true
+    await io.write({ type: 'user', session_id: this.nativeId ?? '', parent_tool_use_id: null,
+      message: { role: 'user', content: [...(text ? [{ type: 'text', text }] : []), ...images] } })
+  }
+
+  private accept(turn: Turn, id?: string) {
+    if (!this.nativeId || turn.accepted) return
+    turn.accepted = true
+    this.output.emit({ type: 'accepted', turnId: turn.id, nativeId: id })
+  }
+
+  private tool(turn: Turn, block: JsonFrame) {
+    const id = block.type === 'tool_use' ? block.id : block.tool_use_id
+    if (typeof id !== 'string') return
+    if (block.type === 'tool_use') {
+      if (turn.seenTools.has(id)) return
+      turn.seenTools.add(id)
+      turn.tools.add(id)
+    } else turn.tools.delete(id)
+    this.output.emit({ type: 'toolStep', turnId: turn.id, action: block.name ?? 'Результат инструмента',
+      stepCount: turn.seenTools.size, activeToolCount: turn.tools.size })
+  }
+
+  private usage(turn: Turn, usage?: JsonFrame, limit: number | null = null) {
+    if (Number.isFinite(usage?.input_tokens)) {
+      turn.used = usage!.input_tokens + (usage!.cache_read_input_tokens ?? 0) + (usage!.cache_creation_input_tokens ?? 0)
+    }
+    if (turn.used !== undefined) this.output.emit({ type: 'usage', turnId: turn.id, used: turn.used, limit })
+  }
+
+  private line(turn: Turn, frame: JsonFrame) {
+    if (this.turn !== turn || turn.terminal || turn.stopped) return
+    if (frame.type === 'system' && frame.subtype === 'init') {
+      if (typeof frame.session_id !== 'string' || (this.nativeId && this.nativeId !== frame.session_id)) {
+        void turn.io?.close('SIGTERM')
+        return
+      }
+      turn.initialized = true
+      this.nativeId = frame.session_id
+      this.output.emit({ type: 'ready', nativeId: this.nativeId, model: frame.model })
+    }
+    if (!turn.initialized || (frame.session_id && frame.session_id !== this.nativeId)) return
+    if (frame.type === 'stream_event') {
+      const event = frame.event
+      if (event?.type === 'message_start') {
+        this.accept(turn, event.message?.id)
+        this.usage(turn, event.message?.usage)
+      } else if (event?.type === 'content_block_delta' && event.delta?.type === 'text_delta'
+        && typeof event.delta.text === 'string') {
+        this.accept(turn)
+        turn.text += event.delta.text
+        this.output.emit({ type: 'textDelta', turnId: turn.id, text: event.delta.text })
+      } else if (event?.type === 'content_block_start' && event.content_block?.type === 'tool_use') {
+        this.accept(turn)
+        this.tool(turn, event.content_block)
+      }
+    } else if (frame.type === 'assistant' && Array.isArray(frame.message?.content)) {
+      if (!frame.error) this.accept(turn, frame.message.id ?? frame.uuid)
+      const text = frame.message.content.filter((block: JsonFrame) => block.type === 'text').map((block: JsonFrame) => block.text).join('')
+      if (text) turn.messages.set(frame.message.id ?? frame.uuid ?? String(turn.messages.size), text)
+      for (const block of frame.message.content) if (block.type === 'tool_use') this.tool(turn, block)
+      this.usage(turn, frame.message.usage)
+    } else if (frame.type === 'user' && Array.isArray(frame.message?.content)) {
+      for (const block of frame.message.content) if (block.type === 'tool_result') this.tool(turn, block)
+    } else if (frame.type === 'result') {
+      turn.terminal = frame
+      if (!frame.is_error && frame.subtype === 'success') this.accept(turn, frame.uuid)
+      const models = Object.values(frame.modelUsage ?? {}) as { contextWindow?: number }[]
+      this.usage(turn, turn.used === undefined ? frame.usage : undefined, models.length === 1 ? models[0].contextWindow ?? null : null)
+      void turn.io?.close()
+    }
+  }
+
+  private finish(turn: Turn) {
+    if (this.turn !== turn) return
+    this.turn = undefined
+    const result = turn.terminal
+    const text = [...turn.messages.values()].join('\n\n') || turn.text ||
+      (result?.subtype === 'success' && typeof result.result === 'string' ? result.result : '')
+    this.output.emit({ type: 'turnEnd', turnId: turn.id, text, safeToRetry: !turn.staged,
+      outcome: turn.stopped ? 'interrupted' : result?.subtype === 'success' && !result.is_error ? 'completed' : 'failed' })
+  }
+
+  async interrupt(turnId: string) {
+    const turn = this.turn
+    if (turn?.id !== turnId || turn.terminal) return
+    turn.stopped = true
+    await turn.io?.close('SIGINT')
+  }
+  async close() {
+    this.closed = true
+    if (this.turn) await this.interrupt(this.turn.id)
+    this.output.close()
+  }
+}

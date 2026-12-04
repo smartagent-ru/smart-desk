@@ -1,17 +1,30 @@
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { once } from 'node:events'
-import { readFile } from 'node:fs/promises'
-import { join } from 'node:path'
+import { readFile, writeFile } from 'node:fs/promises'
+import { join, resolve } from 'node:path'
 import { test } from 'node:test'
 import { chromium } from 'playwright'
 import { fixture, png, scratch, until } from './helpers.mjs'
 
 test('release RSS and responsive real REST/WS UI', { timeout: 90_000 }, async t => {
   const { directory, clean } = await scratch()
+  const config = join(directory, 'smoke.toml')
+  const codexLog = JSON.stringify(join(directory, 'codex.ndjson'))
+  await writeFile(config, `
+[profiles.default]
+driver = "agy"
+
+[profiles.codex]
+driver = "codex"
+label = "Синтетический профиль"
+model = "fixture-codex"
+env = { FAKE_CODEX_LOG = ${codexLog} }
+`)
   const server = spawn(process.execPath, ['dist/server/index.js'], {
-    env: { ...process.env, COCKPIT_DATA_DIR: directory, COCKPIT_PORT: '0',
-      COCKPIT_HOST: '127.0.0.1', COCKPIT_AUTH_MODE: 'local', COCKPIT_AGY_BIN: fixture },
+    env: { ...process.env, COCKPIT_CONFIG: config, COCKPIT_DATA_DIR: directory, COCKPIT_PORT: '0', COCKPIT_IDLE_MINUTES: '0',
+      COCKPIT_HOST: '127.0.0.1', COCKPIT_AUTH_MODE: 'local', COCKPIT_AGY_BIN: fixture,
+      COCKPIT_CODEX_BIN: resolve('tests/fixtures/fake-codex.mjs') },
     stdio: ['ignore', 'pipe', 'pipe']
   })
   let output = ''
@@ -33,15 +46,18 @@ test('release RSS and responsive real REST/WS UI', { timeout: 90_000 }, async t 
     return output.match(/listening at (http:\/\/127\.0\.0\.1:\d+)/)?.[1]
   })
   assert.equal((await fetch(address + '/api/health')).status, 200)
-  async function rss() {
+  async function memory() {
     const status = await readFile(`/proc/${server.pid}/status`, 'utf8')
     const kib = Number(status.match(/^VmRSS:\s+(\d+)\s+kB/m)?.[1])
     assert.ok(kib > 0 && kib <= 97_656, `RSS ${kib} KiB exceeds 100 MB`)
     const children = await readFile(`/proc/${server.pid}/task/${server.pid}/children`, 'utf8')
     assert.equal(children.trim(), '', 'The RSS check requires no child CLI')
-    return kib
+    const rollup = await readFile(`/proc/${server.pid}/smaps_rollup`, 'utf8')
+    const pss = Number(rollup.match(/^Pss:\s+(\d+)\s+kB/m)?.[1])
+    assert.ok(pss > 0)
+    return `RSS=${kib} KiB, PSS=${pss} KiB, child CLI=0`
   }
-  t.diagnostic(`release pid=${server.pid} idle RSS=${await rss()} KiB, child CLI=0`)
+  t.diagnostic(`release pid=${server.pid} idle ${await memory()}`)
   async function post(path, body) {
     const response = await fetch(address + path, { method: 'POST',
       headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
@@ -118,6 +134,27 @@ test('release RSS and responsive real REST/WS UI', { timeout: 90_000 }, async t 
         else await page.getByRole('button', { name: 'Тёмная', exact: true }).click()
         if (width === 390) await page.getByRole('button', { name: 'Переключить тему' }).click()
         await page.locator('html[data-theme=dark]').waitFor()
+        if (width === 1440) {
+          await page.getByTitle('Модель, усилие и аккаунт').click()
+          const model = page.getByRole('dialog', { name: 'Модель, усилие и аккаунт' })
+          await model.getByRole('button', { name: /^fixture-codex/ }).click()
+          await model.waitFor({ state: 'hidden' })
+          await page.getByText('Codex · Синтетический профиль', { exact: true }).waitFor()
+          await initialMessage.waitFor()
+          await page.getByRole('button', { name: 'Делегаты и детали чата' }).click()
+          await page.getByRole('tab', { name: 'Цель' }).click()
+          await page.getByRole('textbox', { name: 'Текст цели' }).fill('Цель Codex')
+          await page.getByRole('button', { name: 'Сохранить цель' }).click()
+          await page.getByText('/goal · Активна').waitFor()
+          await page.getByRole('button', { name: 'Закрыть панель деталей' }).click()
+          await page.getByRole('textbox', { name: 'Текст сообщения' }).fill('approval')
+          await page.getByRole('button', { name: 'Отправить сообщение' }).click()
+          const approval = feed.getByRole('group', { name: 'Запрос разрешения' })
+          await approval.getByText('fixture-action').waitFor()
+          await approval.getByRole('button', { name: 'Разрешить', exact: true }).click()
+          await approval.waitFor({ state: 'hidden' })
+          await feed.locator('article:not(.msg--streaming)').getByText('Codex: approval', { exact: true }).waitFor()
+        }
         assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth &&
           document.querySelector('.app-shell').scrollWidth <= innerWidth), true)
         if (process.env.COCKPIT_SMOKE_SCREENSHOTS) await page.screenshot({ path: join('var', `smoke-${width}.png`) })
@@ -126,5 +163,5 @@ test('release RSS and responsive real REST/WS UI', { timeout: 90_000 }, async t 
     })
   }
   await until(async () => (await readFile(`/proc/${server.pid}/task/${server.pid}/children`, 'utf8')).trim() === '')
-  t.diagnostic(`release pid=${server.pid} after UI turns RSS=${await rss()} KiB, child CLI=0`)
+  t.diagnostic(`release pid=${server.pid} after UI turns ${await memory()}`)
 })

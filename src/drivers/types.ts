@@ -1,5 +1,5 @@
 import type { Profile } from '../core/config.js'
-import type { Delegate, Goal, Quote, TurnOutcome } from '../shared/protocol.js'
+import type { Account, Delegate, Goal, Quote, TurnOutcome } from '../shared/protocol.js'
 
 export interface Capabilities {
   lifecycle: 'process-per-chat' | 'process-per-turn' | 'shared-process' | 'http'
@@ -9,6 +9,7 @@ export interface Capabilities {
   delegates: boolean
   interruptTurn: boolean
   nativeGoal: boolean
+  goalPause?: boolean
   approvals: boolean
 }
 export interface SessionSpec {
@@ -18,6 +19,7 @@ export interface SessionSpec {
   model?: string
   effort?: string
   generation: number
+  segmentId?: number
 }
 export interface NativeSession { id: string; profileId: string }
 export interface TurnInput {
@@ -26,18 +28,24 @@ export interface TurnInput {
   quote: Quote | null
   attachments: { id: string; path: string }[]
   goal?: string
+  messageId?: string
+  context?: string
 }
 export type ApprovalDecision = 'allow' | 'deny'
-export type GoalAction = { type: 'get' | 'clear' } | { type: 'set'; goal: Goal }
+export type GoalAction = { type: 'get' | 'clear' | 'pause' | 'resume' } | { type: 'set'; goal: Goal }
 export type GoalSnapshot = Goal | null
 type Event = { generation: number; turnId?: string; nativeId?: string }
 export type DriverEvent = Event & (
   | { type: 'ready'; model?: string }
   | { type: 'accepted' }
+  | { type: 'account'; account: Account | null }
+  | { type: 'approvalResolved'; requestId: string }
+  | { type: 'background'; busy: boolean }
+  | { type: 'backgroundEnd'; text: string }
   | { type: 'textDelta'; text: string }
   | { type: 'toolStep'; action: string; stepCount: number; activeToolCount: number }
   | { type: 'usage'; used: number; limit: number | null }
-  | { type: 'delegate'; delegate: Delegate }
+  | { type: 'delegate'; delegate: Delegate; dependent?: boolean }
   | { type: 'goal'; goal: GoalSnapshot }
   | { type: 'approvalRequired'; requestId: string; action: string }
   | { type: 'turnEnd'; outcome: Exclude<TurnOutcome, 'pending'>; text: string; safeToRetry: boolean }
@@ -49,6 +57,7 @@ export interface Driver {
 }
 export interface DriverSession {
   events: AsyncIterable<DriverEvent>
+  waitUntilIdle?(signal: AbortSignal): Promise<void>
   send(turn: TurnInput): Promise<void>
   interrupt(turnId: string): Promise<void>
   close(): Promise<void>
