@@ -64,23 +64,51 @@ export async function importJsonl(db: Db, source: ImportSource, hub?: Hub, files
     let offset = saved?.inode === inode && Number(saved.offset) <= info.size ? Number(saved.offset) : 0
     if (offset && await fingerprint(offset) !== saved?.fingerprint) offset = 0
     const segment = transaction(db, () => {
+      const now = Date.now()
       const chat = chatById(db, source.chatId)
-      if (chat && (chat.owner !== source.owner || chat.profile_id !== source.profileId)) {
-        throw new Error('Legacy manifest disagrees with chat owner or profile')
-      }
+      if (chat && chat.owner !== source.owner) throw new Error('Legacy manifest disagrees with chat owner')
       if (!chat) createChat(db, { id: source.chatId, title: source.title, owner: source.owner, profileId: source.profileId })
       const addAlias = db.prepare('INSERT OR IGNORE INTO chat_aliases VALUES (?,?)')
       for (const alias of [...source.aliases, ...(source.nativeId ? [source.nativeId] : [])]) addAlias.run(alias, source.chatId)
-      const current = db.prepare('SELECT id,chat_id FROM session_segments WHERE source_id=?').get(source.id)
-      if (current) {
-        if (current.chat_id !== source.chatId) throw new Error('Legacy source already belongs to another chat')
-        return Number(current.id)
+      const current = db.prepare('SELECT id,chat_id,source_prefs FROM session_segments WHERE source_id=?').get(source.id)
+      if (current && current.chat_id !== source.chatId) throw new Error('Legacy source already belongs to another chat')
+      const prefs = source.pinned !== undefined || source.routerLocked !== undefined || source.cwd || source.model ||
+        source.folder || source.resumeDriver
+        ? JSON.stringify([source.title, source.profileId, source.cwd, source.model, source.pinned, source.routerLocked,
+          source.folder, source.resumeDriver, source.nativeId]) : null
+      if (prefs && prefs !== current?.source_prefs) {
+        if (source.folder) {
+          db.prepare('INSERT INTO folders(id,owner,name) VALUES (?,?,?) ON CONFLICT(owner,name) DO NOTHING')
+            .run(randomUUID(), source.owner, source.folder)
+        }
+        db.prepare(`UPDATE chats SET title=?,cwd=coalesce(?,cwd),
+          pinned_at=CASE WHEN ? IS NULL THEN pinned_at WHEN ? THEN coalesce(pinned_at,?) ELSE NULL END,
+          router_locked=coalesce(?,router_locked),
+          folder=coalesce((SELECT id FROM folders WHERE owner=? AND name=?),folder) WHERE id=?`)
+          .run(source.title, source.cwd ?? null, source.pinned === undefined ? null : 1, source.pinned ? 1 : 0, now,
+            source.routerLocked === undefined ? null : Number(source.routerLocked), source.owner, source.folder ?? null, source.chatId)
+        db.prepare(`UPDATE chats SET profile_id=?,selected_model=? WHERE id=? AND NOT EXISTS
+          (SELECT 1 FROM session_segments WHERE chat_id=? AND source_id IS NULL)`)
+          .run(source.profileId, source.model ?? null, source.chatId, source.chatId)
+        hub?.append(source.chatId, 'chat', {})
+        if (current) db.prepare(`UPDATE session_segments SET profile_id=?,driver=?,source_resume=?,source_prefs=?,
+          model=?,selected_model=?,native_id=? WHERE id=?`)
+          .run(source.profileId, source.resumeDriver ?? (source.format === 'normalized' ? 'agy' : source.format),
+            Number(Boolean(source.resumeDriver)), prefs, source.model ?? null, source.model ?? null, source.nativeId ?? null, current.id)
       }
-      const result = db.prepare(`INSERT INTO session_segments(chat_id,profile_id,native_id,source_id,created_at,writable)
-        VALUES (?,?,?,?,?,0)`).run(source.chatId, source.profileId, source.nativeId ?? null, source.id, Date.now())
+      if (current) return Number(current.id)
+      const result = db.prepare(`INSERT INTO session_segments
+        (chat_id,profile_id,native_id,source_id,created_at,writable,driver,model,selected_model,source_resume,source_prefs)
+        VALUES (?,?,?,?,?,0,?,?,?,?,?)`).run(source.chatId, source.profileId, source.nativeId ?? null, source.id, now,
+          source.resumeDriver ?? (source.format === 'normalized' ? 'agy' : source.format),
+          source.model ?? null, source.model ?? null, Number(Boolean(source.resumeDriver)), prefs)
       hub?.append(source.chatId, 'history', {})
       return Number(result.lastInsertRowid)
     })
+    const resumed = () => source.resumeDriver && db.prepare(`SELECT 1 FROM session_segments
+      WHERE chat_id=? AND source_id IS NULL AND native_id=? AND driver=? LIMIT 1`)
+      .get(source.chatId, source.nativeId!, source.resumeDriver)
+    if (resumed()) return { inserted: 0, skipped: 0, offset }
     let inserted = 0
     let skipped = 0
     let readAt = offset
@@ -133,6 +161,7 @@ export async function importJsonl(db: Db, source: ImportSource, hub?: Hub, files
       else { pending = Buffer.alloc(0); tooLong = true }
       readAt += bytesRead
       const mark = await fingerprint(offset)
+      if (resumed()) break
       transaction(db, () => {
         for (const { value, key, ids } of records) {
           const id = randomUUID()

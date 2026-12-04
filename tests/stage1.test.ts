@@ -412,3 +412,75 @@ test('Wave 1: concise thinking and tool summaries survive reopening SQLite', asy
       JSON.stringify(steps))
   } finally { reopened.close() }
 })
+
+test('Wave 2: scheduled messages survive restart and enter the regular queue once', async t => {
+  const { app, config, db, create, call, messages, scheduler } = await setup(t)
+  const chat = await create()
+  config.acl.bob = [chat]
+  const url = `/api/chats/${chat}/scheduled`
+  const queueUrl = `/api/chats/${chat}/queue`
+  assert.equal((await call({ method: 'POST', url: queueUrl + '/pause', payload: { paused: true } })).statusCode, 200)
+  const draftUrl = `/api/chats/${chat}/draft`
+  const draft = (await call({ method: 'PUT', url: draftUrl, payload: { revision: 0, text: 'Future message' } })).json()
+  const runAt = Date.now() + 60_000
+  const created = await call({ method: 'POST', url, payload: { text: 'Future message', runAt, draftRevision: draft.revision } })
+  assert.equal(created.statusCode, 201)
+  const pending = created.json()
+  assert.equal(pending.status, 'pending')
+  assert.equal(pending.ticket, null)
+  assert.equal((await call({ url: draftUrl })).json().text, '')
+  assert.deepEqual((await call({ url, headers: bob })).json(), [])
+  assert.equal((await call({ method: 'DELETE', url: url + '/' + pending.id, headers: bob })).statusCode, 404)
+  assert.equal((await call({ method: 'POST', url, payload: { text: 'Past', runAt: 1 } })).statusCode, 400)
+  const cancelled = (await call({ method: 'POST', url, payload: { text: 'Cancelled', runAt } })).json()
+  assert.equal((await call({ method: 'DELETE', url: url + '/' + cancelled.id })).json().status, 'cancelled')
+  scheduler.tick()
+  assert.deepEqual(await messages(chat), [])
+
+  db.prepare('UPDATE scheduled_messages SET run_at=? WHERE chat_id=?').run(Date.now() - 1, chat)
+  await app.close()
+  const reopened = await createServer(config)
+  try {
+    reopened.scheduler.tick()
+    const request = (path: string) => reopened.app.inject({ url: path, headers: alice })
+    const items = (await request(url)).json()
+    assert.equal(items.find(item => item.id === cancelled.id).status, 'cancelled')
+    const sent = items.find(item => item.id === pending.id)
+    assert.equal(sent.status, 'sent')
+    const waiting = (await request(queueUrl)).json()
+    assert.deepEqual(waiting.items.map(item => [item.ticket, item.text]), [[sent.ticket, 'Future message']])
+    const history = (await request(`/api/chats/${chat}/messages`)).json().messages
+    assert.equal(history.length, 1)
+    assert.equal(history[0].receipt.status, 'queued')
+    assert.equal(history[0].receipt.nativeId, null)
+    assert.equal(history[0].receipt.outcome, 'pending')
+    assert.equal((await reopened.app.inject({ method: 'DELETE', url: url + '/' + pending.id, headers: alice })).statusCode, 409)
+  } finally { await reopened.app.close() }
+})
+
+test('Wave 2: mass model change skips route locks and preserves manual model selection', async t => {
+  const { create, call, config } = await setup(t)
+  config.profiles.default.model = 'fixture-original'
+  config.profiles.default.models = [{ id: 'fixture-original' }, { id: 'fixture-target' }]
+  const ordinary = await create('Ordinary')
+  const locked = await create('Locked')
+  const pinned = await create('Pinned')
+  const archived = await create('Archived')
+  for (const [id, payload] of [[locked, { routerLocked: true }], [pinned, { pinned: true }],
+    [archived, { archived: true }]] as const) {
+    assert.equal((await call({ method: 'PATCH', url: '/api/chats/' + id, payload })).statusCode, 200)
+  }
+  const route = { profileId: 'default', model: 'fixture-target' }
+  const bulk = await call({ method: 'POST', url: '/api/models/bulk', payload: route })
+  assert.equal(bulk.statusCode, 200, bulk.body)
+  assert.deepEqual(bulk.json(), { switched: 1, skippedLocked: 1, ids: [ordinary] })
+  const chats = (await call({ url: '/api/chats' })).json()
+  assert.equal(chats.find(chat => chat.id === ordinary).model, 'fixture-target')
+  for (const id of [locked, pinned, archived]) assert.equal(chats.find(chat => chat.id === id).model, 'fixture-original')
+  assert.equal(chats.find(chat => chat.id === locked).routerLocked, true)
+  const selected = await call({ method: 'POST', url: '/api/models/bulk', payload: { ...route, chatIds: [locked, pinned, pinned] } })
+  assert.deepEqual(selected.json(), { switched: 1, skippedLocked: 1, ids: [pinned] })
+  const manual = await call({ method: 'PUT', url: `/api/chats/${locked}/profile`, payload: route })
+  assert.equal(manual.json().model, 'fixture-target')
+  assert.equal(manual.json().routerLocked, true)
+})

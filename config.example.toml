@@ -72,3 +72,20 @@ cwd = "."
 # format = "normalized"
 # aliases = ["legacy-chat"]
 # attachment_root = "./var/import/images"
+# cwd = "./project"
+# model = "your-agy-model"
+# pinned = true
+# router_locked = true
+# folder = "Проекты"
+# resume = true  # Native transcripts only, using the same CLI profile.
+
+# A shared file or command returns {"accounts":{"default":{"fiveHour":25,"weekly":40,"updatedAt":"2026-01-01T10:00:00Z"}}}.
+# Alternatively use [[quotas.sources]] and set profile to read one flat account object.
+# A command is an argv array executed directly. With profile set it receives the CLI profile environment.
+# [quotas]
+# file = "./var/quotas.json"
+# command = ["./refresh-quotas.sh"]
+#
+# [[quotas.sources]]
+# profile = "default"
+# file = "./var/agy-quota.json"

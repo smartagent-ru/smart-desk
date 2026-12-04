@@ -37,17 +37,22 @@ export class CodexDriver implements Driver {
     } finally { await rm(directory, { recursive: true, force: true }) }
   }
 
-  async open(spec: SessionSpec, resume?: NativeSession) {
-    if (resume && resume.profileId !== spec.profile.id) throw new Error('Native session belongs to another profile')
-    const key = spec.profile.id
-    let connection = this.profiles.get(key)
+  async readAccount(profile: Profile) {
+    const { current, release } = await this.acquire(profile)
+    try { return await current.readAccount() }
+    finally { await release() }
+  }
+
+  private async acquire(profile: Profile, fresh = false) {
+    const key = profile.id
+    let connection = fresh ? undefined : this.profiles.get(key)
     while (connection?.closing) {
       await connection.closing
       connection = this.profiles.get(key)
     }
     if (!connection) {
-      const current = new Connection(this.binary, spec.profile)
-      this.profiles.set(key, current)
+      const current = new Connection(this.binary, profile)
+      if (!fresh) this.profiles.set(key, current)
       void current.io.exited.then(() => {
         if (this.profiles.get(key) === current) this.profiles.delete(key)
       })
@@ -61,13 +66,20 @@ export class CodexDriver implements Driver {
         await current.closing
       }
     }
+    return { current, release }
+  }
+
+  async open(spec: SessionSpec, resume?: NativeSession) {
+    if (resume && resume.profileId !== spec.profile.id) throw new Error('Native session belongs to another profile')
+    const { current, release } = await this.acquire(spec.profile, spec.freshProcess)
+    void current.readAccount().catch(() => {})
     try {
       await current.initialized
       const select = { cwd: spec.cwd, model: spec.model }
       const data = await current.request(resume ? 'thread/resume' : 'thread/start',
         resume ? { ...select, threadId: resume.id, excludeTurns: true } : select)
       if (typeof data.thread?.id !== 'string' || (resume && data.thread.id !== resume.id)) throw new Error('Invalid Codex thread')
-      const session = new CodexSession(current, spec, data.thread.id, release, this.supported.get(key) ?? codexCapabilities)
+      const session = new CodexSession(current, spec, data.thread.id, release, this.supported.get(spec.profile.id) ?? codexCapabilities)
       session.ready(data)
       if (session.supportsGoal) await session.goal({ type: 'get' }).catch(() => {})
       return session
@@ -87,6 +99,8 @@ class Connection {
   private id = 0
   private readonly pending = new Map<number, (frame?: JsonFrame) => void>()
   private account: Account | null = null
+  private reading?: Promise<Account | null>
+  private fetchedAt = 0
 
   constructor(binary: string, profile: Profile) {
     this.io = new Stdio(binary, [...profile.args, 'app-server', '--listen', 'stdio://'], profile, frame => this.line(frame))
@@ -96,14 +110,22 @@ class Connection {
     })
     this.initialized = this.request('initialize', { clientInfo: { name: 'cockpit_lite', version: '0.1.0' },
       capabilities: { experimentalApi: true } }).then(() => this.io.write({ method: 'initialized' }))
-    void this.initialized.then(async () => {
+  }
+
+  readAccount() {
+    if (this.reading) return this.reading
+    if (Date.now() - this.fetchedAt < 60_000) return Promise.resolve(this.account)
+    this.reading = this.initialized.then(async () => {
       const result = await this.request('account/read', { refreshToken: false })
       this.setAccount(result.account)
       if (this.account?.type === 'chatgpt') {
-        const limits = await this.request('account/rateLimits/read', {})
-        this.setQuota(limits.rateLimits)
+        const limits = await this.request('account/rateLimits/read', {}).catch(() => null)
+        if (limits) this.setQuota(limits.rateLimits)
       }
-    }).catch(() => {})
+      this.fetchedAt = Date.now()
+      return this.account
+    }).finally(() => { this.reading = undefined })
+    return this.reading
   }
 
   request(method: string, params: object) {
@@ -125,15 +147,21 @@ class Connection {
   }
   private setAccount(value?: JsonFrame | null) {
     const type = value?.type ?? value?.authMode
-    this.account = typeof type === 'string' ? { type, plan: typeof value?.planType === 'string' ? value.planType : undefined,
-      updatedAt: Date.now() } : null
+    const previous = this.account?.type === type ? this.account : null
+    this.account = typeof type === 'string' ? { ...previous, type,
+      plan: typeof value?.planType === 'string' ? value.planType : previous?.plan, updatedAt: Date.now() } : null
     this.publishAccount()
   }
   private setQuota(value?: JsonFrame) {
     if (!this.account || !value) return
-    const quota = [value.primary, value.secondary].filter(window => Number.isFinite(window?.usedPercent))
-      .map(window => ({ usedPercent: window.usedPercent, windowMinutes: window.windowDurationMins ?? undefined }))
-    this.account = { ...this.account, quota, quotaAt: Date.now() }
+    const windows = new Map(this.account.quota?.map(window => [window.windowMinutes, window]))
+    for (const [index, window] of [value.primary, value.secondary].entries()) {
+      if (!Number.isFinite(window?.usedPercent)) continue
+      const windowMinutes = window.windowDurationMins ?? (index === 0 ? 300 : 10_080)
+      windows.set(windowMinutes, { usedPercent: Math.max(0, Math.min(100, window.usedPercent)), windowMinutes })
+    }
+    if (!windows.size) return
+    this.account = { ...this.account, quota: [...windows.values()], quotaAt: Date.now() }
     this.publishAccount()
   }
   private line(frame: JsonFrame) {
@@ -151,7 +179,7 @@ class Connection {
   }
 }
 
-type Turn = { inputId?: string; nativeId?: string; text: string; messages: Map<string, string>; steps: number; tools: Set<string> }
+type Turn = { compact?: boolean; inputId?: string; nativeId?: string; text: string; messages: Map<string, string>; steps: number; tools: Set<string> }
 const newTurn = (): Turn => ({ text: '', messages: new Map(), steps: 0, tools: new Set() })
 function snapshot(data: JsonFrame | null): Goal | null {
   if (!data || typeof data.objective !== 'string') return null
@@ -192,17 +220,23 @@ class CodexSession implements DriverSession {
   send(input: TurnInput) {
     if (this.active || this.ended || this.closing) throw new Error('Codex thread is unavailable')
     const turn = this.active = { ...newTurn(), inputId: input.id }
+    turn.compact = input.text.trim() === '/compact' && !input.quote && !input.attachments.length
     const text = promptText(input)
     const blocks = [...(text ? [{ type: 'text', text }] : []),
       ...input.attachments.filter(isImageAttachment).map(({ path }) => ({ type: 'localImage', path }))]
-    this.starting = this.connection.request('turn/start', { threadId: this.threadId, input: blocks,
-      clientUserMessageId: input.id, model: this.spec.model, effort: this.spec.effort }).then(response => {
+    const request = turn.compact ? this.connection.request('thread/compact/start', { threadId: this.threadId })
+      : this.connection.request('turn/start', { threadId: this.threadId, input: blocks,
+        clientUserMessageId: input.id, model: this.spec.model, effort: this.spec.effort })
+    this.starting = request.then(response => {
+      if (turn.compact) return
       if (typeof response.turn?.id !== 'string') throw new Error('Missing Codex turn ID')
       turn.nativeId = response.turn.id
       this.output.emit({ type: 'accepted', turnId: turn.inputId, nativeId: turn.nativeId })
+    }).catch(error => {
+      this.active = undefined
+      throw error
     }).finally(() => {
       this.starting = undefined
-      if (!turn.nativeId) this.active = undefined
       const frames = this.early
       this.early = []
       for (const frame of frames) this.frame(frame)
@@ -304,6 +338,11 @@ class CodexSession implements DriverSession {
   }
 
   private turnFrame(nativeId: string, method: string, p: JsonFrame) {
+    if (method === 'turn/started' && this.active?.compact && !this.active.nativeId) {
+      this.active.nativeId = nativeId
+      this.output.emit({ type: 'accepted', turnId: this.active.inputId, nativeId })
+      this.output.emit({ type: 'toolStep', turnId: this.active.inputId, action: 'Сжимаем контекст', stepCount: 1, activeToolCount: 1 })
+    }
     if (method === 'turn/started' && this.active?.nativeId !== nativeId) {
       this.background.set(nativeId, newTurn())
       this.setBusy(true)

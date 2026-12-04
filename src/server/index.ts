@@ -14,12 +14,14 @@ import type { Driver } from '../drivers/types.js'
 import { HttpError } from '../core/errors.js'
 import { allowed, efforts, loadConfig, type Config } from '../core/config.js'
 import { Hub } from '../core/hub.js'
+import { Scheduler } from '../core/scheduler.js'
+import { Quotas } from '../core/quotas.js'
 import { Queue } from '../core/queue.js'
 import { importJsonl } from '../adapters/legacy-jsonl.js'
 import { enqueueMail, resolveSession } from '../adapters/chat-send.js'
 import type { ChatSummary, Folder, Goal } from '../shared/protocol.js'
 
-type Params = { id: string; ticket: string }
+type Params = { id: string; ticket: string; schedId: string }
 type Query = { cursor?: string; after?: string; anchor?: string; limit?: string; sinceSeq?: string; refresh?: string }
 const publicDir = resolve(dirname(fileURLToPath(import.meta.url)), '../public')
 const uploadMimes = ['image/png', 'image/jpeg', 'image/gif', 'image/webp', 'application/octet-stream']
@@ -65,6 +67,8 @@ export async function createServer(config: Config, driver?: Driver) {
     catch { /* doctor reports CLI contract diagnostics */ }
   }))
   const queue = new Queue(db, hub, files, drivers, config)
+  const scheduler = new Scheduler(db, queue, hub, files)
+  const quotas = new Quotas(config, drivers.codex)
   const app = Fastify({ logger: false, bodyLimit: 256 * 1024 })
   app.decorateRequest('cockpitUser', '')
   await app.register(websocket, { options: { maxPayload: 16 * 1024, perMessageDeflate: false } })
@@ -131,7 +135,7 @@ export async function createServer(config: Config, driver?: Driver) {
       preview: String(latest?.text ?? '').slice(0, 240), progress, usage: usage ?? null,
       activeGoal: getGoal(chat.id)?.status === 'active', pinned: Boolean(chat.pinned_at || prefs?.pinned),
       folder: chat.owner === user ? chat.folder : null, owner: chat.owner === user, archived: Boolean(chat.archived),
-      pinned_at: chat.pinned_at, unread: counts.unread_count > 0, ...counts,
+      routerLocked: Boolean(chat.router_locked), pinned_at: chat.pinned_at, unread: counts.unread_count > 0, ...counts,
       sleeping: processState === 'asleep', processState, driver: profile?.driver ?? 'agy', approvals: queue.approvals(chat.id),
       canPauseGoal: chatCapabilities(chat)?.goalPause ?? !chatCapabilities(chat)?.nativeGoal,
       images: chatCapabilities(chat)?.images ?? false }
@@ -142,13 +146,21 @@ export async function createServer(config: Config, driver?: Driver) {
   })
   const profilesFor = (user: string) => Object.values(config.profiles)
     .filter(profile => !profile.users || profile.users.includes(user))
-  app.get('/api/profiles', async request => profilesFor(identity(request)).map(profile => {
-    const { id, label, driver, model, effort } = profile
-    const base = capabilities.get(id)
-    return { id, label, driver, model: model ?? null, effort: effort ?? null, account: queue.account(id),
-      models: (profile.models.length ? profile.models.map(entry => entry.id) : [model ?? null])
-        .map(id => ({ id, capabilities: modelCapabilities(profile, id, base) })) }
-  }))
+  app.get('/api/profiles', async request => {
+    const user = identity(request)
+    const profiles = profilesFor(user)
+    quotas.refresh(profiles)
+    return profiles.map(profile => {
+      const { id, label, driver, model, effort } = profile
+      const base = capabilities.get(id)
+      const imported = config.sources.filter(source => source.owner === user && source.profileId === id).map(source => source.model)
+        .filter((model): model is string => Boolean(model))
+      const catalog = [...new Set([...(profile.models.length ? profile.models.map(entry => entry.id) : [model ?? null]), ...imported])]
+      return { id, label, driver, model: model ?? null, effort: effort ?? null,
+        account: quotas.account(id, queue.account(id), (request.query as { quotas?: string }).quotas === '1'),
+        models: catalog.map(id => ({ id, capabilities: modelCapabilities(profile, id, base) })) }
+    })
+  })
   app.get('/api/chats', async request => {
     const user = identity(request)
     return (db.prepare('SELECT * FROM chats WHERE deleted_at IS NULL ORDER BY updated_at DESC,id').all() as Chat[])
@@ -203,9 +215,10 @@ export async function createServer(config: Config, driver?: Driver) {
     }
     const pinnedAt = data.pinned === undefined ? chat.pinned_at : flag(data.pinned) ? chat.pinned_at ?? Date.now() : null
     const archived = data.archived === undefined ? chat.archived : Number(flag(data.archived))
+    const routerLocked = data.routerLocked === undefined ? chat.router_locked : Number(flag(data.routerLocked))
     transaction(db, () => {
-      db.prepare('UPDATE chats SET title=?,folder=?,pinned_at=?,archived=? WHERE id=?')
-        .run(title, folder, pinnedAt, archived, chat.id)
+      db.prepare('UPDATE chats SET title=?,folder=?,pinned_at=?,archived=?,router_locked=? WHERE id=?')
+        .run(title, folder, pinnedAt, archived, routerLocked, chat.id)
       if (data.pinned !== undefined) db.prepare('UPDATE user_chats SET pinned=0 WHERE chat_id=? AND user_id=?').run(chat.id, user)
       hub.append(chat.id, 'chat', {})
     })
@@ -217,16 +230,15 @@ export async function createServer(config: Config, driver?: Driver) {
     queue.deleteChat(chat.id)
     return { deleted: true }
   })
-  app.put('/api/chats/:id/profile', async request => {
-    const { chat, user } = requireChat(request)
-    if (chat.owner !== user) throw new HttpError(403, 'Chat owner required')
-    const data = body(request)
+  function routeSettings(user: string, data: Record<string, unknown>, chat?: Chat) {
     const profileId = string(data.profileId, 100)
     const profile = profilesFor(user).find(profile => profile.id === profileId)
     if (!profile) throw new HttpError(404, 'Profile not found')
-    const model = data.model === undefined && chat.profile_id === profileId ? chat.selected_model
-      : data.model == null ? null : string(data.model, 160)
-    if (model && model !== profile.model && !profile.models.some(entry => entry.id === model)) {
+    const model = data.model === undefined && chat?.profile_id === profileId ? chat.selected_model
+      : data.model === null || (data.model === undefined && chat) ? null : string(data.model, 160)
+    if (model && model !== profile.model && model !== (chat?.profile_id === profileId ? chat.selected_model : null) &&
+      !profile.models.some(entry => entry.id === model) &&
+      !config.sources.some(source => source.owner === user && source.profileId === profileId && source.model === model)) {
       throw new HttpError(400, 'Unknown model')
     }
     const available = modelCapabilities(profile, model ?? profile.model, capabilities.get(profileId)).efforts
@@ -234,8 +246,36 @@ export async function createServer(config: Config, driver?: Driver) {
     if (effort !== null && (typeof effort !== 'string' || !efforts.some(level => level === effort) || !available.includes(effort))) {
       throw new HttpError(400, 'Invalid effort')
     }
+    return { profileId, model, effort }
+  }
+  app.put('/api/chats/:id/profile', async request => {
+    const { chat, user } = ownChat(request)
+    const data = body(request)
+    const { profileId, model, effort } = routeSettings(user, data, chat)
     await queue.changeProfile(chat.id, profileId, effort, model, data.carryContext === true)
     return summary(chatById(db, chat.id)!, user)
+  })
+  app.post('/api/models/bulk', async request => {
+    const user = identity(request)
+    const data = body(request)
+    const { profileId, model, effort } = routeSettings(user, data)
+    const ids = data.chatIds === undefined ? db.prepare(`SELECT c.id FROM chats c
+      WHERE c.owner=? AND c.deleted_at IS NULL AND c.archived=0 AND c.pinned_at IS NULL AND NOT EXISTS
+      (SELECT 1 FROM user_chats p WHERE p.chat_id=c.id AND p.user_id=c.owner AND p.pinned=1)
+      ORDER BY c.id`).all(user).map(row => String(row.id)) : (() => {
+        if (!Array.isArray(data.chatIds)) throw new HttpError(400, 'Expected chatIds array')
+        return [...new Set(data.chatIds.map(id => string(id, 200)))]
+      })()
+    for (const id of ids) {
+      const chat = chatById(db, id)
+      if (!chat || chat.owner !== user || chat.deleted_at !== null) throw new HttpError(404, 'Chat not found')
+    }
+    return queue.changeProfiles(ids, profileId, effort, model, false, true)
+  })
+  app.post('/api/chats/:id/restart', async request => {
+    const { chat } = ownChat(request)
+    await queue.restart(chat.id)
+    return { restarted: true }
   })
   app.put('/api/chats/:id/preferences', async request => {
     const { chat, user } = requireChat(request)
@@ -276,6 +316,25 @@ export async function createServer(config: Config, driver?: Driver) {
   app.delete('/api/chats/:id/queue/:ticket', async request => {
     const { chat, user } = requireChat(request)
     return queue.updateWaiting(chat.id, user, param(request).ticket)
+  })
+  app.get('/api/chats/:id/scheduled', async request => {
+    const { chat, user } = requireChat(request)
+    return scheduler.list(chat.id, user)
+  })
+  app.post('/api/chats/:id/scheduled', async (request, reply) => {
+    const { chat, user } = requireChat(request)
+    const data = body(request)
+    const item = scheduler.add(chat.id, user, {
+      text: string(data.text ?? '', 100_000, true), attachments: attachments(data.attachments),
+      runAt: typeof data.runAt === 'string' ? Date.parse(data.runAt) : integer(data.runAt),
+      quoteId: data.quoteId === undefined ? undefined : string(data.quoteId, 200),
+      draftRevision: data.draftRevision === undefined ? undefined : integer(data.draftRevision)
+    })
+    return reply.code(201).send(item)
+  })
+  app.delete('/api/chats/:id/scheduled/:schedId', async request => {
+    const { chat, user } = requireChat(request)
+    return scheduler.cancel(chat.id, user, param(request).schedId)
   })
   app.get('/api/chats/:id/messages', async request => {
     const { chat } = requireChat(request)
@@ -431,11 +490,13 @@ export async function createServer(config: Config, driver?: Driver) {
   app.addHook('onClose', async () => {
     closing = true
     importSignal.abort()
-    await Promise.all([queue.close(), importTask])
+    scheduler.close()
+    await Promise.all([queue.close(), importTask, quotas.close()])
     db.close()
   })
   queue.recover()
-  return { app, db, queue }
+  scheduler.start()
+  return { app, db, queue, scheduler }
 }
 
 async function main() {

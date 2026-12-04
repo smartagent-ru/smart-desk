@@ -31,7 +31,15 @@ export type ImportSource = {
   nativeId?: string
   aliases: string[]
   attachmentRoot?: string
+  cwd?: string
+  model?: string
+  folder?: string
+  pinned?: boolean
+  routerLocked?: boolean
+  resumeDriver?: DriverName
 }
+
+export type QuotaSource = { profileId?: string; file?: string; command?: string[]; cwd: string }
 
 const isString = (value: unknown): value is string => typeof value === 'string' && value.length > 0
 function object(value: unknown): Record<string, unknown> {
@@ -128,6 +136,19 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env) {
     profiles[id] = { id, label: string(profile.label, id), cwd, driver, models, endpoint, model, effort,
       env: profileEnv, args: strings(profile.args), users: profile.users === undefined ? undefined : strings(profile.users) }
   }
+  const quotas = object(raw.quotas)
+  if (quotas.sources !== undefined && !Array.isArray(quotas.sources)) throw new Error('Expected quotas.sources array')
+  const quotaSources: QuotaSource[] = (quotas.sources ?? (quotas.file || quotas.command ? [quotas] : []) as unknown[])
+    .map((entry: unknown) => {
+      const source = object(entry)
+      const profileId = optional(source.profile)
+      const file = optional(source.file)
+      const command = strings(source.command)
+      if (Boolean(file) === Boolean(command.length)) throw new Error('Set exactly one quota file or command')
+      if (profileId && !profiles[profileId]) throw new Error('Unknown quota profile')
+      return { profileId, file: file && resolve(file), command: command.length ? command : undefined,
+        cwd: resolve(string(source.cwd, profileId ? profiles[profileId].cwd : '.')) }
+    })
   if (legacy.sources !== undefined && !Array.isArray(legacy.sources)) throw new Error('Expected legacy.sources array')
   const sources: ImportSource[] = (legacy.sources ?? [] as unknown[]).map((entry: unknown) => {
     const source = object(entry)
@@ -138,10 +159,19 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env) {
       throw new Error('Unknown import format')
     }
     const attachmentRoot = optional(source.attachment_root)
+    const cwd = optional(source.cwd)
+    const resume = source.resume === true
+    if (resume && (format !== profiles[profileId].driver || !source.native_id)) throw new Error('Invalid legacy resume route')
+    for (const flag of [source.pinned, source.router_locked, source.resume]) {
+      if (flag !== undefined && typeof flag !== 'boolean') throw new Error('Expected a boolean legacy preference')
+    }
     return { id: string(source.id), file: resolve(string(source.file)), title: string(source.title),
       owner: string(source.owner, string(auth.local_user, 'local')), chatId: string(source.chat_id),
       nativeId: optional(source.native_id), aliases: strings(source.aliases), profileId, format,
-      attachmentRoot: attachmentRoot && resolve(attachmentRoot) }
+      attachmentRoot: attachmentRoot && resolve(attachmentRoot), cwd: cwd && resolve(cwd),
+      model: optional(source.model), folder: optional(source.folder),
+      pinned: source.pinned as boolean | undefined, routerLocked: source.router_locked as boolean | undefined,
+      resumeDriver: resume ? profiles[profileId].driver : undefined }
   })
   if (new Set(sources.map(source => source.id)).size !== sources.length) throw new Error('Duplicate import source ID')
   return {
@@ -156,7 +186,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env) {
       codex: binary(env.COCKPIT_CODEX_BIN ?? cli.codex, 'codex'),
       claude: binary(env.COCKPIT_CLAUDE_BIN ?? cli.claude, 'claude')
     },
-    profiles, acl, sources
+    profiles, acl, sources, quotaSources
   }
 }
 export type Config = ReturnType<typeof loadConfig>

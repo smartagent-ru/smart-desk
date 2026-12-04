@@ -19,6 +19,9 @@ export type Folder = { id: string; name: string }
 export type QueueView = { paused: boolean; items: {
   ticket: string; text: string; urgent: boolean; editable: boolean; hasAttachments: boolean
 }[] }
+export type ScheduledMessage = { id: string; text: string; runAt: number; createdAt: number;
+  status: 'pending' | 'sent' | 'cancelled'; ticket: string | null; attachments: string[] }
+export type BulkResult = { switched: number; skippedLocked: number; ids: string[] }
 export type HistoryMessage = {
   id: string; role: 'user' | 'assistant'; text: string; createdAt: number
   quote: Quote | null; attachments: string[]; attachmentInfo?: AttachmentInfo[]; toolSteps?: ToolStep[]; receipt?: Receipt
@@ -33,6 +36,7 @@ export type ProcessState = 'warm' | 'closing' | 'asleep' | 'starting'
 export type Approval = { requestId: string; action: string }
 export type Account = { type: string; plan?: string; updatedAt: number; quotaAt?: number; quota?: { windowMinutes?: number; usedPercent: number }[] }
 export type ChatSummary = {
+  routerLocked: boolean
   id: string; title: string; profileId: string; profileLabel: string; model: string | null
   effort: string | null; actualModel: string | null; updatedAt: number; preview: string; progress: Progress | null; usage: Usage | null
   activeGoal: boolean; unread: boolean; pinned: boolean; sleeping: boolean; processState: ProcessState; driver: string; approvals: Approval[]

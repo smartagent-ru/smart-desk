@@ -10,6 +10,8 @@ import { fixture, png, scratch, until } from './helpers.mjs'
 test('release RSS and responsive real REST/WS UI', { timeout: 90_000 }, async t => {
   const { directory, clean } = await scratch()
   const config = join(directory, 'smoke.toml')
+  const quotaFile = join(directory, 'quotas.json')
+  await writeFile(quotaFile, JSON.stringify({ fiveHour: 12, weekly: 35 }))
   const codexLog = JSON.stringify(join(directory, 'codex.ndjson'))
   await writeFile(config, `
 [profiles.default]
@@ -19,7 +21,11 @@ driver = "agy"
 driver = "codex"
 label = "Синтетический профиль"
 model = "fixture-codex"
-env = { FAKE_CODEX_LOG = ${codexLog} }
+env = { FAKE_CODEX_LOG = ${codexLog}, FAKE_CODEX_QUOTAS = "1" }
+
+[[quotas.sources]]
+profile = "default"
+file = ${JSON.stringify(quotaFile)}
 `)
   const server = spawn(process.execPath, ['dist/server/index.js'], {
     env: { ...process.env, COCKPIT_CONFIG: config, COCKPIT_DATA_DIR: directory, COCKPIT_PORT: '0', COCKPIT_IDLE_MINUTES: '0',
@@ -112,6 +118,25 @@ env = { FAKE_CODEX_LOG = ${codexLog} }
           await composer.fill('')
         }
         await editor()
+        await composer.fill(`Расписание ${width}`)
+        const clock = page.getByRole('button', { name: 'Отложенная отправка' })
+        await clock.click()
+        const schedule = page.getByRole('dialog', { name: 'Отложенная отправка' })
+        const date = schedule.getByLabel('Дата и время устройства')
+        await schedule.getByRole('button', { name: '+15 мин', exact: true }).click()
+        const soon = await date.inputValue()
+        await schedule.getByRole('button', { name: '+1 ч', exact: true }).click()
+        assert.ok(new Date(await date.inputValue()) > new Date(soon))
+        await schedule.getByRole('button', { name: 'Завтра 09:00', exact: true }).click()
+        assert.match(await date.inputValue(), /T09:00$/)
+        await schedule.getByRole('button', { name: 'Запланировать сообщение' }).click()
+        await schedule.getByText(`Расписание ${width}`, { exact: true }).waitFor()
+        assert.equal(await composer.inputValue(), '')
+        assert.equal(await schedule.evaluate(element => element.scrollWidth <= element.clientWidth), true)
+        await schedule.getByRole('button', { name: 'Отменить запланированное сообщение' }).click()
+        await schedule.getByText(`Расписание ${width}`, { exact: true }).waitFor({ state: 'hidden' })
+        await schedule.getByRole('button', { name: 'Закрыть расписание' }).click()
+        await schedule.waitFor({ state: 'hidden' })
         if (width >= 720) {
           const sidebar = page.getByRole('complementary', { name: 'Список чатов' })
           const separator = page.getByRole('separator', { name: 'Ширина списка чатов' })
@@ -220,10 +245,22 @@ env = { FAKE_CODEX_LOG = ${codexLog} }
           await folders.getByRole('button', { name: 'Закрыть', exact: true }).click()
           await page.getByRole('button', { name: 'Управление чатом', exact: true }).click()
           const chatDialog = page.getByRole('dialog', { name: 'Управление чатом' })
+          await chatDialog.getByRole('button', { name: 'Поставить замок маршрута' }).click()
+          await chatDialog.getByRole('button', { name: 'Снять замок маршрута' }).waitFor()
+          await chatDialog.getByRole('button', { name: 'Назначить папку' }).click()
           await chatDialog.getByRole('combobox', { name: 'Папка чата' }).selectOption({ label: 'Синтетическая папка' })
           await chatDialog.getByRole('button', { name: 'Копировать ссылку на чат' }).click()
           assert.equal(new URL(await page.evaluate(() => navigator.clipboard.readText())).hash, '')
-          await chatDialog.getByRole('button', { name: 'Закрыть', exact: true }).click()
+          await chatDialog.waitFor({ state: 'hidden' })
+          await page.getByRole('button', { name: 'Массовая смена модели' }).click()
+          const bulk = page.getByRole('dialog', { name: 'Массовая смена модели' })
+          assert.equal(await bulk.getByRole('checkbox', { name: /Проверка релиза/ }).isDisabled(), true)
+          assert.equal(await bulk.getByRole('checkbox', { name: 'Заметки' }).isChecked(), true)
+          await bulk.getByRole('combobox', { name: 'Профиль и модель' })
+            .selectOption({ label: 'Синтетический профиль · fixture-codex' })
+          await bulk.getByRole('button', { name: 'Применить к выбранным чатам' }).click()
+          await bulk.waitFor({ state: 'hidden' })
+          await page.getByText(/Переключено: 1/).waitFor()
           await page.getByRole('combobox', { name: 'Папка в списке чатов' }).selectOption({ label: 'Синтетическая папка' })
           await page.getByRole('button', { name: /Проверка релиза/ }).waitFor()
           assert.equal(await page.getByRole('button', { name: /Заметки/ }).count(), 0)
@@ -259,6 +296,10 @@ env = { FAKE_CODEX_LOG = ${codexLog} }
         if (width === 1440) {
           await page.getByTitle('Модель, усилие и аккаунт').click()
           const model = page.getByRole('dialog', { name: 'Модель, усилие и аккаунт' })
+          await model.getByText('5 часов · 12% израсходовано').waitFor()
+          await model.getByText('Неделя · 35% израсходовано').waitFor()
+          await model.getByText('5 часов · 28% израсходовано').waitFor()
+          await model.getByText('Неделя · 62% израсходовано').waitFor()
           await model.getByRole('button', { name: /^fixture-codex/ }).click()
           await model.waitFor({ state: 'hidden' })
           await page.getByText('Codex · Синтетический профиль', { exact: true }).waitFor()
@@ -276,6 +317,14 @@ env = { FAKE_CODEX_LOG = ${codexLog} }
           await approval.getByRole('button', { name: 'Разрешить', exact: true }).click()
           await approval.waitFor({ state: 'hidden' })
           await feed.locator('article:not(.msg--streaming)').getByText('Codex: approval', { exact: true }).waitFor()
+          await page.getByRole('button', { name: 'Управление чатом', exact: true }).click()
+          const menu = page.getByRole('dialog', { name: 'Управление чатом' })
+          await menu.getByRole('button', { name: 'Сжать контекст (/compact)' }).click()
+          const compact = feed.locator('article').filter({ hasText: '/compact' })
+          await compact.getByText('Доставлено', { exact: true }).waitFor()
+          await page.getByRole('button', { name: 'Управление чатом', exact: true }).click()
+          await menu.getByRole('button', { name: 'Перезапустить процесс чата' }).click()
+          await menu.waitFor({ state: 'hidden' })
         }
         assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth &&
           document.querySelector('.app-shell').scrollWidth <= innerWidth), true)

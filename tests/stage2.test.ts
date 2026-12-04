@@ -323,3 +323,24 @@ test('switching from Codex to Claude creates a new writable segment and preserve
   const stored = s.db.prepare('SELECT segment_id FROM messages WHERE chat_id=? ORDER BY row_id').all(chat)
   assert.deepEqual(stored.map(row => row.segment_id), [archived.id, archived.id, current.id, current.id])
 })
+
+test('Wave 2: restarting an active chat resumes its thread in a new process and keeps queued work', async t => {
+  const s = await setup(t)
+  const chat = await s.create('codex')
+  const active = await s.send(chat, 'interrupt')
+  await until(async () => (await s.messages(chat)).find(row => row.receipt?.ticket === active.ticket &&
+    row.receipt.status === 'delivered'))
+  const thread = s.segments(chat)[0].native_id
+  const waiting = await s.send(chat, 'after restart')
+  assert.deepEqual(await s.request(s.route(chat, 'restart'), 'POST'), { restarted: true })
+  await s.waitForReceipt(chat, active.ticket, 'interrupted')
+  await s.waitForReceipt(chat, waiting.ticket, 'completed')
+  const log = await s.codex()
+  const start = log.find(frame => frame.method === 'thread/start')!
+  const resume = log.find(frame => frame.method === 'thread/resume')!
+  assert.notEqual(start.pid, resume.pid)
+  assert.equal(resume.params?.threadId, thread)
+  assert.deepEqual(log.filter(frame => frame.method === 'turn/start').map(frame => frame.params?.input?.[0].text),
+    ['interrupt', 'after restart'])
+  assert.deepEqual(s.segments(chat).map(segment => segment.native_id), [thread])
+})

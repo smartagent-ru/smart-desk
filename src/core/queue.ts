@@ -4,7 +4,7 @@ import type { Account, Approval, Goal, Progress, Quote, Receipt, QueueView, Tool
 import type { Attachments } from '../storage/attachments.js'
 import { transaction, type Db } from '../storage/db.js'
 import { attachmentIds, chatById, messageById, readDraft, receipt, storeDraft, type QueueRow } from '../storage/history.js'
-import type { Config, DriverName } from './config.js'
+import { allowed, type Config, type DriverName } from './config.js'
 import { confirmedContext } from '../storage/context.js'
 import { Sleep } from './sleep.js'
 import { HttpError } from './errors.js'
@@ -21,13 +21,14 @@ type Active = { row: QueueRow; segment: Segment; stopped: boolean; wait: AbortCo
 type End = { outcome: Exclude<TurnOutcome, 'pending'>; text: string; safeToRetry: boolean }
 type ChatWorker = { running?: Promise<void>; session?: DriverSession; active?: Active; generation: number;
   sleep: Sleep; closing?: Promise<void>; opening?: Promise<DriverSession>; stream?: Promise<void>
-  control?: Promise<unknown>; controls: number; segment?: Segment; background: boolean; dependent: Set<string>
+  control?: Promise<unknown>; restarting?: Promise<void>; controls: number; segment?: Segment; background: boolean; dependent: Set<string>
   approvals: Map<string, Approval>; delta: string; flush?: NodeJS.Timeout }
 
 export class Queue {
   private readonly workers = new Map<string, ChatWorker>()
   private stopping = false
   private readonly shutdown = new AbortController()
+  private readonly freshProcesses = new Set<string>()
   private readonly accounts = new Map<string, Account | null>()
   constructor(private readonly db: Db, private readonly hub: Hub, private readonly files: Attachments,
     private readonly drivers: Record<DriverName, Driver>, private readonly config: Config) {}
@@ -39,16 +40,31 @@ export class Queue {
     this.hub.append(row.chat_id, 'receipt', receipt(row))
   }
 
-  enqueue(chatId: string, user: string, input: Enqueue): Receipt {
+  enqueue(chatId: string, user: string, input: Enqueue, scheduledId?: string): Receipt {
     const { clientMessageId, text, quote, attachments, draftRevision, metadata, urgent = false } = input
     // Keep idempotency keys issued before priority was added valid.
     const fields = [text, quote, attachments, metadata]
     const hash = createHash('sha256').update(JSON.stringify(urgent ? [...fields, true] : fields)).digest('hex')
     const result = transaction(this.db, () => {
+      if (scheduledId) {
+        const pending = this.db.prepare(`SELECT 1 FROM scheduled_messages
+          WHERE id=? AND chat_id=? AND owner=? AND status='pending' AND run_at<=?`).get(scheduledId, chatId, user, Date.now())
+        const chat = chatById(this.db, chatId)
+        if (!pending) throw new HttpError(409, 'Scheduled message is no longer pending')
+        if (!chat || chat.deleted_at !== null || !allowed(this.config, user, chat)) {
+          throw new HttpError(404, 'Scheduled message is no longer available')
+        }
+      }
+      const markSent = (ticket: string) => {
+        if (!scheduledId) return
+        this.db.prepare("UPDATE scheduled_messages SET status='sent',ticket=? WHERE id=?").run(ticket, scheduledId)
+        this.hub.append(chatId, 'scheduled', {}, user)
+      }
       const known = this.db.prepare('SELECT * FROM queue_items WHERE chat_id=? AND author=? AND client_id=?')
         .get(chatId, user, clientMessageId) as QueueRow | undefined
       if (known) {
         if (known.input_hash !== hash) throw new HttpError(409, 'clientMessageId already has different content')
+        markSent(known.ticket)
         return receipt(known)
       }
       if (!text.trim() && !attachments.length) throw new HttpError(400, 'Message or attachment required')
@@ -71,6 +87,7 @@ export class Queue {
         const draft = storeDraft(this.db, user, chatId, { revision: draftRevision, text: '', quote: null, attachments: [] })
         this.hub.append(chatId, 'draft', draft, user)
       }
+      markSent(ticket)
       return receipt(this.get(ticket))
     })
     this.hub.notify()
@@ -123,9 +140,11 @@ export class Queue {
       const now = Date.now()
       this.db.prepare("UPDATE queue_items SET status='cancelled',outcome='interrupted',finished_at=? WHERE chat_id=? AND status='queued'")
         .run(now, chatId)
+      this.db.prepare("UPDATE scheduled_messages SET status='cancelled' WHERE chat_id=? AND status='pending'").run(chatId)
       this.db.prepare('UPDATE chats SET deleted_at=?,folder=NULL WHERE id=?').run(now, chatId)
       this.hub.append(chatId, 'chat_deleted', {})
     })
+    this.freshProcesses.delete(chatId)
     this.hub.notify()
   }
 
@@ -166,31 +185,87 @@ export class Queue {
   }
 
   async changeProfile(chatId: string, profileId: string, effort: string | null, model: string | null, carry: boolean) {
-    const worker = this.workers.get(chatId)
-    await worker?.control?.catch(() => {})
-    const chat = chatById(this.db, chatId)!
+    await this.changeProfiles([chatId], profileId, effort, model, carry, false)
+  }
+
+  async changeProfiles(ids: string[], profileId: string, effort: string | null, model: string | null,
+    carry: boolean, respectLocks: boolean) {
+    await Promise.all(ids.map(async id => {
+      const worker = this.workers.get(id)
+      await worker?.control?.catch(() => {})
+      await worker?.restarting
+    }))
     const profile = this.config.profiles[profileId]
-    const changed = chat.profile_id !== profileId ||
-      (chat.selected_model ?? this.config.profiles[chat.profile_id]?.model ?? null) !== (model ?? profile.model ?? null)
-    if (!changed && chat.effort === effort) return
-    transaction(this.db, () => {
-      if (this.hasWork(chatId) || worker?.background || worker?.dependent.size || worker?.approvals.size) {
-        throw new HttpError(409, 'Wait for the current queue to finish')
+    const result = transaction(this.db, () => {
+      const changedIds: string[] = []
+      let skippedLocked = 0
+      for (const id of ids) {
+        const chat = chatById(this.db, id)
+        if (!chat || chat.deleted_at !== null) throw new HttpError(404, 'Chat not found')
+        if (respectLocks && chat.router_locked) {
+          skippedLocked++
+          continue
+        }
+        const routeChanged = chat.profile_id !== profileId ||
+          (chat.selected_model ?? this.config.profiles[chat.profile_id]?.model ?? null) !== (model ?? profile.model ?? null)
+        if (!routeChanged && chat.effort === effort) continue
+        const worker = this.workers.get(id)
+        if (this.hasWork(id) || worker?.controls || worker?.restarting || worker?.background ||
+          worker?.dependent.size || worker?.approvals.size) {
+          throw new HttpError(409, 'Wait for the current queue to finish', { chatId: id })
+        }
+        if (routeChanged) {
+          const context = carry ? confirmedContext(this.db, id, 6000)
+            .map(({ role, content }) => `${role}: ${content}`).join('\n\n') : ''
+          this.db.prepare('UPDATE session_segments SET writable=0 WHERE chat_id=? AND writable=1').run(id)
+          this.db.prepare('DELETE FROM chat_usage WHERE chat_id=?').run(id)
+          this.db.prepare('DELETE FROM goals WHERE chat_id=?').run(id)
+          this.hub.append(id, 'goal', null)
+          this.createSegment(id, profileId, profile.driver, model ?? profile.model ?? null, context || null)
+        }
+        this.db.prepare('UPDATE chats SET profile_id=?,effort=?,selected_model=? WHERE id=?').run(profileId, effort, model, id)
+        this.hub.append(id, 'chat', {})
+        changedIds.push(id)
       }
-      if (changed) {
-        const context = carry ? confirmedContext(this.db, chatId, 6000)
-          .map(({ role, content }) => `${role}: ${content}`).join('\n\n') : ''
-        this.db.prepare('UPDATE session_segments SET writable=0 WHERE chat_id=? AND writable=1').run(chatId)
-        this.db.prepare('DELETE FROM chat_usage WHERE chat_id=?').run(chatId)
-        this.db.prepare('DELETE FROM goals WHERE chat_id=?').run(chatId)
-        this.hub.append(chatId, 'goal', null)
-        this.createSegment(chatId, profileId, profile.driver, model ?? profile.model ?? null, context || null)
-      }
-      this.db.prepare('UPDATE chats SET profile_id=?,effort=?,selected_model=? WHERE id=?').run(profileId, effort, model, chatId)
-      this.hub.append(chatId, 'chat', {})
+      return { switched: changedIds.length, skippedLocked, ids: changedIds }
     })
-    if (worker) await this.closeSession(chatId, worker)
+    await Promise.all(result.ids.map(id => {
+      const worker = this.workers.get(id)
+      return worker && this.closeSession(id, worker)
+    }))
     this.hub.notify()
+    return result
+  }
+
+  async restart(chatId: string) {
+    const worker = this.workers.get(chatId)
+    if (!worker) {
+      if (this.currentSegment(chatId)?.native_id) this.freshProcesses.add(chatId)
+      return
+    }
+    if (worker.restarting) return worker.restarting
+    worker.sleep.activity()
+    const control = worker.control
+    const active = worker.active
+    if (active) {
+      active.stopped = true
+      active.wait.abort()
+    }
+    worker.restarting = (async () => {
+      await control?.catch(() => {})
+      await worker.opening?.catch(() => {})
+      this.freshProcesses.add(chatId)
+      if (active) {
+        await worker.session?.interrupt(this.turnId(active.row)).catch(() => {})
+        active.done({ outcome: 'interrupted', text: '', safeToRetry: false })
+      }
+      await this.closeSession(chatId, worker)
+    })().finally(() => {
+      worker.restarting = undefined
+      this.kick(chatId)
+      this.watch(chatId, worker)
+    })
+    return worker.restarting
   }
 
   state(chatId: string) { return this.workers.get(chatId)?.sleep.state ?? 'asleep' }
@@ -222,7 +297,7 @@ export class Queue {
     const worker = this.worker(chatId)
     worker.controls++
     worker.sleep.activity()
-    const previous = worker.control
+    const previous = worker.control ?? worker.restarting
     const task = (async () => {
       await previous?.catch(() => {})
       const old = this.goalSnapshot(chatId)
@@ -284,21 +359,21 @@ export class Queue {
   }
 
   private watch(chatId: string, worker: ChatWorker) {
-    worker.sleep.watch(() => !this.stopping && !worker.running && !worker.controls && !worker.active &&
+    worker.sleep.watch(() => !this.stopping && !worker.running && !worker.restarting && !worker.controls && !worker.active &&
       !worker.approvals.size && !worker.background && !worker.dependent.size && (!this.canDispatch(chatId) || !this.hasWork(chatId)),
     () => { void this.closeSession(chatId, worker) })
     this.cleanWorker(chatId, worker)
   }
 
   private cleanWorker(chatId: string, worker: ChatWorker) {
-    if (!worker.running && !worker.controls && !worker.closing && !worker.opening && !worker.session &&
+    if (!worker.running && !worker.restarting && !worker.controls && !worker.closing && !worker.opening && !worker.session &&
       this.workers.get(chatId) === worker) this.workers.delete(chatId)
   }
 
   private kick(chatId: string) {
     if (this.stopping || !this.canDispatch(chatId)) return
     const worker = this.worker(chatId)
-    if (worker.running || !this.hasWork(chatId)) { this.cleanWorker(chatId, worker); return }
+    if (worker.running || worker.restarting || !this.hasWork(chatId)) { this.cleanWorker(chatId, worker); return }
     worker.sleep.activity()
     worker.running = new Promise<void>(resolve => setImmediate(resolve)).then(() => this.run(chatId, worker))
       .catch(error => {
@@ -315,10 +390,10 @@ export class Queue {
       .get(chatId) as Segment | undefined
   }
 
-  private createSegment(chatId: string, profileId: string, driver: DriverName, model: string | null, carry: string | null) {
-    const id = this.db.prepare(`INSERT INTO session_segments(chat_id,profile_id,driver,selected_model,carry_text,created_at)
-      VALUES (?,?,?,?,?,?)`).run(chatId, profileId, driver, model, carry, Date.now()).lastInsertRowid
-    return { id: Number(id), profile_id: profileId, native_id: null, driver, selected_model: model, carry_text: carry, carry_sent: 0 }
+  private createSegment(chatId: string, profileId: string, driver: DriverName, model: string | null, carry: string | null, nativeId: string | null = null) {
+    const id = this.db.prepare(`INSERT INTO session_segments(chat_id,profile_id,driver,selected_model,carry_text,created_at,native_id)
+      VALUES (?,?,?,?,?,?,?)`).run(chatId, profileId, driver, model, carry, Date.now(), nativeId).lastInsertRowid
+    return { id: Number(id), profile_id: profileId, native_id: nativeId, driver, selected_model: model, carry_text: carry, carry_sent: 0 }
   }
 
   private segment(chatId: string) {
@@ -333,7 +408,12 @@ export class Queue {
     }
     return transaction(this.db, () => {
       if (current) this.db.prepare('UPDATE session_segments SET writable=0 WHERE id=?').run(current.id)
-      return this.createSegment(chatId, chat.profile_id, profile?.driver ?? 'agy', model, null)
+      const imported = current ? undefined : this.db.prepare(`SELECT native_id FROM session_segments
+        WHERE chat_id=? AND source_resume=1 AND profile_id=? AND driver=? AND (selected_model IS NULL OR selected_model=?)
+        AND NOT EXISTS (SELECT 1 FROM session_segments WHERE chat_id=? AND source_id IS NULL)
+        ORDER BY id DESC LIMIT 1`).get(chatId, chat.profile_id, profile?.driver ?? 'agy', model, chatId)
+      return this.createSegment(chatId, chat.profile_id, profile?.driver ?? 'agy', model, null,
+        typeof imported?.native_id === 'string' ? imported.native_id : null)
     })
   }
 
@@ -347,9 +427,10 @@ export class Queue {
     const segment = worker.segment = this.segment(chatId)
     worker.sleep.transition('starting')
     const generation = ++worker.generation
-    worker.opening = this.drivers[profile.driver].open({ chatId, cwd: profile.cwd, profile, model: chat.selected_model ?? profile.model,
+    worker.opening = this.drivers[profile.driver].open({ chatId, cwd: chat.cwd ?? profile.cwd, profile, freshProcess: this.freshProcesses.has(chatId), model: chat.selected_model ?? profile.model,
       effort: chat.effort ?? profile.effort, generation, segmentId: segment.id },
     segment.native_id ? { id: segment.native_id, profileId: profile.id } : undefined).then(session => {
+      this.freshProcesses.delete(chatId)
       worker.session = session
       worker.stream = this.consume(chatId, worker, session, generation)
       return session
@@ -385,6 +466,7 @@ export class Queue {
     while (!this.stopping) {
       await worker.control?.catch(() => {})
       await worker.session?.waitUntilIdle?.(this.shutdown.signal).catch(() => {})
+      await worker.restarting
       if (this.stopping) break
       const row = this.claim(chatId)
       if (!row) break
@@ -585,6 +667,7 @@ export class Queue {
         active.done({ outcome: 'interrupted', text: '', safeToRetry: false })
       }
       await worker.control?.catch(() => {})
+      await worker.restarting
       await worker.running
       await this.closeSession(chatId, worker)
     }))

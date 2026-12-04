@@ -1,10 +1,10 @@
 import { Fragment, render, type JSX } from 'preact'
 import { useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks'
-import type { Approval, AttachmentInfo, ChatSummary, Delegate, Draft, Folder, Goal, HistoryMessage, LiveEvent, ProcessState, Progress, QueueView, Receipt, Usage } from '../shared/protocol'
+import type { Approval, AttachmentInfo, ChatSummary, Delegate, Draft, Folder, Goal, HistoryMessage, LiveEvent, ProcessState, Progress, QueueView, Receipt, ScheduledMessage, Usage } from '../shared/protocol'
 import { api, ApiError, imageUrl, type Page, type Profile } from './api'
 import { date, duration, fileLabel, Icon, isImageId, Message, ProgressBar, time } from './components'
 import { Drafts, emptyDraft } from './drafts'
-import { ChatControls, FolderControls, Modal, WaitingQueue } from './wave-controls'
+import { AccountQuotas, BulkModels, ChatControls, FolderControls, Modal, ScheduleControls, WaitingQueue } from './wave-controls'
 import './styles.css'
 
 type Theme = 'auto' | 'light' | 'dark'
@@ -55,7 +55,11 @@ function App() {
     return saved ? clampWidth(saved) : null
   })
   const drag = useRef<{ x: number; width: number }>()
-  const [waveDialog, setWaveDialog] = useState<'chat' | 'folders' | 'editor' | 'settings' | null>(null)
+  const [waveDialog, setWaveDialog] = useState<'bulk' | 'folders' | 'editor' | 'settings' | null>(null)
+  const [chatMenu, setChatMenu] = useState<HTMLElement | null>(null)
+  const [scheduleMenu, setScheduleMenu] = useState<HTMLElement | null>(null)
+  const [scheduled, setScheduled] = useState<{ chatId: string; items: ScheduledMessage[] }>()
+  const scheduledRequest = useRef(0)
   const [enterSends, setEnterSends] = useState(() => localStorage.getItem('cockpit.enterSends') === 'true')
   const [urgent, setUrgent] = useState(false)
   const [queue, setQueue] = useState<{ chatId: string; value: QueueView }>()
@@ -148,6 +152,18 @@ function App() {
     const value = await api.queue(chatId)
     if (selected.current === chatId && request === queueRequest.current) setQueue({ chatId, value })
   }
+  async function refreshScheduled(chatId: string) {
+    if (selected.current !== chatId) return
+    const request = ++scheduledRequest.current
+    const items = await api.scheduled(chatId)
+    if (selected.current === chatId && request === scheduledRequest.current) {
+      setScheduled({ chatId, items: items.filter(item => item.status === 'pending') })
+    }
+  }
+  function toggleChatMenu(anchor: HTMLElement) {
+    setChatMenu(current => current === anchor ? null : anchor)
+    void refreshFolders().catch(report)
+  }
   const listTimer = useRef<number>()
   function scheduleList() {
     if (listTimer.current !== undefined) return
@@ -176,6 +192,8 @@ function App() {
     setDrawer(false)
     setImage(null)
     setContext(false)
+    setChatMenu(null)
+    setScheduleMenu(null)
     if (chatId) sessionStorage.setItem('cockpit.chat', chatId)
     else sessionStorage.removeItem('cockpit.chat')
   }
@@ -231,6 +249,7 @@ function App() {
     void book.load(id).catch(report)
     void details(id).catch(report)
     void refreshQueue(id).catch(report)
+    void refreshScheduled(id).catch(report)
     return () => controller.abort()
   }, [id])
   useEffect(() => {
@@ -308,6 +327,8 @@ function App() {
       }
       scheduleList()
       if (active) void refreshQueue(frame.chatId).catch(report)
+    } else if (frame.type === 'scheduled' && active) {
+      void refreshScheduled(frame.chatId).catch(report)
     } else if (frame.type === 'queue' && active) {
       void refreshQueue(frame.chatId).catch(report)
     } else if (frame.type === 'receipt' && active) {
@@ -350,7 +371,7 @@ function App() {
           setDelta('')
           void refreshList().then(() => {
             if (selected.current) return Promise.all([
-              loadLatest(selected.current, undefined, true), refreshQueue(selected.current)
+              loadLatest(selected.current, undefined, true), refreshQueue(selected.current), refreshScheduled(selected.current)
             ])
           }).catch(report)
         } else if (!['connected', 'cursor'].includes(frame.type)) event(frame)
@@ -531,6 +552,33 @@ function App() {
     } finally { setSending(false) }
   }
 
+  async function scheduleDraft(runAt: number) {
+    const chatId = selected.current
+    if (!chatId || sending || uploading.current) return
+    setSending(true)
+    try {
+      const value = await book.save(chatId)
+      await api.schedule(chatId, { text: value.text, attachments: value.attachments,
+        quoteId: value.quote?.messageId, draftRevision: book.conflicted(chatId) ? undefined : value.revision, runAt })
+      await book.sent(chatId, value)
+      await refreshScheduled(chatId)
+      if (selected.current === chatId) setUrgent(false)
+      toast('Сообщение запланировано')
+    } finally { setSending(false) }
+  }
+
+  useEffect(() => {
+    if (dialog !== 'model') return
+    let cancelled = false
+    const refresh = () => { void api.profiles(true).then(items => {
+      if (!cancelled) setProfiles(items)
+    }).catch(error => { if (!cancelled) report(error) }) }
+    refresh()
+    const first = window.setTimeout(refresh, 750)
+    const timer = window.setInterval(refresh, 3000)
+    return () => { cancelled = true; clearTimeout(first); clearInterval(timer) }
+  }, [dialog])
+
   async function retry(receipt: Receipt) {
     const confirm = Boolean(receipt.retryRequiresConfirmation)
     if (confirm && !window.confirm('Движок мог получить это сообщение. Повторить тот же билет?')) return
@@ -539,6 +587,7 @@ function App() {
       message.id === result.messageId ? { ...message, receipt: result } : message) })
   }
 
+  const scheduledItems = scheduled?.chatId === id ? scheduled.items : []
   const currentProfile = profiles.find(profile => profile.id === chat?.profileId)
   const efforts = currentProfile?.models.find(model => model.id === chat?.model)?.capabilities.efforts ?? []
   async function goalAction(action: 'clear' | 'pause' | 'resume') {
@@ -623,7 +672,12 @@ function App() {
           </div>)}
           {!shown.length && <div class="chat-list-empty">{loading ? 'Загрузка…' : 'Чаты не найдены'}</div>}
         </div>
-        <div class="sidebar__footer"><div class="theme-switch" role="group" aria-label="Тема оформления">
+        <div class="sidebar__footer">
+          <button class="text-btn bulk-trigger" onClick={() => {
+            setWaveDialog('bulk')
+            void api.profiles().then(setProfiles).catch(report)
+          }}>Массовая смена модели</button>
+          <div class="theme-switch" role="group" aria-label="Тема оформления">
           {themes.map(([value, label]) => <button key={value} class={`theme-switch__btn${value === theme ? ' is-active' : ''}`}
             aria-pressed={value === theme} onClick={() => setTheme(value)}>{label}</button>)}
         </div></div>
@@ -663,8 +717,11 @@ function App() {
             </div>
           </div>
           <div class="chat-header__actions">
-            {chat && <button class="icon-btn" aria-label="Управление чатом" title="Управление чатом"
-              onClick={() => { setWaveDialog('chat'); void refreshFolders().catch(report) }}>⋯</button>}
+            {chat && <button class="icon-btn chat-menu-trigger" aria-label="Управление чатом"
+              aria-haspopup="dialog" aria-expanded={Boolean(chatMenu)} title={chat.routerLocked ? 'Управление чатом · маршрут закреплён' : 'Управление чатом'}
+              onClick={event => toggleChatMenu(event.currentTarget)}>
+              <Icon name="more" />{chat.routerLocked && <span class="route-badge"><Icon name="lock" size={12} /></span>}
+            </button>}
             {chat && <button class="pill-btn model-pill" aria-haspopup="dialog" aria-expanded={dialog === 'model'}
               title="Модель, усилие и аккаунт" onClick={() => { setCarryContext(false); setDialog('model') }}>
               <span class="model-pill__dot" /><span class="model-pill__text">{chat.model ?? chat.actualModel ?? drivers[chat.driver]}
@@ -769,6 +826,13 @@ function App() {
             <textarea ref={input} class="composer__textarea" rows={1} placeholder="Написать сообщение агенту…"
               aria-label="Текст сообщения" value={draft.text} maxLength={100000}
               {...composerEvents} />
+            <button class="icon-btn schedule-trigger" aria-label="Отложенная отправка" aria-haspopup="dialog"
+              aria-expanded={Boolean(scheduleMenu)} title="Отложенная отправка" onClick={event => {
+                const anchor = event.currentTarget
+                setScheduleMenu(current => current === anchor ? null : anchor)
+              }}>
+              <Icon name="clock" />{scheduledItems.length > 0 && <span class="btn-badge">{scheduledItems.length}</span>}
+            </button>
             <button class="icon-btn" aria-label="Развернуть редактор" title="Развернуть редактор"
               onClick={() => setWaveDialog('editor')}>⤢</button>
           </div>}
@@ -837,15 +901,25 @@ function App() {
             {panel === 'session' && <div class="detail-card">
               <p>{statusLabel(chat)}</p><p>{chat.profileLabel}</p>
               <p>{chat.actualModel ?? 'Модель по умолчанию CLI'}</p>
-              <button class="btn-secondary" onClick={() => setWaveDialog('chat')}>Управление чатом</button>
             </div>}
           </div>
         </aside>
       </>}
     </div></div>
 
-    {waveDialog === 'chat' && chat && <ChatControls key={id} chat={chat} folders={folders}
-      close={() => setWaveDialog(null)} changed={refreshList} copy={() => copyLink()} report={report} />}
+    {chatMenu && chat && <ChatControls key={id} anchor={chatMenu} chat={chat} folders={folders}
+      close={() => setChatMenu(null)} changed={refreshList} copy={copy} copyLink={() => copyLink()}
+      compact={() => api.send(id, { clientMessageId: crypto.randomUUID(), text: '/compact', attachments: [] })}
+      restarted={() => toast('Процесс будет запущен заново при обработке очереди')} report={report} />}
+    {scheduleMenu && chat && <ScheduleControls key={id} anchor={scheduleMenu} close={() => setScheduleMenu(null)}
+      items={scheduledItems} schedule={scheduleDraft} disabled={sendDisabled} report={report}
+      cancel={async item => { await api.cancelSchedule(id, item); await refreshScheduled(id) }} />}
+    {waveDialog === 'bulk' && <BulkModels chats={chats} profiles={profiles} close={() => setWaveDialog(null)} report={report}
+      done={async result => {
+        await refreshList()
+        setWaveDialog(null)
+        toast(`Переключено: ${result.switched} · Замков пропущено: ${result.skippedLocked}`)
+      }} />}
     {waveDialog === 'folders' && <FolderControls folders={folders} close={() => setWaveDialog(null)} report={report}
       reload={() => Promise.all([refreshFolders(), refreshList()])} />}
     {waveDialog === 'settings' && <Modal title="Настройки композера" close={() => setWaveDialog(null)}>
@@ -880,23 +954,17 @@ function App() {
       </div>
     </div>}
 
-    {dialog && <>
-      <button class="backdrop backdrop--modal" aria-label="Закрыть окно" onClick={() => setDialog(null)} />
-      <div class="model-dialog stage1-dialog" role="dialog" aria-modal="true"
-        aria-label={dialog === 'new' ? 'Новый чат' : 'Модель, усилие и аккаунт'}>
-        <div class="sheet-handle mobile-only" aria-hidden="true"><span /></div>
-        <div class="model-dialog__header"><div>
-          <h2 class="model-dialog__title">{dialog === 'new' ? 'Новый чат' : 'Модель, усилие и аккаунт'}</h2>
-          {chat && dialog === 'model' && <p class="model-dialog__sub">
-            Выбрано · {chat.model ?? 'Модель по умолчанию'}<br />
-            {chat.actualModel ? `Подтверждено ${chat.driver === 'openai-compat' ? 'API' : 'CLI'} · ${chat.actualModel}`
-              : 'Ожидается подтверждение модели'}
-          </p>}
-        </div><button class="icon-btn icon-btn--sm" aria-label="Закрыть диалог" title="Закрыть" onClick={() => setDialog(null)}><Icon name="close" /></button></div>
+    {dialog && <Modal title={dialog === 'new' ? 'Новый чат' : 'Модель, усилие и аккаунт'}
+      close={() => setDialog(null)} sheet>
+        {chat && dialog === 'model' && <p class="model-dialog__sub model-selection">
+          Выбрано · {chat.model ?? 'Модель по умолчанию'}<br />
+          {chat.actualModel ? `Подтверждено ${chat.driver === 'openai-compat' ? 'API' : 'CLI'} · ${chat.actualModel}`
+            : 'Ожидается подтверждение модели'}
+        </p>}
         {dialog === 'model' && chat && efforts.length > 0 && <div class="model-dialog__effort">
           <span class="field-label">Усилие (effort)</span>
           <div class="segmented" role="group" aria-label="Уровень усилия">
-            {efforts.map(effort => <button key={effort} aria-pressed={chat.effort === effort}
+            {efforts.map(effort => <button key={effort} aria-pressed={chat.effort === effort} disabled={!chat.owner}
               class={`segmented__btn${chat.effort === effort ? ' is-active' : ''}`} onClick={() => {
                 void api.profile(id, chat.profileId, { effort }).then(value => patchChat(id, value)).catch(report)
               }}>{effort}</button>)}
@@ -926,17 +994,12 @@ function App() {
                 {accounts.map(profile => <div key={profile.id} class="profile-group">
                   <div class="profile-group__name">{profile.label}
                     {profile.account && ` · ${[profile.account.type, profile.account.plan].filter(Boolean).join(' · ')}`}</div>
-                  {profile.account?.quota?.map((quota, index) => <div class="quota" key={index}>
-                    <span>{quota.windowMinutes ? `${quota.windowMinutes} мин · ` : ''}{quota.usedPercent}% израсходовано</span>
-                    <progress aria-label="Расход квоты" value={quota.usedPercent} max={100} />
-                  </div>)}
-                  {profile.account?.quotaAt && <small>Квота обновлена · {new Date(profile.account.quotaAt).toLocaleTimeString('ru', {
-                    timeZone: 'Europe/Moscow', hour: '2-digit', minute: '2-digit'
-                  })} МСК</small>}
+                  {(driver === 'agy' || driver === 'codex' || profile.account?.quota?.length) &&
+                    <AccountQuotas account={profile.account} />}
                   {profile.models.map(model => {
                     const chosen = profile.id === chat?.profileId && model.id === chat.model
                     return <button key={model.id ?? ''} class={`account-card${chosen ? ' is-selected' : ''}`}
-                      aria-pressed={chosen} onClick={() => {
+                      aria-pressed={chosen} disabled={!chat?.owner} onClick={() => {
                         void api.profile(id, profile.id, { model: model.id, carryContext }).then(value => {
                           patchChat(id, value); setDialog(null)
                         }).catch(report)
@@ -951,8 +1014,7 @@ function App() {
             })}
           </>}
         </div>
-      </div>
-    </>}
+    </Modal>}
 
     {image && <div class="lightbox" role="dialog" aria-modal="true" aria-label="Просмотр изображения">
       <div class="lightbox__bar"><span class="lightbox__caption">Вложение</span>

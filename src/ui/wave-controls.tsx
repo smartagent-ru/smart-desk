@@ -1,11 +1,11 @@
-import { useEffect, useRef, useState } from 'preact/hooks'
+import { useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks'
 import type { ComponentChildren } from 'preact'
-import type { ChatSummary, Folder, QueueView } from '../shared/protocol'
-import { api } from './api'
+import type { Account, BulkResult, ChatSummary, Folder, QueueView, ScheduledMessage } from '../shared/protocol'
+import { api, type Profile } from './api'
 import { Icon } from './components'
 
-export function Modal({ title, close, children, full = false }: {
-  title: string; close: () => void; children: ComponentChildren; full?: boolean
+export function Modal({ title, close, children, full = false, sheet = false }: {
+  title: string; close: () => void; children: ComponentChildren; full?: boolean; sheet?: boolean
 }) {
   const box = useRef<HTMLDialogElement>(null)
   useEffect(() => {
@@ -13,7 +13,7 @@ export function Modal({ title, close, children, full = false }: {
     dialog.showModal()
     return () => { dialog.close() }
   }, [])
-  return <dialog ref={box} class={`wave-dialog${full ? ' wave-dialog--full' : ''}`} aria-label={title}
+  return <dialog ref={box} class={`wave-dialog${full ? ' wave-dialog--full' : ''}${sheet ? ' wave-dialog--sheet' : ''}`} aria-label={title}
     onCancel={event => { event.preventDefault(); close() }}>
     <div class="wave-dialog__header"><h2>{title}</h2>
       <button class="icon-btn" aria-label="Закрыть" title="Закрыть" onClick={close}><Icon name="close" /></button>
@@ -22,53 +22,233 @@ export function Modal({ title, close, children, full = false }: {
   </dialog>
 }
 
-export function ChatControls({ chat, folders, close, changed, copy, report }: {
-  chat: ChatSummary; folders: Folder[]; close: () => void; changed: () => Promise<unknown>;
-  copy: () => void; report: (error: unknown) => void
+function AnchoredPopover({ anchor, above = false, title, close, children }: {
+  anchor: HTMLElement; above?: boolean; title: string; close: () => void; children: ComponentChildren
+}) {
+  const box = useRef<HTMLDivElement>(null)
+  function dismiss() {
+    close()
+    anchor.focus({ preventScroll: true })
+  }
+  useLayoutEffect(() => {
+    const element = box.current!
+    function position() {
+      const rect = anchor.getBoundingClientRect()
+      const width = Math.min(344, innerWidth - 24)
+      element.style.left = `${Math.max(12, Math.min(rect.right - width, innerWidth - width - 12))}px`
+      element.style.top = above ? 'auto' : `${rect.bottom + 6}px`
+      element.style.bottom = above ? `${innerHeight - rect.top + 6}px` : 'auto'
+      element.style.maxHeight = `${Math.max(100, (above ? rect.top : innerHeight - rect.bottom) - 18)}px`
+    }
+    function toggled(event: Event) {
+      if ((event as ToggleEvent).newState === 'closed') close()
+    }
+    position()
+    element.addEventListener('toggle', toggled)
+    element.showPopover()
+    window.addEventListener('resize', position)
+    visualViewport?.addEventListener('resize', position)
+    return () => {
+      element.removeEventListener('toggle', toggled)
+      window.removeEventListener('resize', position)
+      visualViewport?.removeEventListener('resize', position)
+      element.hidePopover()
+    }
+  }, [anchor])
+  return <div ref={box} popover="auto" class="popover anchored-popover" role="dialog" aria-label={title}
+    onKeyDown={event => {
+      if (event.key === 'Escape') { event.preventDefault(); dismiss() }
+    }}>{children}</div>
+}
+
+export function ChatControls({ anchor, chat, folders, close, changed, copy, copyLink, compact, restarted, report }: {
+  anchor: HTMLElement; chat: ChatSummary; folders: Folder[]; close: () => void; changed: () => Promise<unknown>;
+  copy: (value: string) => void; copyLink: () => void; compact: () => Promise<unknown>; restarted: () => void;
+  report: (error: unknown) => void
 }) {
   const [title, setTitle] = useState(chat.title)
-  const [removing, setRemoving] = useState(false)
+  const [editing, setEditing] = useState<'title' | 'folder' | 'remove' | null>(null)
   const [busy, setBusy] = useState(false)
-  function change(action: () => Promise<unknown>, done?: () => void) {
+  function dismiss() {
+    close()
+    anchor.focus({ preventScroll: true })
+  }
+  function change(action: () => Promise<unknown>, done = dismiss) {
     setBusy(true)
     void action().then(changed).then(done).catch(report).finally(() => setBusy(false))
   }
-  return <Modal title="Управление чатом" close={close}>
-    <div class="wave-dialog__body">
-      <button class="btn-secondary" onClick={() => copy()}>Копировать ссылку на чат</button>
+  return <AnchoredPopover anchor={anchor} title="Управление чатом" close={close}>
+    <div class="popover__header"><strong>Управление чатом</strong>
+      <button class="icon-btn" aria-label="Закрыть" title="Закрыть" onClick={dismiss}><Icon name="close" /></button>
+    </div>
+    <div class="chat-actions-list">
       {chat.owner && <>
-        <form class="stage1-form" onSubmit={event => {
+        <button disabled={busy} onClick={() => {
+          setTitle(chat.title)
+          setEditing(editing === 'title' ? null : 'title')
+        }}>Переименовать чат</button>
+        {editing === 'title' && <form class="stage1-form" onSubmit={event => {
           event.preventDefault()
-          change(() => api.updateChat(chat.id, { title }))
+          change(() => api.updateChat(chat.id, { title }), () => setEditing(null))
         }}>
-          <input aria-label="Название чата" required maxLength={160} value={title}
+          <input autoFocus aria-label="Название чата" required maxLength={160} value={title}
             onInput={event => setTitle(event.currentTarget.value)} />
           <button class="btn-primary" disabled={busy || !title.trim() || title === chat.title}>Переименовать</button>
-        </form>
-        <label class="wave-field">Папка чата
-          <select value={chat.folder ?? ''} disabled={busy}
-            onChange={event => {
-              const folder = event.currentTarget.value || null
-              change(() => api.updateChat(chat.id, { folder }))
-            }}>
+        </form>}
+        <button disabled={busy} onClick={() => setEditing(editing === 'folder' ? null : 'folder')}>Назначить папку</button>
+        {editing === 'folder' && <label class="wave-field">Папка чата
+          <select value={chat.folder ?? ''} disabled={busy} onChange={event => {
+            const folder = event.currentTarget.value || null
+            change(() => api.updateChat(chat.id, { folder }), () => setEditing(null))
+          }}>
             <option value="">Без папки</option>
             {folders.map(folder => <option key={folder.id} value={folder.id}>{folder.name}</option>)}
           </select>
-        </label>
-        <div class="wave-actions">
-          <button class="btn-secondary" disabled={busy} onClick={() => change(() => api.updateChat(chat.id, { pinned: !chat.pinned }))}>
-            {chat.pinned ? 'Открепить чат' : '📎 Закрепить чат'}
-          </button>
-          <button class="btn-secondary" disabled={busy} onClick={() => change(() => api.updateChat(chat.id, { archived: !chat.archived }), close)}>
-            {chat.archived ? 'Восстановить из архива' : 'Архивировать'}
-          </button>
-          {removing ? <button class="btn-secondary danger-text" disabled={busy}
-            onClick={() => change(() => api.deleteChat(chat.id), close)}>Подтвердить удаление</button> :
-            <button class="btn-secondary danger-text" disabled={busy} onClick={() => setRemoving(true)}>Удалить чат</button>}
-        </div>
+        </label>}
+        <button disabled={busy} onClick={() => change(() => api.updateChat(chat.id, { pinned: !chat.pinned }), () => {})}>
+          <span aria-hidden="true">📎</span>{chat.pinned ? 'Открепить чат' : 'Закрепить чат'}
+        </button>
+        <button disabled={busy} aria-pressed={chat.routerLocked} onClick={() => change(() =>
+          api.updateChat(chat.id, { routerLocked: !chat.routerLocked }), () => {})}>
+          <Icon name="lock" />{chat.routerLocked ? 'Снять замок маршрута' : 'Поставить замок маршрута'}
+        </button>
+      </>}
+      <button onClick={() => { copy(chat.id); dismiss() }}>Скопировать ID</button>
+      <button onClick={() => { copyLink(); dismiss() }}>Копировать ссылку на чат</button>
+      <button disabled={busy} onClick={() => change(compact)}>Сжать контекст (/compact)</button>
+      {chat.owner && <>
+        <button disabled={busy} onClick={() => change(() => api.restart(chat.id), () => { restarted(); dismiss() })}>
+          Перезапустить процесс чата
+        </button>
+        <button disabled={busy} onClick={() => change(() => api.updateChat(chat.id, { archived: !chat.archived }))}>
+          {chat.archived ? 'Восстановить из архива' : 'Архивировать'}
+        </button>
+        <button class="danger-text" disabled={busy} onClick={() => {
+          if (editing === 'remove') change(() => api.deleteChat(chat.id))
+          else setEditing('remove')
+        }}>{editing === 'remove' ? 'Подтвердить удаление' : 'Удалить чат'}</button>
       </>}
     </div>
+  </AnchoredPopover>
+}
+
+const localDateTime = (date: Date) => new Date(date.getTime() - date.getTimezoneOffset() * 60_000).toISOString().slice(0, 16)
+
+export function ScheduleControls({ anchor, close, items, schedule, cancel, disabled, report }: {
+  anchor: HTMLElement; close: () => void; items: ScheduledMessage[]; schedule: (runAt: number) => Promise<void>;
+  cancel: (id: string) => Promise<void>; disabled: boolean; report: (error: unknown) => void
+}) {
+  const [value, setValue] = useState(() => localDateTime(new Date(Date.now() + 15 * 60_000)))
+  const [busy, setBusy] = useState(false)
+  const runAt = new Date(value).getTime()
+  async function act(action: () => Promise<void>) {
+    setBusy(true)
+    try { await action() }
+    catch (error) { report(error) }
+    finally { setBusy(false) }
+  }
+  function quick(minutes?: number) {
+    const date = new Date(Date.now() + (minutes ?? 0) * 60_000)
+    if (!minutes) { date.setDate(date.getDate() + 1); date.setHours(9, 0, 0, 0) }
+    setValue(localDateTime(date))
+  }
+  return <AnchoredPopover anchor={anchor} above title="Отложенная отправка" close={close}>
+    <div class="popover__header"><strong>Отложенная отправка</strong>
+      <button class="icon-btn" aria-label="Закрыть расписание" title="Закрыть расписание" onClick={close}><Icon name="close" /></button>
+    </div>
+    <form class="schedule-form" onSubmit={event => {
+      event.preventDefault()
+      void act(() => schedule(runAt))
+    }}>
+      <label class="wave-field">Дата и время устройства
+        <input type="datetime-local" value={value} required min={localDateTime(new Date())}
+          onInput={event => setValue(event.currentTarget.value)} />
+      </label>
+      <div class="wave-actions schedule-presets">
+        <button class="btn-secondary" type="button" onClick={() => quick(15)}>+15 мин</button>
+        <button class="btn-secondary" type="button" onClick={() => quick(60)}>+1 ч</button>
+        <button class="btn-secondary" type="button" onClick={() => quick()}>Завтра 09:00</button>
+      </div>
+      <button class="btn-primary" disabled={disabled || busy || !(runAt > Date.now())}>Запланировать сообщение</button>
+    </form>
+    {items.length > 0 && <section class="schedule-list" aria-label="Запланированные сообщения">
+      <strong>Запланировано ({items.length})</strong>
+      <ul>{items.map(item => <li key={item.id} class="wave-list-row">
+        <div><time dateTime={new Date(item.runAt).toISOString()}>{new Date(item.runAt).toLocaleString('ru', {
+          dateStyle: 'medium', timeStyle: 'short'
+        })}</time><span title={item.text}>{item.text || 'Вложение'}</span></div>
+        <button class="icon-btn" disabled={busy} aria-label="Отменить запланированное сообщение" title="Отменить"
+          onClick={() => { void act(() => cancel(item.id)) }}><Icon name="close" /></button>
+      </li>)}</ul>
+    </section>}
+  </AnchoredPopover>
+}
+
+export function BulkModels({ chats, profiles, close, done, report }: {
+  chats: ChatSummary[]; profiles: Profile[]; close: () => void; done: (value: BulkResult) => Promise<unknown>;
+  report: (error: unknown) => void
+}) {
+  const candidates = chats.filter(chat => chat.owner && !chat.archived)
+  const choices = profiles.flatMap(profile => profile.models.map(model =>
+    ({ profile, model, key: JSON.stringify([profile.id, model.id]) })))
+  const [key, setKey] = useState('')
+  const [effort, setEffort] = useState('')
+  const [selected, setSelected] = useState(() => new Set(candidates.filter(chat => !chat.pinned && !chat.routerLocked).map(chat => chat.id)))
+  const [busy, setBusy] = useState(false)
+  const choice = choices.find(item => item.key === key)
+  return <Modal title="Массовая смена модели" close={close} sheet>
+    <form class="wave-dialog__body" onSubmit={event => {
+      event.preventDefault()
+      if (!choice || !selected.size) return
+      setBusy(true)
+      void api.bulkModels({ profileId: choice.profile.id, model: choice.model.id, effort: effort || undefined,
+        chatIds: [...selected] }).then(done).catch(report).finally(() => setBusy(false))
+    }}>
+      <label class="wave-field">Профиль и модель
+        <select required value={key} onChange={event => { setKey(event.currentTarget.value); setEffort('') }}>
+          <option value="">Выберите модель</option>
+          {choices.map(({ profile, model, key }) => <option key={key} value={key}>
+            {profile.label} · {model.id ?? 'Модель по умолчанию'}
+          </option>)}
+        </select>
+      </label>
+      {choice && choice.model.capabilities.efforts.length > 0 && <label class="wave-field">Усилие
+        <select value={effort} onChange={event => setEffort(event.currentTarget.value)}>
+          <option value="">По умолчанию</option>
+          {choice.model.capabilities.efforts.map(level => <option key={level}>{level}</option>)}
+        </select>
+      </label>}
+      <fieldset class="bulk-chats"><legend>Чаты ({selected.size})</legend>
+        {candidates.map(chat => <label key={chat.id} class="bulk-chat">
+          <input type="checkbox" checked={selected.has(chat.id)} disabled={chat.routerLocked || busy}
+            onChange={event => {
+              const next = new Set(selected)
+              if (event.currentTarget.checked) next.add(chat.id)
+              else next.delete(chat.id)
+              setSelected(next)
+            }} />
+          <span>{chat.title}</span>
+          {chat.routerLocked && <span class="route-label"><Icon name="lock" /> Маршрут закреплён</span>}
+        </label>)}
+      </fieldset>
+      <button class="btn-primary" disabled={!choice || !selected.size || busy}>Применить к выбранным чатам</button>
+    </form>
   </Modal>
+}
+
+export function AccountQuotas({ account }: { account: Account | null }) {
+  return <div class="quota-panel">
+    {([[300, '5 часов'], [10_080, 'Неделя']] as const).map(([minutes, label]) => {
+      const quota = account?.quota?.find(value => value.windowMinutes === minutes)
+      return <div class="quota" key={minutes}><span>{label} · {quota
+        ? `${Math.round(quota.usedPercent)}% израсходовано` : 'Нет данных'}</span>
+        {quota && <progress aria-label={`Расход квоты за период «${label}»`} value={quota.usedPercent} max={100} />}
+      </div>
+    })}
+    {account?.quotaAt && <small>Квота обновлена · {new Date(account.quotaAt).toLocaleString('ru', {
+      timeZone: 'Europe/Moscow', dateStyle: 'short', timeStyle: 'short'
+    })} МСК</small>}
+  </div>
 }
 
 export function FolderControls({ folders, close, reload, report }: {

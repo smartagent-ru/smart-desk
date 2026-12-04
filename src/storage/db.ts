@@ -102,6 +102,20 @@ const migrations = [`
   ALTER TABLE queue_items ADD COLUMN urgent INTEGER NOT NULL DEFAULT 0;
   CREATE INDEX dispatch_priority ON queue_items(chat_id, urgent DESC, position) WHERE status='queued';
   ALTER TABLE attachments ADD COLUMN name TEXT;
+`, `
+  ALTER TABLE chats ADD COLUMN router_locked INTEGER NOT NULL DEFAULT 0;
+  ALTER TABLE chats ADD COLUMN cwd TEXT;
+  ALTER TABLE session_segments ADD COLUMN source_prefs TEXT;
+  ALTER TABLE session_segments ADD COLUMN source_resume INTEGER NOT NULL DEFAULT 0;
+  CREATE TABLE scheduled_messages (
+    id TEXT PRIMARY KEY, chat_id TEXT NOT NULL REFERENCES chats(id), owner TEXT NOT NULL,
+    text TEXT NOT NULL, attachments_json TEXT NOT NULL, run_at INTEGER NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','sent','cancelled')),
+    ticket TEXT REFERENCES queue_items(ticket), created_at INTEGER NOT NULL,
+    quote_id TEXT REFERENCES messages(id), quote_text TEXT
+  );
+  CREATE INDEX scheduled_due ON scheduled_messages(run_at,id) WHERE status='pending';
+  CREATE INDEX scheduled_chat ON scheduled_messages(chat_id,owner,run_at);
 `]
 
 export function transaction<T>(db: DatabaseSync, run: () => T): T {

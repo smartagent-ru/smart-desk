@@ -8,3 +8,6 @@ config.toml
 .npm-cache/
 test-results/
 playwright-report/
+
+*.toml.bak-*
+*.toml.import-*/

@@ -2596,3 +2596,80 @@ textarea:focus-visible,
   .chat-header__title-row .goal-chip { display: none; }
   .composer__toolbar-left, .composer__toolbar-right { gap: var(--sp-1); }
 }
+
+.sidebar__footer { flex-wrap: wrap; }
+.bulk-trigger { width: 100%; min-height: 44px; text-align: left; }
+.chat-menu-trigger, .schedule-trigger { position: relative; }
+.route-badge {
+  position: absolute;
+  right: 3px;
+  bottom: 3px;
+  display: grid;
+  padding: 2px;
+  border-radius: var(--r-pill);
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+.anchored-popover {
+  box-sizing: border-box;
+  width: min(344px, calc(100vw - 24px));
+  margin: 0;
+  color: var(--text-primary);
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+.chat-actions-list, .schedule-form, .quota-panel { display: grid; min-width: 0; gap: var(--sp-2); }
+.chat-actions-list { gap: 2px; }
+.chat-actions-list > button {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  width: 100%;
+  min-height: 44px;
+  padding: 0 var(--sp-2);
+  text-align: left;
+  border-radius: var(--r-md);
+}
+.chat-actions-list > button:hover { background: var(--bg-subtle); }
+.chat-actions-list > button[aria-pressed="true"] { color: var(--accent); }
+.chat-actions-list .danger-text { color: var(--status-err); }
+.schedule-form input {
+  width: 100%;
+  min-width: 0;
+  min-height: 44px;
+  color: var(--text-primary);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--r-md);
+  padding: 0 var(--sp-2);
+}
+.schedule-form button { min-height: 44px; }
+.schedule-presets { gap: var(--sp-1); }
+.schedule-presets .btn-secondary { padding-inline: var(--sp-2); }
+.schedule-list { margin-top: var(--sp-3); font-size: 13px; }
+.schedule-list ul { max-height: 160px; overflow: auto; margin: var(--sp-1) 0 0; padding: 0; list-style: none; }
+.schedule-list li { border-top: 1px solid var(--border); }
+.schedule-list li div { min-width: 0; }
+.schedule-list li span { display: block; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.schedule-list time { color: var(--text-secondary); }
+.schedule-list button { flex-shrink: 0; }
+.bulk-chats {
+  min-width: 0;
+  max-height: min(360px, 40dvh);
+  overflow: auto;
+  margin: 0;
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  padding: 0 var(--sp-2);
+}
+.bulk-chat { display: flex; align-items: center; gap: var(--sp-2); min-height: 44px; overflow-wrap: anywhere; }
+.bulk-chat + .bulk-chat { border-top: 1px solid var(--border); }
+.route-label { display: inline-flex; gap: var(--sp-1); align-items: center; margin-inline-start: auto; color: var(--text-secondary); font-size: 12px; }
+.route-label svg { flex-shrink: 0; }
+.model-selection { padding: 0 var(--sp-4); overflow-wrap: anywhere; }
+.quota-panel { margin-bottom: var(--sp-2); }
+.quota-panel progress { height: 7px; }
+@media (max-width: 719px) {
+  .wave-dialog--sheet { width: 100%; max-height: 85dvh; margin: auto auto 0; border-radius: var(--r-xl) var(--r-xl) 0 0; }
+  .wave-dialog--sheet .segmented__btn { min-height: 44px; }
+}

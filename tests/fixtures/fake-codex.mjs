@@ -7,7 +7,7 @@ import { setTimeout as sleep } from 'node:timers/promises'
 
 const args = process.argv.slice(2)
 const methods = ['thread/start', 'thread/resume', 'thread/unsubscribe', 'turn/start', 'turn/interrupt',
-  'thread/goal/set', 'thread/goal/get', 'thread/goal/clear']
+  'thread/goal/set', 'thread/goal/get', 'thread/goal/clear', 'thread/compact/start']
 if (args.includes('generate-json-schema')) {
   const directory = args[args.indexOf('--out') + 1]
   mkdirSync(join(directory, 'v2'), { recursive: true })
@@ -51,7 +51,12 @@ for await (const line of createInterface({ input: process.stdin })) {
   record({ id, method, params, reply, ...(previous && { previousAlive: running(previous.pid) }) })
   if (method === 'initialize') result(id)
   else if (method === 'initialized') continue
-  else if (method === 'account/read') result(id, { account: { type: 'apiKey' } })
+  else if (method === 'account/read') result(id, { account: process.env.FAKE_CODEX_QUOTAS
+    ? { type: 'chatgpt', planType: 'fixture' } : { type: 'apiKey' } })
+  else if (method === 'account/rateLimits/read') result(id, { rateLimits: {
+    primary: { windowDurationMins: 300, usedPercent: 28 },
+    secondary: { windowDurationMins: 10_080, usedPercent: 62 }
+  } })
   else if (method === 'thread/start' || method === 'thread/resume') {
     const thread = method === 'thread/start' ? 'thread-' + randomUUID() : threadId
     const history = method === 'thread/resume' ? priorFrames() : []
@@ -85,6 +90,12 @@ for await (const line of createInterface({ input: process.stdin })) {
     goals.delete(threadId)
     record({ goalThread: threadId, goal: null })
     result(id, { cleared: true })
+  } else if (method === 'thread/compact/start') {
+    const turn = { id: 'compact-' + randomUUID(), threadId }
+    notify('turn/started', { threadId, turn: { id: turn.id, status: 'inProgress' } })
+    result(id)
+    notify('thread/tokenUsage/updated', { threadId, tokenUsage: { last: { totalTokens: 12 }, modelContextWindow: 2048 } })
+    finish(turn, 'completed')
   } else if (method === 'turn/start') {
     const text = params.input[0].text
     const turn = { id: 'turn-' + randomUUID(), threadId }

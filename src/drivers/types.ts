@@ -20,6 +20,7 @@ export interface SessionSpec {
   effort?: string
   generation: number
   segmentId?: number
+  freshProcess?: boolean
 }
 export interface NativeSession { id: string; profileId: string }
 export interface TurnInput {
@@ -52,6 +53,7 @@ export type DriverEvent = Event & (
   | { type: 'exit'; code: number | null; recoverable: boolean }
 )
 export interface Driver {
+  readAccount?(profile: Profile): Promise<Account | null>
   probe(profile: Profile): Promise<Capabilities>
   open(spec: SessionSpec, resume?: NativeSession): Promise<DriverSession>
 }

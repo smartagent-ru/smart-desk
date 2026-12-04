@@ -1,4 +1,4 @@
-import type { Account, AttachmentInfo, ChatSummary, Delegate, Draft, Folder, Goal, HistoryMessage, QueueView, Receipt } from '../shared/protocol'
+import type { Account, AttachmentInfo, BulkResult, ChatSummary, Delegate, Draft, Folder, Goal, HistoryMessage, QueueView, Receipt, ScheduledMessage } from '../shared/protocol'
 
 export type Page = { messages: HistoryMessage[]; cursor: string | null; nextCursor: string | null }
 export type Profile = { id: string; label: string; model: string | null; effort: string | null; driver: string; account: Account | null
@@ -25,7 +25,7 @@ export const api = {
   folders: () => request<Folder[]>('/api/folders'),
   createFolder: (name: string) => request<Folder>('/api/folders', 'POST', { name }),
   deleteFolder: (id: string) => request('/api/folders/' + encodeURIComponent(id), 'DELETE'),
-  updateChat: (id: string, patch: { title?: string; folder?: string | null; pinned?: boolean; archived?: boolean }) =>
+  updateChat: (id: string, patch: { title?: string; folder?: string | null; pinned?: boolean; archived?: boolean; routerLocked?: boolean }) =>
     request<ChatSummary>(chat(id), 'PATCH', patch),
   deleteChat: (id: string) => request(chat(id), 'DELETE'),
   question: (id: string, direction: 'up' | 'down', from?: string) =>
@@ -35,7 +35,15 @@ export const api = {
   editQueued: (id: string, ticket: string, text: string) =>
     request<Receipt>(chat(id) + '/queue/' + encodeURIComponent(ticket), 'PATCH', { text }),
   cancelQueued: (id: string, ticket: string) => request<Receipt>(chat(id) + '/queue/' + encodeURIComponent(ticket), 'DELETE'),
-  profiles: () => request<Profile[]>('/api/profiles'),
+  profiles: (quotas = false) => request<Profile[]>('/api/profiles' + (quotas ? '?quotas=1' : '')),
+  bulkModels: (input: { profileId: string; model: string | null; effort?: string; chatIds: string[] }) =>
+    request<BulkResult>('/api/models/bulk', 'POST', input),
+  restart: (id: string) => request<{ restarted: boolean }>(chat(id) + '/restart', 'POST'),
+  scheduled: (id: string) => request<ScheduledMessage[]>(chat(id) + '/scheduled'),
+  schedule: (id: string, input: { text: string; runAt: number; attachments: string[]; quoteId?: string; draftRevision?: number }) =>
+    request<ScheduledMessage>(chat(id) + '/scheduled', 'POST', input),
+  cancelSchedule: (id: string, item: string) =>
+    request<ScheduledMessage>(chat(id) + '/scheduled/' + encodeURIComponent(item), 'DELETE'),
   create: (title: string, profileId: string) => request<ChatSummary>('/api/chats', 'POST', { title, profileId }),
   profile: (id: string, profileId: string, options: { effort?: string | null; model?: string | null; carryContext?: boolean }) =>
     request<ChatSummary>(chat(id) + '/profile', 'PUT', { profileId, ...options }),
