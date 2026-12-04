@@ -1,0 +1,305 @@
+<!DOCTYPE html>
+<html lang="ru" data-theme="auto">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <title>Cockpit Lite — Прототип</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <!-- Опциональная панель предпросмотра для десктопа (скрыта по умолчанию; ?preview=1 или из меню настроек) -->
+  <div id="previewBar" class="preview-bar" hidden role="region" aria-label="Предпросмотр экранов">
+    <div class="preview-bar__inner">
+      <span class="preview-bar__label">Предпросмотр ширины:</span>
+      <div class="preview-bar__group" role="group" aria-label="Выбор ширины экрана">
+        <button type="button" class="preview-btn" data-preview-width="390">390 px · Сложенный V5</button>
+        <button type="button" class="preview-btn" data-preview-width="800">800 px · Развёрнутый V5</button>
+        <button type="button" class="preview-btn" data-preview-width="1440">1440 px · Десктоп</button>
+        <button type="button" class="preview-btn is-active" data-preview-width="auto">Авто (100%)</button>
+      </div>
+      <button type="button" id="closePreviewBtn" class="icon-btn icon-btn--sm" aria-label="Скрыть панель предпросмотра" title="Скрыть панель предпросмотра">
+        <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M5 5l10 10M15 5L5 15"/></svg>
+      </button>
+    </div>
+  </div>
+
+  <div id="appStage" class="app-stage">
+    <div id="appShell" class="app-shell">
+      <!-- Затемнение для drawer на мобильном -->
+      <div id="drawerBackdrop" class="backdrop" hidden></div>
+
+      <!-- Левая колонка / Выдвижной drawer списка чатов -->
+      <aside id="sidebar" class="sidebar" aria-label="Список чатов">
+        <div class="sidebar__header">
+          <div class="brand">
+            <span class="brand__mark" aria-hidden="true">
+              <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <rect x="3" y="4" width="18" height="16" rx="4"/>
+                <path d="M9 4v16"/>
+                <circle cx="15" cy="12" r="2"/>
+              </svg>
+            </span>
+            <div class="brand__text">
+              <span class="brand__name">Cockpit Lite</span>
+              <span class="brand__sub">Пульт агентов</span>
+            </div>
+          </div>
+          <div class="sidebar__header-actions">
+            <button type="button" id="closeDrawerBtn" class="icon-btn mobile-only" aria-label="Закрыть список чатов" title="Закрыть">
+              <svg viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M5 5l10 10M15 5L5 15"/></svg>
+            </button>
+          </div>
+        </div>
+
+        <div class="sidebar__controls">
+          <label class="search-field">
+            <svg class="search-field__icon" viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
+              <circle cx="9" cy="9" r="6"/><path d="M13.5 13.5L17 17"/>
+            </svg>
+            <input id="chatSearch" type="search" placeholder="Поиск по чатам…" autocomplete="off" aria-label="Поиск по чатам" />
+          </label>
+          <div id="chatFilters" class="filter-pills" role="tablist" aria-label="Фильтр чатов">
+            <button type="button" class="filter-pill is-active" data-filter="all" role="tab" aria-selected="true">Все</button>
+            <button type="button" class="filter-pill" data-filter="running" role="tab" aria-selected="false">В работе</button>
+            <button type="button" class="filter-pill" data-filter="unread" role="tab" aria-selected="false">Новые</button>
+            <button type="button" class="filter-pill" data-filter="asleep" role="tab" aria-selected="false">Спят</button>
+          </div>
+        </div>
+
+        <div id="chatList" class="chat-list" role="list"></div>
+
+        <div class="sidebar__footer">
+          <div class="theme-switch" role="group" aria-label="Выбор темы оформления">
+            <button type="button" class="theme-switch__btn" data-theme-set="auto" title="Системная тема">Авто</button>
+            <button type="button" class="theme-switch__btn" data-theme-set="light" title="Светлая тема">Светлая</button>
+            <button type="button" class="theme-switch__btn" data-theme-set="dark" title="Тёмная тема">Тёмная</button>
+          </div>
+          <button type="button" id="togglePreviewFromSidebar" class="text-btn desktop-only" title="Переключить рамку предпросмотра 390 / 800 / 1440">
+            Рамки
+          </button>
+        </div>
+      </aside>
+
+      <!-- Основная рабочая область (лента + композер) -->
+      <main id="mainArea" class="main-area" aria-label="Активный чат">
+        <header class="chat-header">
+          <div class="chat-header__left">
+            <button type="button" id="headerBackBtn" class="icon-btn mobile-only" aria-label="Назад к списку чатов" title="Список чатов">
+              <svg viewBox="0 0 20 20" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12.5 4.5L7 10l5.5 5.5"/></svg>
+            </button>
+            <div class="chat-header__title-wrap">
+              <div class="chat-header__title-row">
+                <h1 id="chatTitle" class="chat-header__title">Релиз API v2.4</h1>
+                <span id="headerGoalChip" class="goal-chip" hidden></span>
+              </div>
+              <div id="chatSubtitle" class="chat-header__subtitle"></div>
+            </div>
+          </div>
+
+          <div class="chat-header__actions">
+            <button type="button" id="modelTriggerBtn" class="pill-btn model-pill" aria-haspopup="dialog" aria-expanded="false" title="Модель, усилие и аккаунт">
+              <span class="model-pill__dot" aria-hidden="true"></span>
+              <span id="modelPillLabel" class="model-pill__text">Gemini 2.5 Pro · high</span>
+              <svg viewBox="0 0 20 20" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M5.5 7.5L10 12l4.5-4.5"/></svg>
+            </button>
+
+            <button type="button" id="panelToggleBtn" class="icon-btn panel-toggle-btn" aria-expanded="false" aria-controls="detailsPanel" aria-label="Делегаты и детали чата" title="Делегаты, цель и диагностика">
+              <svg viewBox="0 0 20 20" width="19" height="19" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                <rect x="2.5" y="3.5" width="15" height="13" rx="2.5"/>
+                <path d="M12.5 3.5v13"/>
+              </svg>
+              <span id="delegateBadge" class="btn-badge" hidden>1</span>
+            </button>
+
+            <button type="button" id="quickThemeBtn" class="icon-btn mobile-only" aria-label="Переключить тему" title="Сменить тему">
+              <svg viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                <circle cx="10" cy="10" r="4"/>
+                <path d="M10 2.5v2M10 15.5v2M2.5 10h2M15.5 10h2M4.7 4.7l1.4 1.4M13.9 13.9l1.4 1.4M15.3 4.7l-1.4 1.4M6.1 13.9l-1.4 1.4"/>
+              </svg>
+            </button>
+          </div>
+        </header>
+
+        <!-- Системные баннеры: офлайн, пробуждение спящего чата, обрыв agy -->
+        <div id="statusBanners" class="status-banners" aria-live="polite"></div>
+
+        <!-- Лента сообщений -->
+        <section id="feedContainer" class="feed" aria-label="Лента сообщений">
+          <div id="feedInner" class="feed__inner"></div>
+        </section>
+
+        <!-- Живой прогресс-бар над композером -->
+        <div id="liveProgress" class="live-progress" hidden role="status" aria-live="polite">
+          <div class="live-progress__main">
+            <span class="pulse-dot" aria-hidden="true"></span>
+            <div class="live-progress__text">
+              <span id="progressAction" class="live-progress__action">Прогоняю интеграционные тесты шлюза</span>
+              <span class="live-progress__meta">
+                <span id="progressStep">Шаг 3/7</span>
+                <span aria-hidden="true">·</span>
+                <span id="progressTimer" class="mono-num">01:24</span>
+              </span>
+            </div>
+          </div>
+          <button type="button" id="stopTurnBtn" class="stop-btn" aria-label="Остановить текущий ход">
+            <svg viewBox="0 0 16 16" width="12" height="12" fill="currentColor" aria-hidden="true"><rect x="3" y="3" width="10" height="10" rx="2"/></svg>
+            <span>Стоп</span>
+          </button>
+        </div>
+
+        <!-- Нижний композер -->
+        <footer class="composer-wrap">
+          <div class="composer">
+            <!-- Предпросмотр цитаты -->
+            <div id="quotePreview" class="composer-quote" hidden>
+              <div class="composer-quote__bar" aria-hidden="true"></div>
+              <div class="composer-quote__body">
+                <span id="quotePreviewAuthor" class="composer-quote__author">Ответ на сообщение</span>
+                <span id="quotePreviewText" class="composer-quote__text"></span>
+              </div>
+              <button type="button" id="clearQuoteBtn" class="icon-btn icon-btn--xs" aria-label="Убрать цитату">
+                <svg viewBox="0 0 20 20" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M5 5l10 10M15 5L5 15"/></svg>
+              </button>
+            </div>
+
+            <!-- Предпросмотр прикреплённой картинки -->
+            <div id="attachPreview" class="composer-attach" hidden>
+              <div class="composer-attach__item">
+                <img id="attachPreviewImg" src="" alt="Прикреплённое изображение" />
+                <div class="composer-attach__info">
+                  <span id="attachPreviewName" class="composer-attach__name">metrics-panel.png</span>
+                  <span class="composer-attach__meta">Готово к отправке · кэш локально</span>
+                </div>
+                <button type="button" id="clearAttachBtn" class="icon-btn icon-btn--xs" aria-label="Удалить вложение">
+                  <svg viewBox="0 0 20 20" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M5 5l10 10M15 5L5 15"/></svg>
+                </button>
+              </div>
+            </div>
+
+            <div class="composer__input-row">
+              <textarea
+                id="composerInput"
+                class="composer__textarea"
+                rows="1"
+                placeholder="Написать сообщение агенту…"
+                aria-label="Текст сообщения"
+              ></textarea>
+            </div>
+
+            <div class="composer__toolbar">
+              <div class="composer__toolbar-left">
+                <!-- Кнопка «Чаты» в зоне большого пальца на мобильном (<720px) -->
+                <button type="button" id="thumbChatsBtn" class="thumb-chats-btn mobile-only" aria-label="Открыть список чатов">
+                  <svg viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M3.5 5.5h13M3.5 10h13M3.5 14.5h9"/>
+                  </svg>
+                  <span>Чаты</span>
+                </button>
+
+                <button type="button" id="attachBtn" class="icon-btn" aria-label="Прикрепить картинку" title="Прикрепить картинку">
+                  <svg viewBox="0 0 20 20" width="19" height="19" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                    <rect x="3" y="4" width="14" height="12" rx="2.5"/>
+                    <circle cx="7.5" cy="8.5" r="1.2"/>
+                    <path d="M17 13l-3.8-3.5a1 1 0 00-1.4 0L6.5 15"/>
+                  </svg>
+                </button>
+                <input id="fileInput" type="file" accept="image/*" hidden />
+
+                <!-- Кольцо заполненности контекста рядом с вводом на всех ширинах -->
+                <button type="button" id="contextRingBtn" class="context-ring-btn" aria-haspopup="dialog" aria-expanded="false" aria-label="Заполненность контекста">
+                  <svg class="context-ring" viewBox="0 0 28 28" width="24" height="24" aria-hidden="true">
+                    <circle class="context-ring__track" cx="14" cy="14" r="10.5"/>
+                    <circle id="contextRingFill" class="context-ring__fill" cx="14" cy="14" r="10.5" stroke-dasharray="65.97" stroke-dashoffset="62"/>
+                  </svg>
+                  <span id="contextRingLabel" class="context-ring__pct">6%</span>
+                </button>
+              </div>
+
+              <div class="composer__toolbar-right">
+                <button type="button" id="sendBtn" class="send-btn" aria-label="Отправить сообщение" title="Отправить (Enter)">
+                  <svg viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M10 15.5V4.5M5.5 9L10 4.5 14.5 9"/>
+                  </svg>
+                </button>
+              </div>
+            </div>
+          </div>
+        </footer>
+      </main>
+
+      <!-- Затемнение для правой панели на 720-1199 и bottom-sheet на <720 -->
+      <div id="panelBackdrop" class="backdrop backdrop--panel" hidden></div>
+
+      <!-- Правая панель деталей / делегатов / цели (на <720 — bottom sheet, на 720-1199 — overlay, на >=1200 — выдвижная колонка) -->
+      <aside id="detailsPanel" class="details-panel" hidden aria-label="Детали чата, делегаты и цель">
+        <div class="sheet-handle mobile-only" aria-hidden="true"><span></span></div>
+        <div class="details-panel__header">
+          <div class="panel-tabs" role="tablist" aria-label="Разделы панели деталей">
+            <button type="button" class="panel-tab is-active" data-panel-tab="delegates" role="tab" aria-selected="true">Делегаты</button>
+            <button type="button" class="panel-tab" data-panel-tab="goal" role="tab" aria-selected="false">Цель</button>
+            <button type="button" class="panel-tab" data-panel-tab="diag" role="tab" aria-selected="false">Сеанс</button>
+          </div>
+          <button type="button" id="closePanelBtn" class="icon-btn icon-btn--sm" aria-label="Закрыть панель деталей" title="Закрыть (Esc)">
+            <svg viewBox="0 0 20 20" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M5 5l10 10M15 5L5 15"/></svg>
+          </button>
+        </div>
+        <div id="detailsBody" class="details-panel__body"></div>
+      </aside>
+    </div>
+  </div>
+
+  <!-- Поповер контекста -->
+  <div id="contextPopover" class="popover context-popover" hidden role="dialog" aria-label="Информация о контексте">
+    <div class="popover__header">
+      <span class="popover__title">Контекст сеанса</span>
+      <button type="button" id="closeContextPopover" class="icon-btn icon-btn--xs" aria-label="Закрыть">
+        <svg viewBox="0 0 20 20" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M5 5l10 10M15 5L5 15"/></svg>
+      </button>
+    </div>
+    <div id="contextPopoverBody" class="popover__body"></div>
+  </div>
+
+  <!-- Единое меню модели, effort и аккаунта (поповер на десктопе, bottom sheet на мобильном) -->
+  <div id="modelBackdrop" class="backdrop backdrop--modal" hidden></div>
+  <div id="modelDialog" class="model-dialog" hidden role="dialog" aria-modal="true" aria-label="Выбор модели, усилия и аккаунта">
+    <div class="sheet-handle mobile-only" aria-hidden="true"><span></span></div>
+    <div class="model-dialog__header">
+      <div>
+        <h2 class="model-dialog__title">Модель, усилие и аккаунт</h2>
+        <p id="modelDialogSub" class="model-dialog__sub">Фактический профиль подтверждён CLI</p>
+      </div>
+      <button type="button" id="closeModelDialog" class="icon-btn icon-btn--sm" aria-label="Закрыть меню модели">
+        <svg viewBox="0 0 20 20" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M5 5l10 10M15 5L5 15"/></svg>
+      </button>
+    </div>
+    <div class="model-dialog__effort">
+      <span class="field-label">Усилие (effort)</span>
+      <div id="effortSelector" class="segmented" role="radiogroup" aria-label="Уровень усилия">
+        <button type="button" class="segmented__btn" data-effort="low">low</button>
+        <button type="button" class="segmented__btn" data-effort="medium">medium</button>
+        <button type="button" class="segmented__btn" data-effort="high">high</button>
+        <button type="button" class="segmented__btn" data-effort="xhigh">xhigh</button>
+      </div>
+    </div>
+    <div id="modelGroups" class="model-dialog__groups"></div>
+  </div>
+
+  <!-- Лайтбокс для прикреплённых картинок -->
+  <div id="lightbox" class="lightbox" hidden role="dialog" aria-modal="true" aria-label="Просмотр изображения">
+    <div class="lightbox__bar">
+      <span id="lightboxCaption" class="lightbox__caption"></span>
+      <button type="button" id="closeLightboxBtn" class="icon-btn lightbox__close" aria-label="Закрыть просмотр">
+        <svg viewBox="0 0 20 20" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M5 5l10 10M15 5L5 15"/></svg>
+      </button>
+    </div>
+    <div class="lightbox__stage">
+      <img id="lightboxImg" src="" alt="Увеличенное изображение" />
+    </div>
+  </div>
+
+  <!-- Тост-уведомления -->
+  <div id="toast" class="toast" hidden role="status" aria-live="polite"></div>
+
+  <script src="app.js"></script>
+</body>
+</html>

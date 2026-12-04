@@ -1,0 +1,116 @@
+import { Marked } from 'marked'
+import type { HistoryMessage, Progress, Receipt } from '../shared/protocol'
+import { imageUrl } from './api'
+
+const paths = {
+  menu: 'M3.5 5.5h13M3.5 10h13M3.5 14.5h9',
+  close: 'M5 5l10 10M15 5L5 15', back: 'M12.5 4.5L7 10l5.5 5.5',
+  search: 'M13.5 13.5L17 17M15 9a6 6 0 1 1-12 0 6 6 0 0 1 12 0',
+  send: 'M10 15.5V4.5M5.5 9L10 4.5 14.5 9', down: 'M5.5 7.5L10 12l4.5-4.5',
+  plus: 'M10 4v12M4 10h12',
+  panel: 'M12.5 4v12M5 4h10a2.5 2.5 0 0 1 2.5 2.5v7A2.5 2.5 0 0 1 15 16H5a2.5 2.5 0 0 1-2.5-2.5v-7A2.5 2.5 0 0 1 5 4Z',
+  image: 'M3 13l3.5 2 4.5-4 6 4m-12-11h10a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2Zm4 4a1 1 0 1 1-2 0 1 1 0 0 1 2 0',
+  sun: 'M14 10a4 4 0 1 1-8 0 4 4 0 0 1 8 0Zm-4-7v1m0 12v1M3 10h1m12 0h1M5 5l1 1m8 8 1 1M5 15l1-1m8-8 1-1',
+  bubble: 'M17.5 10a7.5 7.5 0 0 1-10.7 6.8L2 18l1.2-4.8A7.5 7.5 0 1 1 17.5 10Z'
+} as const
+export function Icon({ name, size = 18 }: { name: keyof typeof paths; size?: number }) {
+  return <svg viewBox="0 0 20 20" width={size} height={size} fill="none" stroke="currentColor"
+    stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d={paths[name]} /></svg>
+}
+
+const clock = new Intl.DateTimeFormat('ru', { hour: '2-digit', minute: '2-digit' })
+const day = new Intl.DateTimeFormat('ru', { dateStyle: 'long' })
+export const time = (at: number) => clock.format(at)
+export const date = (at: number) => day.format(at)
+export const duration = (ms: number) => {
+  const seconds = Math.max(0, Math.floor(ms / 1000))
+  return [Math.floor(seconds / 60), seconds % 60].map(value => String(value).padStart(2, '0')).join(':')
+}
+const escape = (text: string) => text.replace(/[&<>"']/g, char =>
+  ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[char] ?? char)
+const markdown = new Marked({
+  renderer: {
+    html(token) { return escape(token.raw) },
+    image(token) { return escape(token.text) },
+    link(token) {
+      const title = this.parser.parseInline(token.tokens)
+      try {
+        const url = new URL(token.href)
+        if (url.protocol === 'https:' || url.protocol === 'http:') {
+          return `<a href="${escape(url.href)}" target="_blank" rel="noopener noreferrer">${title}</a>`
+        }
+      } catch { /* malformed or relative link */ }
+      return title
+    },
+    code(token) {
+      return `<div class="code-block"><div class="code-block__head"><span class="code-block__lang">${escape(token.lang ?? '')}</span><button type="button" class="code-block__copy" data-copy-code>Копировать</button></div><pre><code>${escape(token.text)}</code></pre></div>`
+    }
+  }
+})
+function RichText({ value, copy }: { value: string; copy: (value: string) => void }) {
+  return <div class="msg__text" onClick={event => {
+    const button = (event.target as Element).closest('[data-copy-code]')
+    if (button) copy(button.closest('.code-block')?.querySelector('code')?.textContent ?? '')
+  }} dangerouslySetInnerHTML={{ __html: markdown.parse(value, { async: false }) }} />
+}
+function ReceiptView({ receipt, retry }: { receipt: Receipt; retry: (receipt: Receipt) => void }) {
+  const delivered = receipt.status === 'delivered'
+  const finished = receipt.outcome !== 'pending'
+  const labels = {
+    queued: ['◷', 'В очереди', 'queued'], dispatching: ['↗', 'Передаём движку', 'queued'],
+    delivered: ['✓', finished ? 'Доставлено' : 'Получено движком', finished ? 'delivered' : 'received'],
+    uncertain: ['⚠', 'Спорная доставка', 'uncertain']
+  }
+  const [icon, label, style] = labels[receipt.status]
+  return <>
+    <span class={`receipt receipt--${style}`} title={receipt.ticket}>
+      <span aria-hidden="true">{icon}</span><span>{label}</span>
+      {delivered && receipt.outcome === 'interrupted' && ' · Ход прерван'}
+      {delivered && receipt.outcome === 'failed' && ' · Ошибка хода'}
+    </span>
+    {receipt.status === 'uncertain' && <button class="retry-btn" onClick={() => retry(receipt)}>Повторить</button>}
+  </>
+}
+export function Message({ entry, jump, reply, retry, showImage, copy }: {
+  entry: HistoryMessage; jump: (id: string) => void; reply: (entry: HistoryMessage) => void
+  retry: (entry: Receipt) => void; showImage: (id: string) => void; copy: (text: string) => void
+}) {
+  return <article id={`msg-${entry.id}`} data-msg-id={entry.id} tabIndex={-1}
+      class={`msg msg--${entry.role === 'user' ? 'user' : 'assistant'}`}>
+    <div class="msg__meta-top"><span class="msg__author">{entry.role === 'user' ? 'Пользователь' : 'Агент'}</span>
+      <time dateTime={new Date(entry.createdAt).toISOString()}>{time(entry.createdAt)}</time></div>
+    <div class="msg__bubble">
+      {entry.quote && <button class="msg-quote" onClick={() => jump(entry.quote!.messageId)} title="Перейти к оригиналу">
+        <span class="msg-quote__bar" aria-hidden="true" /><span class="msg-quote__content">
+          <span class="msg-quote__author">Цитата</span><span class="msg-quote__snippet">{entry.quote.text}</span>
+        </span>
+      </button>}
+      {entry.text && (entry.role === 'assistant' ? <RichText value={entry.text} copy={copy} /> :
+        <div class="msg__text"><p>{entry.text}</p></div>)}
+      {entry.attachments.map(id => <button key={id} class="msg-image-btn" onClick={() => showImage(id)}
+        aria-label="Открыть изображение"><img src={imageUrl(id)} alt="Вложение" loading="lazy" /></button>)}
+    </div>
+    <div class="msg__footer">
+      {entry.receipt && <ReceiptView receipt={entry.receipt} retry={retry} />}
+      <div class="msg-actions">
+        <button class="msg-action-btn" onClick={() => reply(entry)}>Ответить</button>
+        {entry.text && <button class="msg-action-btn" onClick={() => copy(entry.text)}>Копировать</button>}
+      </div>
+    </div>
+  </article>
+}
+
+export function ProgressBar({ value, now, stop }: { value: Progress; now: number; stop: () => void }) {
+  return <div class="live-progress" role="status">
+    <div class="live-progress__main"><span class="pulse-dot" aria-hidden="true" />
+      <div class="live-progress__text"><span class="live-progress__action">{value.action}</span>
+        <span class="live-progress__meta">
+          {value.stepCount > 0 && <span>Шаг {value.stepCount} · </span>}
+          {value.activeToolCount > 0 && <span>Инструменты {value.activeToolCount} · </span>}
+          <span class="mono-num">{duration(now - value.startedAt)}</span>
+        </span>
+      </div>
+    </div>
+    <button class="stop-btn" onClick={stop} aria-label="Остановить текущий ход"><span aria-hidden="true">■</span> Стоп</button>
+  </div>
+}

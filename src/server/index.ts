@@ -1,0 +1,323 @@
+import Fastify, { type FastifyRequest } from 'fastify'
+import websocket from '@fastify/websocket'
+import { createReadStream } from 'node:fs'
+import { stat } from 'node:fs/promises'
+import { dirname, extname, join, relative, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { setTimeout as sleep } from 'node:timers/promises'
+import { openDb, transaction } from '../storage/db.js'
+import { Attachments, maxImageBytes } from '../storage/attachments.js'
+import { chatById, createChat, history, quoteFor, readDraft, storeDraft, type Chat } from '../storage/history.js'
+import { AgyDriver } from '../drivers/agy.js'
+import type { Driver } from '../drivers/types.js'
+import { HttpError } from '../core/errors.js'
+import { allowed, loadConfig, type Config } from '../core/config.js'
+import { Hub } from '../core/hub.js'
+import { Queue } from '../core/queue.js'
+import { importJsonl } from '../adapters/legacy-jsonl.js'
+import { enqueueMail, resolveSession } from '../adapters/chat-send.js'
+import type { ChatSummary, Goal } from '../shared/protocol.js'
+
+type Params = { id: string; ticket: string }
+type Query = { cursor?: string; after?: string; anchor?: string; limit?: string; sinceSeq?: string }
+const publicDir = resolve(dirname(fileURLToPath(import.meta.url)), '../public')
+const imageMimes = ['image/png', 'image/jpeg', 'image/gif', 'image/webp', 'application/octet-stream']
+
+function body(request: FastifyRequest) {
+  if (!request.body || typeof request.body !== 'object' || Array.isArray(request.body)) {
+    throw new HttpError(400, 'Expected a JSON object')
+  }
+  return request.body as Record<string, unknown>
+}
+function string(value: unknown, limit: number, allowEmpty = false) {
+  if (typeof value !== 'string' || value.length > limit || (!allowEmpty && !value.trim())) {
+    throw new HttpError(400, 'Invalid text field')
+  }
+  return value
+}
+function integer(value: unknown, max = Number.MAX_SAFE_INTEGER) {
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0 || value > max) {
+    throw new HttpError(400, 'Invalid number field')
+  }
+  return value
+}
+function attachments(value: unknown): string[] {
+  if (value === undefined) return []
+  if (!Array.isArray(value) || value.length > 8) throw new HttpError(400, 'Expected up to eight attachments')
+  return [...new Set(value.map(id => string(id, 80)))]
+}
+function param(request: FastifyRequest) { return request.params as Params }
+function query(request: FastifyRequest) { return request.query as Query }
+
+export async function createServer(config: Config, driver: Driver = new AgyDriver(config.binaries.agy)) {
+  const db = openDb(config.dataDir)
+  const files = new Attachments(db, config.dataDir)
+  const hub = new Hub(db)
+  const queue = new Queue(db, hub, files, driver, config)
+  const app = Fastify({ logger: false, bodyLimit: 256 * 1024 })
+  app.decorateRequest('cockpitUser', '')
+  await app.register(websocket, { options: { maxPayload: 16 * 1024, perMessageDeflate: false } })
+  const identity = (request: FastifyRequest) => (request as FastifyRequest & { cockpitUser: string }).cockpitUser
+  app.addHook('onRequest', async request => {
+    const isSocket = request.headers.upgrade?.toLowerCase() === 'websocket'
+    const origin = request.headers.origin
+    const host = request.headers.host ?? ''
+    if (config.mode === 'local' && !/^(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?$/i.test(host)) {
+      throw new HttpError(403, 'Invalid local host')
+    }
+    if (origin && (isSocket || !['GET', 'HEAD', 'OPTIONS'].includes(request.method))) {
+      const expected = config.origin ?? `${request.protocol}://${host}`
+      if (origin !== expected) throw new HttpError(403, 'Origin mismatch')
+    }
+    const mutable = request as FastifyRequest & { cockpitUser: string }
+    if (config.mode === 'local') mutable.cockpitUser = config.localUser
+    else {
+      const ip = request.raw.socket.remoteAddress?.replace(/^::ffff:/, '') ?? ''
+      if (!config.trustedProxies.includes(ip)) throw new HttpError(403, 'Trusted proxy required')
+      const user = request.headers['x-cockpit-user']
+      if (typeof user !== 'string' || !/^[\p{L}\p{N}_.@-]{1,128}$/u.test(user)) throw new HttpError(401, 'Trusted identity required')
+      mutable.cockpitUser = user
+    }
+  })
+  app.setErrorHandler((error: Error & { statusCode?: number }, _request, reply) => {
+    const status = error.statusCode && error.statusCode >= 400 && error.statusCode < 500 ? error.statusCode : 500
+    void reply.code(status).send({ error: status === 500 ? 'Internal server error' : error.message,
+      ...(error instanceof HttpError ? error.details : {}) })
+  })
+  app.addContentTypeParser(imageMimes, { parseAs: 'buffer', bodyLimit: maxImageBytes }, (_req, data, done) => done(null, data))
+  const canRead = (user: string, chat: Chat | undefined): chat is Chat => Boolean(chat && allowed(config, user, chat))
+  const requireChat = (request: FastifyRequest, legacy = false) => {
+    const user = identity(request)
+    const { id } = param(request)
+    const chat = legacy ? resolveSession(db, id) : chatById(db, id)
+    if (!canRead(user, chat)) throw new HttpError(404, 'Chat not found')
+    return { user, chat }
+  }
+  function getGoal(id: string) {
+    return db.prepare('SELECT text,status,updated_at AS updatedAt FROM goals WHERE chat_id=?').get(id) as Goal | undefined
+  }
+  function summary(chat: Chat, user: string): ChatSummary {
+    const profile = config.profiles[chat.profile_id]
+    const latest = db.prepare(`SELECT text,role,created_at FROM messages WHERE chat_id=?
+      ORDER BY created_at DESC,row_id DESC LIMIT 1`).get(chat.id)
+    const prefs = db.prepare('SELECT seen_at,pinned FROM user_chats WHERE user_id=? AND chat_id=?').get(user, chat.id)
+    const usage = db.prepare(`SELECT used,context_limit AS "limit",updated_at AS updatedAt FROM chat_usage WHERE chat_id=?`)
+      .get(chat.id) as ChatSummary['usage'] | undefined
+    const machine = db.prepare('SELECT model FROM session_segments WHERE chat_id=? AND writable=1 ORDER BY id DESC LIMIT 1').get(chat.id)
+    const progress = queue.progress(chat.id)
+    return { id: chat.id, title: chat.title, profileId: chat.profile_id, profileLabel: profile?.label ?? chat.profile_id,
+      model: profile?.model ?? null, actualModel: typeof machine?.model === 'string' ? machine.model : null, effort: chat.effort ?? profile?.effort ?? null, updatedAt: chat.updated_at,
+      preview: String(latest?.text ?? '').slice(0, 240), progress, usage: usage ?? null,
+      activeGoal: getGoal(chat.id)?.status === 'active', pinned: Boolean(prefs?.pinned),
+      unread: latest?.role === 'assistant' && Number(latest.created_at) > Number(prefs?.seen_at ?? 0),
+      sleeping: !progress && !queue.isWarm(chat.id) }
+  }
+  app.get('/api/health', async request => ({ status: 'ok', stage: 1, user: identity(request) }))
+  const profilesFor = (user: string) => Object.values(config.profiles)
+    .filter(profile => !profile.users || profile.users.includes(user))
+  app.get('/api/profiles', async request => profilesFor(identity(request)).map(({ id, label, model, effort }) =>
+    ({ id, label, model: model ?? null, effort: effort ?? null, driver: 'agy' })))
+  app.get('/api/chats', async request => {
+    const user = identity(request)
+    return (db.prepare('SELECT * FROM chats ORDER BY updated_at DESC,id').all() as Chat[])
+      .filter(chat => canRead(user, chat)).map(chat => summary(chat, user))
+      .sort((a, b) => Number(b.pinned) - Number(a.pinned))
+  })
+  app.post('/api/chats', async (request, reply) => {
+    const user = identity(request)
+    const data = body(request)
+    const title = string(data.title, 160).trim()
+    const profileId = string(data.profileId ?? 'default', 100)
+    if (!profilesFor(user).some(profile => profile.id === profileId)) throw new HttpError(404, 'Profile not found')
+    const chat = transaction(db, () => {
+      const chat = createChat(db, { owner: user, title, profileId })
+      hub.append(chat.id, 'chat', {})
+      return chat
+    })
+    hub.notify()
+    return reply.code(201).send(summary(chat, user))
+  })
+  app.put('/api/chats/:id/profile', async request => {
+    const { chat, user } = requireChat(request)
+    if (chat.owner !== user) throw new HttpError(403, 'Chat owner required')
+    const data = body(request)
+    const profileId = string(data.profileId, 100)
+    if (!profilesFor(user).some(profile => profile.id === profileId)) throw new HttpError(404, 'Profile not found')
+    const effort = data.effort ?? null
+    if (effort !== null && (typeof effort !== 'string' || !['low', 'medium', 'high', 'xhigh', 'max'].includes(effort))) {
+      throw new HttpError(400, 'Invalid effort')
+    }
+    await queue.changeProfile(chat.id, profileId, effort)
+    return summary(chatById(db, chat.id)!, user)
+  })
+  app.put('/api/chats/:id/preferences', async request => {
+    const { chat, user } = requireChat(request)
+    const data = body(request)
+    const old = db.prepare('SELECT pinned,seen_at FROM user_chats WHERE user_id=? AND chat_id=?').get(user, chat.id)
+    const latest = db.prepare('SELECT max(created_at) AS at FROM messages WHERE chat_id=?').get(chat.id)
+    const seen = data.seen === true ? Number(latest?.at ?? 0) : Number(old?.seen_at ?? 0)
+    const pinned = typeof data.pinned === 'boolean' ? Number(data.pinned) : Number(old?.pinned ?? 0)
+    db.prepare(`INSERT INTO user_chats VALUES (?,?,?,?) ON CONFLICT(user_id,chat_id) DO UPDATE SET
+      pinned=excluded.pinned,seen_at=excluded.seen_at`).run(user, chat.id, seen, pinned)
+    return summary(chat, user)
+  })
+  app.get('/api/chats/:id/messages', async request => {
+    const { chat } = requireChat(request)
+    const { cursor, after, anchor, limit } = query(request)
+    return history(db, chat.id, Math.max(1, integer(limit === undefined ? 50 : Number(limit), 100)),
+      cursor && string(cursor, 200), anchor && string(anchor, 200), after && string(after, 200))
+  })
+  app.post('/api/chats/:id/messages', async (request, reply) => {
+    const { chat, user } = requireChat(request)
+    const data = body(request)
+    const quoteId = data.quote && typeof data.quote === 'object' ? (data.quote as { messageId?: unknown }).messageId : data.quoteId
+    const receipt = queue.enqueue(chat.id, user, { text: string(data.text ?? '', 100_000, true),
+      clientMessageId: string(data.clientMessageId, 200), attachments: attachments(data.attachments),
+      quote: quoteId ? quoteFor(db, chat.id, string(quoteId, 200)) : null,
+      draftRevision: data.draftRevision === undefined ? undefined : integer(data.draftRevision) })
+    return reply.code(202).send(receipt)
+  })
+  app.post('/api/chats/:id/stop', async request => {
+    const { chat } = requireChat(request)
+    const ticket = string(body(request).ticket, 100)
+    if (!await queue.stop(chat.id, ticket)) throw new HttpError(409, 'Turn is no longer active')
+    return { stopped: true, ticket }
+  })
+  app.post('/api/chats/:id/retry/:ticket', async (request, reply) => {
+    const { chat, user } = requireChat(request)
+    const receipt = queue.retry(chat.id, user, param(request).ticket, request.body ? body(request).confirm === true : false)
+    return reply.code(202).send(receipt)
+  })
+  app.get('/api/chats/:id/draft', async request => {
+    const { chat, user } = requireChat(request)
+    return readDraft(db, user, chat.id)
+  })
+  app.put('/api/chats/:id/draft', async request => {
+    const { chat, user } = requireChat(request)
+    const data = body(request)
+    const result = transaction(db, () => {
+      const current = readDraft(db, user, chat.id)
+      if (current.revision !== integer(data.revision)) throw new HttpError(409, 'Draft revision conflict', { draft: current })
+      const ids = attachments(data.attachments)
+      if (!ids.every(id => files.owns(user, id))) throw new HttpError(404, 'Attachment not found')
+      const draft = storeDraft(db, user, chat.id, { text: string(data.text ?? '', 100_000, true),
+        quote: data.quoteId ? quoteFor(db, chat.id, string(data.quoteId, 200)) : null,
+        attachments: ids, revision: current.revision })
+      hub.append(chat.id, 'draft', draft, user)
+      return draft
+    })
+    hub.notify()
+    return result
+  })
+  app.post('/api/attachments', { bodyLimit: maxImageBytes }, async (request, reply) => {
+    if (!Buffer.isBuffer(request.body)) throw new HttpError(415, 'Send raw image bytes')
+    return reply.code(201).send(await files.put(identity(request), request.body))
+  })
+  app.get('/api/attachments/:id', async (request, reply) => {
+    const user = identity(request)
+    const file = await files.get(user, param(request).id, chat => allowed(config, user, chat))
+    return reply.type(file.mime).header('Content-Length', file.size).header('Cache-Control', 'private, no-store')
+      .header('X-Content-Type-Options', 'nosniff').send(file.stream)
+  })
+  app.get('/api/chats/:id/goal', async request => getGoal(requireChat(request).chat.id) ?? null)
+  app.post('/api/chats/:id/goal', async request => {
+    const { chat } = requireChat(request)
+    const data = body(request)
+    const status = data.status ?? 'active'
+    if (status !== 'active' && status !== 'paused' && status !== 'completed') throw new HttpError(400, 'Invalid goal status')
+    const goal: Goal = { text: string(data.text ?? getGoal(chat.id)?.text, 3000), status, updatedAt: Date.now() }
+    transaction(db, () => {
+      db.prepare(`INSERT INTO goals VALUES (?,?,?,?) ON CONFLICT(chat_id) DO UPDATE SET
+        text=excluded.text,status=excluded.status,updated_at=excluded.updated_at`)
+        .run(chat.id, goal.text, goal.status, goal.updatedAt)
+      hub.append(chat.id, 'goal', goal)
+    })
+    hub.notify()
+    return goal
+  })
+  app.post('/api/chats/:id/goal/clear', async request => {
+    const { chat } = requireChat(request)
+    transaction(db, () => {
+      db.prepare('DELETE FROM goals WHERE chat_id=?').run(chat.id)
+      hub.append(chat.id, 'goal', null)
+    })
+    hub.notify()
+    return null
+  })
+  app.get('/api/chats/:id/delegates', async request => db.prepare(`SELECT id,title,status,detail,message_id AS messageId,
+    started_at AS startedAt,finished_at AS finishedAt FROM delegates WHERE chat_id=? ORDER BY started_at DESC LIMIT 100`)
+    .all(requireChat(request).chat.id))
+  app.post('/api/sessions/:id/queue', async (request, reply) => {
+    const { chat, user } = requireChat(request, true)
+    const key = request.headers['idempotency-key']
+    return reply.code(202).send(enqueueMail(queue, chat.id, user, body(request), typeof key === 'string' ? key : undefined,
+      value => string(value, 100_000)))
+  })
+  app.get('/ws', { websocket: true }, (socket, request) => {
+    const user = identity(request)
+    const value = query(request).sinceSeq
+    const since = value === undefined ? undefined : Number(value)
+    hub.subscribe(socket, user, id => canRead(user, chatById(db, id)),
+      since !== undefined && Number.isSafeInteger(since) && since >= 0 ? since : undefined)
+  })
+  const types: Record<string, string> = { '.js': 'text/javascript', '.css': 'text/css', '.html': 'text/html',
+    '.svg': 'image/svg+xml', '.png': 'image/png' }
+  const staticFile = async (file: string) => {
+    const path = resolve(publicDir, file)
+    const internal = relative(publicDir, path)
+    if (internal.startsWith('..') || internal.startsWith('/')) throw new HttpError(404, 'File not found')
+    try { if (!(await stat(path)).isFile()) throw new Error('not a file') }
+    catch { throw new HttpError(404, 'File not found') }
+    return { stream: createReadStream(path), mime: types[extname(path)] ?? 'application/octet-stream' }
+  }
+  app.get('/', async (_req, reply) => {
+    const asset = await staticFile('index.html')
+    return reply.type(asset.mime).header('Cache-Control', 'no-cache').send(asset.stream)
+  })
+  app.get('/assets/*', async (request, reply) => {
+    const asset = await staticFile(join('assets', (request.params as { '*': string })['*']))
+    return reply.type(asset.mime).header('Cache-Control', 'public, max-age=31536000, immutable').send(asset.stream)
+  })
+  let closing = false
+  let importTask: Promise<void> = Promise.resolve()
+  const importSignal = new AbortController()
+  if (config.sources.length) importTask = (async () => {
+    while (!closing) {
+      for (const source of config.sources) {
+        if (closing) break
+        try {
+          const result = await importJsonl(db, source, hub, files)
+          if (result.skipped) console.info('Skipped unsupported or malformed legacy rows:', result.skipped)
+        } catch (error) {
+          console.error('Legacy import failed:', (error as NodeJS.ErrnoException).code ?? 'invalid source')
+        }
+      }
+      await sleep(2000, undefined, { signal: importSignal.signal, ref: false }).catch(() => {})
+    }
+  })()
+  app.addHook('preClose', async () => { hub.close() })
+  app.addHook('onClose', async () => {
+    closing = true
+    importSignal.abort()
+    await Promise.all([queue.close(), importTask])
+    db.close()
+  })
+  queue.recover()
+  return { app, db, queue }
+}
+
+async function main() {
+  const config = loadConfig()
+  const { app } = await createServer(config)
+  await app.listen({ host: config.host, port: config.port })
+  console.log(`Cockpit Lite listening at ${app.listeningOrigin}`)
+  const close = () => { void app.close().catch(() => { process.exitCode = 1 }) }
+  process.once('SIGINT', close)
+  process.once('SIGTERM', close)
+}
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  main().catch(error => {
+    console.error(error instanceof Error ? error.message : 'Startup failed')
+    process.exitCode = 1
+  })
+}

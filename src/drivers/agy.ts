@@ -1,0 +1,278 @@
+import { execFile, spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
+import { EventEmitter, on } from 'node:events'
+import { createInterface } from 'node:readline'
+import { promisify } from 'node:util'
+import { setTimeout as delay } from 'node:timers/promises'
+import type { Profile } from '../core/config.js'
+import type { Capabilities, Driver, DriverEvent, DriverSession, NativeSession, SessionSpec as Spec, TurnInput } from './types.js'
+
+const exec = promisify(execFile)
+const capabilities: Capabilities = {
+  lifecycle: 'process-per-chat', resume: true, images: true, contextUsage: true,
+  delegates: true, interruptTurn: true, nativeGoal: false, approvals: false
+}
+function cliEnv(profile: Profile): NodeJS.ProcessEnv {
+  const keys = ['PATH', 'HOME', 'USER', 'LANG', 'LC_ALL', 'TMPDIR', 'XDG_CONFIG_HOME',
+    'XDG_DATA_HOME', 'XDG_CACHE_HOME', 'XDG_STATE_HOME']
+  return { ...Object.fromEntries(keys.map(key => [key, process.env[key]])), ...profile.env }
+}
+
+export class AgyDriver implements Driver {
+  constructor(private readonly binary: string) {}
+  async probe(profile: Profile) {
+    const { stdout, stderr } = await exec(this.binary, ['--help'], { cwd: profile.cwd,
+      env: cliEnv(profile), timeout: 5000 })
+    const help = stdout + stderr
+    if (!['stream-json', '--input-format', '--conversation'].every(flag => help.includes(flag))) {
+      throw new Error('agy is missing the stream-json resume protocol')
+    }
+    return capabilities
+  }
+  async open(spec: Spec, resume?: NativeSession) {
+    if (resume && resume.profileId !== spec.profile.id) throw new Error('Native session belongs to another profile')
+    return new AgySession(this.binary, spec, resume?.id)
+  }
+}
+
+type Turn = {
+  input: TurnInput; accepted: boolean; work: boolean; stopped: boolean; written: boolean
+  attempts: number; text: string; steps: Set<number>; tools: Set<number>
+}
+type Process = {
+  child: ChildProcessWithoutNullStreams
+  closed: Promise<void>
+  cancelled: boolean
+  cancelTimer?: NodeJS.Timeout
+}
+const cancelled = /stream input cancell?ed/i
+
+class AgySession implements DriverSession {
+  private readonly stream = new EventEmitter()
+  private current?: Process
+  private turn?: Turn
+  private closed = false
+  private restarting?: Promise<void>
+  constructor(private readonly binary: string, private readonly spec: Spec, private nativeId?: string) {}
+
+  async *eventsIterator() {
+    const controller = new AbortController()
+    try {
+      for await (const [event] of on(this.stream, 'frame', { close: ['end'], signal: controller.signal })) {
+        yield event as DriverEvent
+      }
+    } finally { controller.abort() }
+  }
+  get events() { return this.eventsIterator() }
+
+  private emit(event: DriverEvent extends infer Frame ? Frame extends DriverEvent
+    ? Omit<Frame, 'generation' | 'turnId'> : never : never) {
+    this.stream.emit('frame', { generation: this.spec.generation, turnId: this.turn?.input.id, ...event })
+  }
+
+  private launch() {
+    const args = ['--output-format', 'stream-json', '--input-format', 'stream-json']
+    if (this.nativeId) args.push('--conversation', this.nativeId)
+    if (this.spec.model) args.push('--model', this.spec.model)
+    if (this.spec.effort) args.push('--effort', this.spec.effort)
+    args.push(...this.spec.profile.args)
+    const child = spawn(this.binary, args, { cwd: this.spec.cwd, env: cliEnv(this.spec.profile), detached: globalThis.process.platform !== 'win32' })
+    let notifyClose!: () => void
+    const process: Process = { child, closed: new Promise(resolve => { notifyClose = resolve }), cancelled: false }
+    this.current = process
+    let tail = ''
+    child.stderr.setEncoding('utf8').on('data', chunk => {
+      tail = (tail + chunk).slice(-4096)
+      if (!cancelled.test(tail) || this.current !== process || process.cancelled) return
+      process.cancelled = true
+      // Give a terminal frame a chance to arrive after the stderr diagnostic.
+      process.cancelTimer = setTimeout(() => { void this.retire(process, 'SIGTERM') }, 250)
+    })
+    child.stdin.on('error', () => { void this.retire(process, 'SIGTERM') })
+    child.on('error', () => {}) // close supplies the single terminal notification.
+    createInterface({ input: child.stdout }).on('line', line => this.line(process, line))
+    child.once('close', code => {
+      clearTimeout(process.cancelTimer)
+      notifyClose()
+      if (this.current !== process) return
+      this.current = undefined
+      if (this.closed) return
+      const turn = this.turn
+      this.emit({ type: 'exit', code, recoverable: process.cancelled || code !== 0 })
+      if (!turn) return
+      if (turn.stopped) this.finish('interrupted', turn.text, !turn.written)
+      else if (!turn.written) this.recover(turn)
+      else this.finish('failed', turn.text, false)
+    })
+    return process
+  }
+
+  async send(input: TurnInput) {
+    if (this.closed || this.turn || this.restarting) throw new Error('Session is unavailable')
+    const turn: Turn = { input, accepted: false, work: false, stopped: false, written: false,
+      attempts: 0, text: '', steps: new Set(), tools: new Set() }
+    this.turn = turn
+    await this.write(turn)
+  }
+
+  private async write(turn: Turn) {
+    const process = this.current ?? this.launch()
+    const { text, quote, attachments, goal } = turn.input
+    const parts = [text]
+    if (quote) parts.push(`Quoted message:\n${quote.text}`)
+    if (goal) parts.push(`Current goal for this conversation:\n${goal}`)
+    if (attachments.length) {
+      // The public NDJSON protocol accepts text blocks. Keep bytes on disk for native file tools.
+      parts.push(`Read these attached images with your image/file tool before responding:\n${attachments.map(file => file.path).join('\n')}`)
+    }
+    const frame = JSON.stringify({ event: 'user', message: { content: parts.filter(Boolean).join('\n\n') } })
+    if (!process.child.pid) return
+    turn.written = true
+    await new Promise<void>(resolve => process.child.stdin.write(frame + '\n', () => resolve()))
+  }
+
+  private accept(id?: string) {
+    if (!this.turn || this.turn.accepted) return
+    this.turn.accepted = true
+    this.emit({ type: 'accepted', nativeId: id })
+  }
+
+  private line(process: Process, raw: string) {
+    if (this.current !== process || this.closed) return
+    let frame
+    try { frame = JSON.parse(raw) } catch { return }
+    if (!frame || typeof frame !== 'object') return
+    if (frame.event === 'init') {
+      const id = frame.conversation_id ?? frame.init?.conversation_id
+      if (typeof id !== 'string' || (this.nativeId && id !== this.nativeId)) {
+        void this.retire(process, 'SIGTERM')
+        return
+      }
+      this.nativeId = id
+      this.emit({ type: 'ready', nativeId: id, model: frame.init?.model })
+    }
+    const turn = this.turn
+    if (!turn || turn.stopped) return
+    if (frame.event === 'step_update' && frame.step_update) this.step(turn, frame.step_update)
+    if (frame.event === 'result' && frame.result) this.result(process, turn, frame.result)
+  }
+
+  private step(turn: Turn, step: Record<string, unknown>) {
+    if (this.nativeId && step.conversation_id && step.conversation_id !== this.nativeId) return
+    const index = typeof step.step_index === 'number' ? step.step_index : undefined
+    const id = this.nativeId && index !== undefined ? `${this.nativeId}:${index}` : undefined
+    if (step.step_type === 'user_input' && step.state === 'DONE') this.accept(id)
+    if (step.step_type !== 'user_input') turn.work = true
+    if (index !== undefined) turn.steps.add(index)
+    const tool = typeof step.tool_name === 'string' ? step.tool_name : ''
+    if (step.step_type === 'tool' && index !== undefined) {
+      if (step.state === 'ACTIVE') turn.tools.add(index)
+      else turn.tools.delete(index)
+    }
+    this.emit({ type: 'toolStep', action: tool || (step.step_type === 'user_input' ? 'Запрос принят' : 'Агент работает'),
+      stepCount: turn.steps.size, activeToolCount: turn.tools.size })
+    if (typeof step.text_delta === 'string' && step.text_delta && step.step_type === 'agent_response') {
+      turn.text += step.text_delta
+      this.emit({ type: 'textDelta', text: step.text_delta })
+    }
+    const usage = step.usage as Record<string, unknown> | undefined
+    if (usage && Number.isFinite(usage.input_tokens)) {
+      const used = Number(usage.input_tokens) + (Number(usage.cache_read_tokens) || 0)
+      const limit = Number(usage.context_limit)
+      this.emit({ type: 'usage', used, limit: limit > 0 ? limit : null })
+    }
+    const info = step.subagent_info as { subagents?: Record<string, unknown>[] } | undefined
+    if (Array.isArray(info?.subagents)) for (const agent of info.subagents) {
+      if (typeof agent.conversation_id !== 'string') continue
+      const status = agent.status === 'failed' ? 'failed' :
+        ['done', 'completed', 'success'].includes(String(agent.status)) ? 'done' : 'running'
+      this.emit({ type: 'delegate', delegate: { id: agent.conversation_id,
+        title: typeof agent.title === 'string' ? agent.title : 'Делегат', status,
+        startedAt: Date.now(), finishedAt: status === 'running' ? null : Date.now(), messageId: null,
+        detail: typeof agent.result === 'string' ? agent.result : null } })
+    }
+  }
+
+  private result(process: Process, turn: Turn, result: Record<string, unknown>) {
+    if (this.nativeId && result.conversation_id && result.conversation_id !== this.nativeId) return
+    const text = typeof result.response === 'string' ? result.response : turn.text
+    const diagnostic = [result.error, result.finished_reason, result.status].map(String).join(' ')
+    const interrupted = /(?:interrupt|cancel)/i.test(diagnostic)
+    if ((cancelled.test(diagnostic) || interrupted) && !text.trim() && !turn.accepted && !turn.work
+      && (result.input_accepted === false || result.finished_reason === 'input_cancelled_before_dispatch')) {
+      this.recover(turn)
+      return
+    }
+    const outcome = result.status === 'SUCCESS' ? 'completed' : interrupted ? 'interrupted' : 'failed'
+    if (outcome === 'completed') this.accept(typeof result.turn_id === 'string' ? result.turn_id : undefined)
+    if (interrupted || cancelled.test(diagnostic)) {
+      // A stale generation must not read the next queued message.
+      this.current = undefined
+      this.restarting = this.retire(process).finally(() => { this.restarting = undefined })
+      void this.restarting.then(() => {
+        if (this.turn === turn) this.finish(turn.stopped ? 'interrupted' : outcome, text, false)
+      })
+      return
+    }
+    this.finish(outcome, text, false)
+  }
+
+  private async retire(instance: Process, signal?: NodeJS.Signals) {
+    clearTimeout(instance.cancelTimer)
+    instance.child.stdin.end()
+    const kill = (next: NodeJS.Signals) => {
+      if (!instance.child.pid) return
+      try {
+        if (process.platform !== 'win32') process.kill(-instance.child.pid, next)
+        else instance.child.kill(next)
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error
+      }
+    }
+    if (signal) kill(signal)
+    const terminate = setTimeout(() => kill('SIGTERM'), signal ? 500 : 350)
+    const force = setTimeout(() => kill('SIGKILL'), 1500)
+    try { await instance.closed } finally { clearTimeout(terminate); clearTimeout(force) }
+  }
+
+  private recover(turn: Turn) {
+    if (this.restarting) return
+    const process = this.current
+    this.current = undefined
+    this.restarting = (async () => {
+      if (process) await this.retire(process)
+      if (turn.stopped || this.closed || turn.attempts >= 2) return false
+      turn.attempts++
+      turn.written = false
+      this.emit({ type: 'toolStep', action: `Восстанавливаем чат · ${turn.attempts}/2`, stepCount: 0, activeToolCount: 0 })
+      await delay(80 * turn.attempts)
+      return true
+    })().then(async retry => {
+      this.restarting = undefined
+      if (turn.stopped || this.closed) this.finish('interrupted', '', true)
+      else if (!retry) this.finish('failed', '', true)
+      else await this.write(turn)
+    }).catch(() => this.finish('failed', '', false))
+  }
+
+  private finish(outcome: 'completed' | 'failed' | 'interrupted', text: string, safeToRetry: boolean) {
+    if (!this.turn) return
+    this.emit({ type: 'turnEnd', outcome, text, safeToRetry })
+    this.turn = undefined
+  }
+
+  async interrupt(turnId: string) {
+    if (this.turn?.input.id !== turnId) return
+    this.turn.stopped = true
+    const process = this.current
+    if (process) await this.retire(process, 'SIGINT')
+    else await this.restarting
+  }
+
+  async close() {
+    this.closed = true
+    const process = this.current
+    if (process) await this.retire(process)
+    await this.restarting
+    this.stream.emit('end')
+  }
+}

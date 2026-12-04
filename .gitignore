@@ -1,0 +1,9 @@
+node_modules/
+dist/
+var/
+config.toml
+.env
+*.db*
+.npm-cache/
+test-results/
+playwright-report/

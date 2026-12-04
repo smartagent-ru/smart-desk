@@ -1,0 +1,69 @@
+#!/usr/bin/env node
+import { appendFileSync, readFileSync } from 'node:fs'
+import { createInterface } from 'node:readline'
+import { setTimeout as sleep } from 'node:timers/promises'
+
+const args = process.argv.slice(2)
+if (args.includes('--help')) {
+  console.log('--output-format stream-json --input-format stream-json --conversation')
+  process.exit(0)
+}
+if (args[args.indexOf('--output-format') + 1] !== 'stream-json' || args[args.indexOf('--input-format') + 1] !== 'stream-json') {
+  process.exit(20)
+}
+const resumed = args.includes('--conversation')
+const conversationId = resumed ? args[args.indexOf('--conversation') + 1] : 'fixture-conversation'
+const write = frame => console.log(JSON.stringify(frame))
+const step = (step_index, step_type, state, rest = {}) => write({
+  event: 'step_update', step_update: { conversation_id: conversationId, step_index, step_type, state, ...rest }
+})
+const result = fields => write({ event: 'result', result: { conversation_id: conversationId, ...fields } })
+write({ event: 'init', conversation_id: conversationId, init: { model: 'fixture-model' } })
+
+let index = 0
+for await (const line of createInterface({ input: process.stdin })) {
+  const frame = JSON.parse(line)
+  const content = frame.message?.content
+  if (frame.event !== 'user' || typeof content !== 'string') process.exit(21)
+  const stateFile = process.env.FAKE_STATE
+  let prior = []
+  if (stateFile) {
+    try { prior = readFileSync(stateFile, 'utf8').trim().split('\n').filter(Boolean).map(JSON.parse) } catch {}
+    appendFileSync(stateFile, JSON.stringify({ content, resumed, pid: process.pid }) + '\n')
+  }
+  const attempt = prior.filter(row => row.content === content).length
+  if (content.startsWith('recover') && attempt < 2) {
+    if (!attempt) console.error('stream input cancelled')
+    result({ status: 'CANCELED', response: '', finished_reason: 'interrupted', input_accepted: false })
+    if (!attempt) process.exit(3)
+    continue
+  }
+  if (content.startsWith('ambiguous')) {
+    console.error('stream input cancelled')
+    result({ status: 'CANCELED', response: '', finished_reason: 'interrupted' })
+    process.exit(3)
+  }
+  step(index++, 'user_input', 'DONE')
+  if (content.startsWith('silent-crash')) process.exit(9)
+  if (content.startsWith('stop-me')) await sleep(9000)
+  step(index++, 'tool', 'ACTIVE', { tool_name: 'fixture_tool' })
+  if (content.startsWith('delegate')) {
+    step(index++, 'tool', 'ACTIVE', { subagent_info: { subagents: [{ conversation_id: 'fixture-delegate', title: 'Проверка' }] } })
+    step(index++, 'tool', 'DONE', { subagent_info: { subagents: [
+      { conversation_id: 'fixture-delegate', title: 'Проверка', status: 'done', result: 'Готово' }
+    ] } })
+  }
+  await sleep(content.startsWith('slow') ? 450 : 90)
+  let answer = `Ответ: ${content.split('\n')[0]}\n\n\`\`\`text\nfixture output\n\`\`\``
+  const paths = content.split('\n').filter(text => /[a-f0-9]{64}\.png$/.test(text))
+  if (paths.length) {
+    const bytes = readFileSync(paths[0])
+    if (bytes.subarray(0, 8).toString('hex') !== '89504e470d0a1a0a') process.exit(22)
+    answer = 'Изображение прочитано: ' + bytes.length + ' байт'
+  }
+  step(index++, 'tool', 'DONE', { tool_name: 'fixture_tool' })
+  step(index++, 'agent_response', 'ACTIVE', { text_delta: answer.slice(0, 10) })
+  await sleep(60)
+  step(index++, 'agent_response', 'DONE', { text_delta: answer.slice(10), usage: { input_tokens: 300, context_limit: 1000 } })
+  result({ status: 'SUCCESS', response: answer })
+}

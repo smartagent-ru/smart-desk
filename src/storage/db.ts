@@ -1,0 +1,108 @@
+import { DatabaseSync } from 'node:sqlite'
+import { mkdirSync } from 'node:fs'
+import { join } from 'node:path'
+
+const migrations = [`
+  CREATE TABLE chats (
+    id TEXT PRIMARY KEY, title TEXT NOT NULL, owner TEXT NOT NULL,
+    profile_id TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+  );
+  CREATE TABLE session_segments (
+    id INTEGER PRIMARY KEY, chat_id TEXT NOT NULL REFERENCES chats(id), driver TEXT NOT NULL DEFAULT 'agy',
+    profile_id TEXT NOT NULL, native_id TEXT, model TEXT, source_id TEXT UNIQUE,
+    created_at INTEGER NOT NULL, writable INTEGER NOT NULL DEFAULT 1
+  );
+  CREATE INDEX segments_chat ON session_segments(chat_id, id);
+  CREATE TABLE chat_aliases (
+    alias TEXT NOT NULL, chat_id TEXT NOT NULL REFERENCES chats(id), PRIMARY KEY(alias, chat_id)
+  );
+  CREATE TABLE messages (
+    row_id INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE,
+    chat_id TEXT NOT NULL REFERENCES chats(id), segment_id INTEGER REFERENCES session_segments(id),
+    author TEXT, role TEXT NOT NULL CHECK(role IN ('user','assistant')), text TEXT NOT NULL,
+    quote_id TEXT REFERENCES messages(id), quote_text TEXT, source_key TEXT,
+    created_at INTEGER NOT NULL, UNIQUE(chat_id, source_key)
+  );
+  CREATE INDEX messages_chat_page ON messages(chat_id, created_at, row_id);
+  CREATE TABLE attachments (
+    id TEXT PRIMARY KEY, sha256 TEXT NOT NULL, ext TEXT NOT NULL, mime TEXT NOT NULL, size INTEGER NOT NULL
+  );
+  CREATE TABLE attachment_owners (
+    id TEXT NOT NULL REFERENCES attachments(id), owner TEXT NOT NULL, PRIMARY KEY(id, owner)
+  );
+  CREATE TABLE message_attachments (
+    message_id TEXT NOT NULL REFERENCES messages(id), id TEXT NOT NULL REFERENCES attachments(id),
+    position INTEGER NOT NULL, PRIMARY KEY(message_id, id)
+  );
+  CREATE INDEX attachment_messages ON message_attachments(id, message_id);
+  CREATE TABLE queue_items (
+    position INTEGER PRIMARY KEY, ticket TEXT NOT NULL UNIQUE,
+    chat_id TEXT NOT NULL REFERENCES chats(id), author TEXT NOT NULL, client_id TEXT NOT NULL,
+    message_id TEXT NOT NULL UNIQUE REFERENCES messages(id), input_hash TEXT NOT NULL, metadata TEXT,
+    status TEXT NOT NULL, outcome TEXT NOT NULL DEFAULT 'pending',
+    native_id TEXT, attempt INTEGER NOT NULL DEFAULT 0, started_at INTEGER,
+    finished_at INTEGER, retry_safe INTEGER NOT NULL DEFAULT 0, UNIQUE(chat_id, author, client_id)
+  );
+  CREATE INDEX dispatch_fifo ON queue_items(chat_id, status, position);
+  CREATE INDEX queue_active ON queue_items(chat_id, finished_at) WHERE started_at IS NOT NULL;
+  CREATE TABLE drafts (
+    user_id TEXT NOT NULL, chat_id TEXT NOT NULL REFERENCES chats(id),
+    revision INTEGER NOT NULL, text TEXT NOT NULL, quote_id TEXT, quote_text TEXT,
+    attachments TEXT NOT NULL, PRIMARY KEY(user_id, chat_id)
+  );
+  CREATE TABLE delegates (
+    chat_id TEXT NOT NULL REFERENCES chats(id), id TEXT NOT NULL, title TEXT NOT NULL,
+    status TEXT NOT NULL, message_id TEXT, started_at INTEGER NOT NULL, finished_at INTEGER, detail TEXT,
+    PRIMARY KEY(chat_id, id)
+  );
+  CREATE TABLE goals (
+    chat_id TEXT PRIMARY KEY REFERENCES chats(id), text TEXT NOT NULL, status TEXT NOT NULL, updated_at INTEGER NOT NULL
+  );
+  CREATE TABLE events (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT, chat_id TEXT NOT NULL REFERENCES chats(id),
+    type TEXT NOT NULL, payload TEXT NOT NULL, audience TEXT, at INTEGER NOT NULL
+  );
+  CREATE TABLE import_cursors (
+    source_id TEXT PRIMARY KEY, inode TEXT NOT NULL, offset INTEGER NOT NULL, fingerprint TEXT NOT NULL
+  );
+  CREATE TABLE user_chats (
+    user_id TEXT NOT NULL, chat_id TEXT NOT NULL REFERENCES chats(id),
+    seen_at INTEGER NOT NULL DEFAULT 0, pinned INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(user_id, chat_id)
+  );
+  CREATE TABLE chat_usage (
+    chat_id TEXT PRIMARY KEY REFERENCES chats(id), used INTEGER NOT NULL,
+    context_limit INTEGER, updated_at INTEGER NOT NULL
+  );
+`, `ALTER TABLE chats ADD COLUMN effort TEXT;`]
+
+export function transaction<T>(db: DatabaseSync, run: () => T): T {
+  db.exec('BEGIN IMMEDIATE')
+  try {
+    const value = run()
+    db.exec('COMMIT')
+    return value
+  } catch (error) {
+    db.exec('ROLLBACK')
+    throw error
+  }
+}
+export function openDb(dataDir: string) {
+  if (dataDir !== ':memory:') mkdirSync(dataDir, { recursive: true, mode: 0o700 })
+  const db = new DatabaseSync(dataDir === ':memory:' ? dataDir : join(dataDir, 'cockpit.db'))
+  try {
+    db.exec('PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;')
+    transaction(db, () => {
+      const current = Number(db.prepare('PRAGMA user_version').get()?.user_version)
+      if (current > migrations.length) throw new Error('Database schema is newer than this application')
+      for (let index = current; index < migrations.length; index++) {
+        db.exec(migrations[index])
+        db.exec(`PRAGMA user_version=${index + 1}`)
+      }
+    })
+    return db
+  } catch (error) {
+    db.close()
+    throw error
+  }
+}
+export type Db = DatabaseSync

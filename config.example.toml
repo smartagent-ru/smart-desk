@@ -1,0 +1,42 @@
+[server]
+host = "127.0.0.1"
+port = 4310
+data_dir = "./var"
+# Idle time of 0 closes the CLI after draining the current queue.
+idle_minutes = 0
+# origin = "https://cockpit.example.org"
+
+[auth]
+mode = "local"
+local_user = "local"
+trusted_proxies = ["127.0.0.1", "::1"]
+
+# In proxy mode the authenticated user owns the chats they create.
+# Other users get explicit access per canonical chat ID.
+# [auth.users]
+# reviewer = ["example-chat"]
+
+[cli]
+agy = "agy"
+codex = "codex"
+claude = "claude"
+
+[profiles.default]
+label = "Локальный профиль"
+cwd = "."
+# model = "your-agy-model"
+# effort = "medium"
+# users = ["local"]  # Optional profile-specific access list
+# pass_env = ["GEMINI_API_KEY"]
+# env = { XDG_CONFIG_HOME = "./var/agy-config" }
+
+# [[legacy.sources]]
+# id = "example-transcript"
+# chat_id = "example-chat"
+# title = "Пример истории"
+# owner = "local"
+# file = "./var/import/example.jsonl"
+# profile = "default"
+# format = "normalized"
+# aliases = ["legacy-chat"]
+# attachment_root = "./var/import/images"
