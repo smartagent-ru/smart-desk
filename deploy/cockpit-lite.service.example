@@ -1,0 +1,19 @@
+[Unit]
+Description=Cockpit Lite
+After=network.target
+
+[Service]
+Type=exec
+# Create this service account and give it access to the release, data and CLI profiles.
+User=cockpit-lite
+Group=cockpit-lite
+WorkingDirectory=/opt/cockpit-lite
+# Install Node.js 22.18+ and any configured CLI on this PATH.
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
+# Build the release and configure config.toml before starting the service.
+ExecStart=/opt/cockpit-lite/start.sh start
+Restart=on-failure
+RestartSec=3s
+
+[Install]
+WantedBy=multi-user.target

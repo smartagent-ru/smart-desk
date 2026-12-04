@@ -1,5 +1,5 @@
 import { Fragment, render } from 'preact'
-import { useEffect, useRef, useState } from 'preact/hooks'
+import { useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks'
 import type { Approval, ChatSummary, Delegate, Draft, Goal, HistoryMessage, LiveEvent, ProcessState, Progress, Receipt, Usage } from '../shared/protocol'
 import { api, ApiError, imageUrl, type Page, type Profile } from './api'
 import { date, duration, Icon, Message, ProgressBar, time } from './components'
@@ -199,7 +199,7 @@ function App() {
     const url = filePreview?.url
     return () => { if (url) URL.revokeObjectURL(url) }
   }, [filePreview?.url])
-  useEffect(() => {
+  useLayoutEffect(() => {
     function close(event: KeyboardEvent) {
       if (event.key !== 'Escape') return
       if (image) setImage(null)

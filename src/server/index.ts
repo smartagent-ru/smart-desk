@@ -81,6 +81,7 @@ export async function createServer(config: Config, driver?: Driver) {
       const ip = request.raw.socket.remoteAddress?.replace(/^::ffff:/, '') ?? ''
       if (!config.trustedProxies.includes(ip)) throw new HttpError(403, 'Trusted proxy required')
       const user = request.headers['x-cockpit-user']
+      if (user === undefined && request.routeOptions.url === '/api/health') return
       if (typeof user !== 'string' || !/^[\p{L}\p{N}_.@-]{1,128}$/u.test(user)) throw new HttpError(401, 'Trusted identity required')
       mutable.cockpitUser = user
     }
@@ -123,7 +124,10 @@ export async function createServer(config: Config, driver?: Driver) {
       canPauseGoal: chatCapabilities(chat)?.goalPause ?? !chatCapabilities(chat)?.nativeGoal,
       images: chatCapabilities(chat)?.images ?? false }
   }
-  app.get('/api/health', async request => ({ status: 'ok', stage: 2, user: identity(request) }))
+  app.get('/api/health', async request => {
+    const user = identity(request)
+    return { status: 'ok', stage: 2, ...(user ? { user } : {}) }
+  })
   const profilesFor = (user: string) => Object.values(config.profiles)
     .filter(profile => !profile.users || profile.users.includes(user))
   app.get('/api/profiles', async request => profilesFor(identity(request)).map(profile => {

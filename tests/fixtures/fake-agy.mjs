@@ -63,7 +63,7 @@ for await (const line of createInterface({ input: process.stdin })) {
   }
   step(index++, 'tool', 'DONE', { tool_name: 'fixture_tool' })
   step(index++, 'agent_response', 'ACTIVE', { text_delta: answer.slice(0, 10) })
-  await sleep(60)
+  await sleep(content.startsWith('slow') ? 180 : 60)
   step(index++, 'agent_response', 'DONE', { text_delta: answer.slice(10), usage: { input_tokens: 300, context_limit: 1000 } })
   result({ status: 'SUCCESS', response: answer })
 }

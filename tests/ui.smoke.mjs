@@ -125,8 +125,10 @@ env = { FAKE_CODEX_LOG = ${codexLog} }
           await feed.locator('article:not(.msg--streaming)').getByText(/^Изображение прочитано/).waitFor()
           await feed.getByText('Доставлено', { exact: true }).last().waitFor()
           await page.getByRole('button', { name: 'Открыть изображение' }).last().click()
-          await page.getByRole('dialog', { name: 'Просмотр изображения' }).waitFor()
+          const lightbox = page.getByRole('dialog', { name: 'Просмотр изображения' })
+          await lightbox.waitFor()
           await page.keyboard.press('Escape')
+          await lightbox.waitFor({ state: 'hidden' })
           await page.getByRole('button', { name: /Цитата Начальная проверка/ }).click()
           await page.locator('.msg.is-highlighted').waitFor()
         }

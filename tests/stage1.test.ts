@@ -15,10 +15,16 @@ const alice = { 'x-cockpit-user': 'alice' }
 const bob = { 'x-cockpit-user': 'bob' }
 type Inject = { method?: 'GET' | 'PUT' | 'POST'; url: string; headers?: Record<string, string>; payload?: string | Buffer | object }
 
+async function fixtureConfig(directory: string, env: NodeJS.ProcessEnv = {}) {
+  const configPath = join(directory, 'test.toml')
+  await writeFile(configPath, '')
+  return loadConfig({ COCKPIT_CONFIG: configPath, COCKPIT_DATA_DIR: directory, COCKPIT_AGY_BIN: fixture, ...env })
+}
+
 async function setup(t: TestContext, env: NodeJS.ProcessEnv = {}) {
   const { directory, clean } = await scratch()
   t.after(clean)
-  const config = loadConfig({ COCKPIT_DATA_DIR: directory, COCKPIT_AUTH_MODE: 'proxy', COCKPIT_AGY_BIN: fixture, ...env })
+  const config = await fixtureConfig(directory, { COCKPIT_AUTH_MODE: 'proxy', ...env })
   const log = join(directory, 'fake.ndjson')
   config.profiles.default.env.FAKE_STATE = log
   const server = await createServer(config)
@@ -74,7 +80,7 @@ test('SQLite restart resumes queued items and keeps interrupted dispatch uncerta
       VALUES (?,'restart-chat','local',?,?,?, ?,?)`).run(id, id, id, 'fixture', status, id === 'a' ? at : null)
   }
   first.close()
-  const config = loadConfig({ COCKPIT_DATA_DIR: directory, COCKPIT_AGY_BIN: fixture })
+  const config = await fixtureConfig(directory)
   const { app, db } = await createServer(config)
   t.after(() => app.close())
   await until(() => db.prepare("SELECT 1 FROM queue_items WHERE ticket='b' AND outcome='completed'").get())
@@ -108,7 +114,13 @@ test('attachment access, image-only input and traversal 404', async t => {
 })
 
 test('two users: chat ACL, isolated draft revisions and conditional clear', async t => {
-  const { create, call, config, send } = await setup(t)
+  const { app, create, call, config, send } = await setup(t)
+  const health = await app.inject({ url: '/api/health', remoteAddress: '127.0.0.1' })
+  assert.equal(health.statusCode, 200)
+  assert.deepEqual(health.json(), { status: 'ok', stage: 2 })
+  assert.equal((await app.inject({ url: '/api/health', remoteAddress: '192.0.2.1' })).statusCode, 403)
+  assert.equal((await call({ url: '/api/health' })).json().user, 'alice')
+  assert.equal((await app.inject({ url: '/api/chats' })).statusCode, 401)
   const chat = await create()
   const path = `/api/chats/${chat}/draft`
   assert.equal((await call({ url: path, headers: bob })).statusCode, 404)

@@ -4,6 +4,7 @@ var/
 config.toml
 .env
 *.db*
+*.sqlite*
 .npm-cache/
 test-results/
 playwright-report/
