@@ -32,13 +32,13 @@ function statusLabel(chat: ChatSummary) {
   return processLabels[chat.processState] ?? (chat.approvals.length ? '⚠ Ожидает разрешения' : chat.progress
     ? `▶ Работает${chat.progress.stepCount ? ` · ${chat.progress.stepCount}` : ''}` : '✓ Готов')
 }
-const isLive = (status: ChatSummary['liveStatus']) => status?.state === 'running' || status?.state === 'delegate'
+const isRunning = (chat: ChatSummary) => Boolean(chat.progress) || chat.liveStatus?.state === 'running'
+const liveAction = (chat: ChatSummary) => chat.progress?.action || chat.liveStatus?.action || chat.liveStatus?.label || 'Думает…'
 
-function LiveBadge({ status }: { status: NonNullable<ChatSummary['liveStatus']> }) {
-  return <span class={`live-badge live-badge--${status.state}`} title={status.label}>
-    {status.state === 'delegate' && <span aria-hidden="true">⚙</span>}
-    <span class="live-badge__label">{status.label}</span>
-  </span>
+function DelegateBadge({ count }: { count: number }) {
+  if (!count) return null
+  const label = `Запущено делегатов: ${count}`
+  return <span class="delegate-badge" role="img" aria-label={label} title={label}>{count}</span>
 }
 
 function merge(first: HistoryMessage[], second: HistoryMessage[]) {
@@ -145,6 +145,7 @@ function Workspace({ account, signOut, refreshAccount }: {
   const draft = id ? book.get(id) : emptyDraft
   const chat = chats.find(chat => chat.id === id)
   const progress = chat?.progress ?? null
+  const running = Boolean(chat && isRunning(chat))
   const activeQueue = queue?.chatId === id ? queue.value : undefined
 
   function usePage(next: Page) {
@@ -326,11 +327,11 @@ function Workspace({ account, signOut, refreshAccount }: {
     return () => controller.abort()
   }, [id])
   useEffect(() => {
-    if (!progress?.ticket) return
+    if (!running) return
     setNow(Date.now())
     const timer = window.setInterval(() => setNow(Date.now()), 500)
     return () => clearInterval(timer)
-  }, [progress?.ticket])
+  }, [id, running])
   useEffect(() => {
     const box = input.current
     if (box) {
@@ -699,7 +700,7 @@ function Workspace({ account, signOut, refreshAccount }: {
   const query = search.toLowerCase()
   const shown = chats.filter(chat => (
     !query || `${chat.title} ${chat.preview}`.toLowerCase().includes(query)
-  ) && (filter === 'all' || (filter === 'running' && (Boolean(chat.progress) || isLive(chat.liveStatus))) || (filter === 'unread' && chat.unread) ||
+  ) && (filter === 'all' || (filter === 'running' && (isRunning(chat) || (chat.liveStatus?.delegates ?? 0) > 0)) || (filter === 'unread' && chat.unread) ||
     (filter === 'asleep' && chat.sleeping)))
   const groups = [
     ...folders.map(folder => ({ key: `folder:${folder.id}`, folder: folder.id, name: folder.name,
@@ -773,16 +774,17 @@ function Workspace({ account, signOut, refreshAccount }: {
       {drawer && <button class="backdrop mobile-only" aria-label="Закрыть список чатов" onClick={closeDrawer} />}
       <aside class={`sidebar${drawer ? ' is-open' : ''}`} id="chat-sidebar" aria-label="Список чатов">
         <div class="sidebar__header">
-          <div class="brand"><span class="brand__mark"><Icon name="panel" /></span>
-            <div class="brand__text"><span class="brand__name">Cockpit Lite</span><span class="brand__sub">Пульт агентов</span></div>
-          </div>
+          <label class="search-field"><span class="search-field__icon"><Icon name="search" size={16} /></span>
+            <input type="search" placeholder="Поиск по чатам…" aria-label="Поиск по чатам"
+              value={search} onInput={event => setSearch(event.currentTarget.value)} />
+          </label>
           <div class="sidebar__header-actions">
             {canWrite && <button class="icon-btn" aria-label="Новый чат" title="Новый чат" onClick={() => setDialog('new')}><Icon name="plus" /></button>}
             <button class="icon-btn" aria-label="Меню" title="Меню" aria-haspopup="dialog" aria-expanded={Boolean(sidebarMenu)}
               onClick={event => {
                 const anchor = event.currentTarget
                 setSidebarMenu(current => current === anchor ? null : anchor)
-              }}><Icon name="more" /></button>
+              }}><Icon name="menu" /></button>
             {sidebarMenu && <AnchoredPopover anchor={sidebarMenu} title="Меню" className="sidebar-menu-popover"
               close={() => setSidebarMenu(null)}>
               <div class="sidebar-account__identity"><strong title={account.displayName}>{account.displayName}</strong>
@@ -801,16 +803,12 @@ function Workspace({ account, signOut, refreshAccount }: {
                 <button disabled={leaving} onClick={() => { void leaveAccount() }}>
                   {account.viaProxy ? 'Войти' : 'Выйти'}</button>
                 <button disabled={leaving} onClick={() => { void leaveAccount() }}>Сменить аккаунт</button>
+                <button class="mobile-only" onClick={() => { setSidebarMenu(null); closeDrawer() }}>Закрыть чаты</button>
               </div>
             </AnchoredPopover>}
-            <button class="icon-btn mobile-only" aria-label="Закрыть чаты" title="Закрыть чаты" onClick={closeDrawer}><Icon name="close" /></button>
           </div>
         </div>
         <div class="sidebar__controls">
-          <label class="search-field"><span class="search-field__icon"><Icon name="search" size={16} /></span>
-            <input type="search" placeholder="Поиск по чатам…" aria-label="Поиск по чатам"
-              value={search} onInput={event => setSearch(event.currentTarget.value)} />
-          </label>
           <div class="filter-pills" role="tablist" aria-label="Фильтр чатов">
             {filters.map(([value, name]) => <button key={value} role="tab" aria-selected={value === filter}
               class={`filter-pill${value === filter ? ' is-active' : ''}`} onClick={() => setFilter(value)}>{name}</button>)}
@@ -838,11 +836,12 @@ function Workspace({ account, signOut, refreshAccount }: {
                 {group.entries.map(entry => {
                   const draggable = canWrite && entry.owner && !group.archive
                   const marker = dropTarget?.row === entry.id ? dropTarget.after ? ' is-drop-after' : ' is-drop-before' : ''
+                  const active = isRunning(entry)
                   const status = (entry.approvals.length ? '⚠ Ожидает разрешения' : entry.liveStatus?.label ?? statusLabel(entry))
                     + (entry.activeGoal ? ' · Цель активна' : '')
                   const symbol = entry.approvals.length ? '⚠' : entry.liveStatus
                     ? (entry.liveStatus.state === 'stopped' ? '☾' : '○')
-                    : entry.sleeping ? '☾' : processLabels[entry.processState] ? '◷' : entry.progress ? '●' : '○'
+                    : entry.sleeping ? '☾' : processLabels[entry.processState] ? '◷' : '○'
                   return <div key={entry.id} role="listitem" class={`chat-row${marker}`}
                     onDragOver={draggable ? event => acceptDrag(event, group.folder, entry.id) : undefined}
                     onDrop={draggable ? event => dropChat(event, group.folder, entry.id) : undefined}>
@@ -857,15 +856,15 @@ function Workspace({ account, signOut, refreshAccount }: {
                     <button class={`chat-item${entry.id === id ? ' is-active' : ''}`} onClick={() => select(entry.id)}
                         aria-current={entry.id === id ? 'page' : undefined}>
                       <span class="chat-item__top">
-                        {entry.pinned && <span class="chat-item__pin" role="img" aria-label="Закреплён">📎</span>}
                         <span class="chat-item__title">{entry.title}</span>
                         <time class="chat-item__time" dateTime={new Date(entry.updatedAt).toISOString()}>{chatTime(entry.updatedAt)}</time>
                         {entry.unread_count > 0 && <span class="unread-badge" aria-label={`Непрочитанных: ${entry.unread_count}`}>{entry.unread_count}</span>}
                         {entry.question_count > 0 && <span class="question-badge" aria-label={`Нужен ваш ответ: ${entry.question_count}`}>❓ {entry.question_count}</span>}
                       </span>
                       <span class="chat-item__bottom">
-                        {entry.liveStatus && isLive(entry.liveStatus) ? <LiveBadge status={entry.liveStatus} />
+                        {active ? <span class="pulse-dot" role="img" aria-label={liveAction(entry)} title={liveAction(entry)} />
                           : <span class="chat-item__status" role="img" aria-label={status} title={status}>{symbol}</span>}
+                        <DelegateBadge count={entry.liveStatus?.delegates ?? 0} />
                         <span class="chat-item__preview">{entry.preview || 'История пока пуста'}</span>
                       </span>
                     </button>
@@ -909,7 +908,10 @@ function Workspace({ account, signOut, refreshAccount }: {
               {chat?.title ?? 'Cockpit Lite'}
             </h1>
             {chat?.bridgeEnabled && <span class="bridge-badge">⇄ Мост</span>}
-            {chat?.liveStatus && isLive(chat.liveStatus) && <LiveBadge status={chat.liveStatus} />}
+            {chat && running && <span class="live-badge" title={liveAction(chat)}>
+              <span class="pulse-dot" aria-hidden="true" /><span class="live-badge__label">Работает</span>
+            </span>}
+            <DelegateBadge count={chat?.liveStatus?.delegates ?? 0} />
             {chat?.activeGoal && <button class="goal-chip" onClick={() => setPanel('goal')}>Цель активна</button>}
           </div>
           {chat && (page.messages.length > 0 || chat.question_count > 0 || unreadCount > 0) && <div class="chat-header__navigation">
@@ -1009,7 +1011,9 @@ function Workspace({ account, signOut, refreshAccount }: {
 
         {canWrite && chat && activeQueue && <WaitingQueue key={id} id={id} value={activeQueue}
           refresh={() => refreshQueue(id)} report={report} />}
-        {progress && <ProgressBar value={progress} now={now} stop={canWrite ? () => { void api.stop(id, progress.ticket).catch(report) } : undefined} />}
+        {chat && running && <ProgressBar key={progress?.ticket ?? id} action={liveAction(chat)}
+          startedAt={progress?.startedAt ?? chat.liveStatus?.startedAt} now={now} progress={progress}
+          stop={canWrite && progress ? () => { void api.stop(id, progress.ticket).catch(report) } : undefined} />}
         {canWrite ? <footer class="composer-wrap"><div class="composer">
           {id && book.conflicted(id) && <div class="banner banner--offline" role="status">
             Черновик изменён на другом устройстве.

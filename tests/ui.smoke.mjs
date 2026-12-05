@@ -131,7 +131,7 @@ bridge_send_command = ${JSON.stringify([process.execPath, bridgeScript, bridgeTr
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ password: operatorPassword, displayName: 'Оператор теста' }) })).status, 200)
   const first = await post('/api/chats', { title: 'Проверка релиза' })
-  await post('/api/chats', { title: 'Заметки' })
+  const notesChat = await post('/api/chats', { title: 'Заметки' })
   await until(async () => {
     const chats = await proxyFetch(address + '/api/chats').then(response => response.json())
     return chats.some(chat => chat.id === 'smoke-bridge')
@@ -217,9 +217,41 @@ bridge_send_command = ${JSON.stringify([process.execPath, bridgeScript, bridgeTr
         page.on('console', message => {
           if (message.type() === 'error') consoleErrors.push(message.text() + ' ' + message.location().url.replace(address, ''))
         })
+        const sidebar = page.getByRole('complementary', { name: 'Список чатов' })
+        if (width === 390) await page.getByRole('button', { name: 'Открыть список чатов' }).click()
+        const sidebarHeader = sidebar.locator('.sidebar__header')
+        const searchField = sidebarHeader.getByRole('searchbox', { name: 'Поиск по чатам' })
+        await searchField.waitFor()
+        const topControls = [searchField, ...['Новый чат', 'Меню'].map(name =>
+          sidebarHeader.getByRole('button', { name, exact: true }))]
+        const boxes = await Promise.all(topControls.map(control => control.boundingBox()))
+        assert.equal(await sidebarHeader.getByRole('button').count(), 2)
+        assert.equal(await sidebar.getByText(/Cockpit Lite|Пульт агентов/).count(), 0)
+        assert.ok(boxes.every(box => Math.abs(box.y + box.height / 2 - boxes[0].y - boxes[0].height / 2) <= 1))
+        assert.ok(boxes[0].x < boxes[1].x && boxes[1].x < boxes[2].x)
+        const closeChats = () => page.getByRole('button', { name: 'Закрыть список чатов', exact: true })
+          .click({ position: { x: width - 12, y: 30 } })
+        if (width === 390 || width === 800) {
+          const handle = sidebar.locator('.chat-row__handle').first()
+          assert.equal(await handle.evaluate(element => getComputedStyle(element).display), 'none')
+          assert.equal(await handle.evaluate(element => element.nextElementSibling.offsetLeft), 0)
+        }
         if (width === 390) {
-          const sidebar = page.getByRole('complementary', { name: 'Список чатов' })
-          await page.getByRole('button', { name: 'Открыть список чатов' }).click()
+          const pin = async pinned => {
+            const response = await proxyFetch(address + '/api/chats/' + notesChat.id, {
+              method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ pinned })
+            })
+            assert.equal(response.status, 200)
+            assert.equal((await response.json()).pinned, pinned)
+          }
+          const refreshed = page.waitForResponse(async response => response.url() === address + '/api/chats' &&
+            response.ok() && (await response.json()).some(chat => chat.id === notesChat.id && chat.pinned))
+          await pin(true)
+          await refreshed
+          const pinnedCard = sidebar.locator('.chat-item').filter({ hasText: 'Заметки' })
+          await pinnedCard.waitFor()
+          assert.doesNotMatch(await pinnedCard.innerText(), /📎/)
+          await pin(false)
           await sidebar.locator('.chat-item').first().waitFor()
           assert.equal(await sidebar.locator('.chat-list').evaluate(list =>
             list.getBoundingClientRect().bottom === list.closest('.sidebar').getBoundingClientRect().bottom), true)
@@ -238,7 +270,7 @@ bridge_send_command = ${JSON.stringify([process.execPath, bridgeScript, bridgeTr
           await accounts.getByText('Читатель теста', { exact: true }).waitFor()
           assert.equal(await accounts.evaluate(dialog => dialog.scrollWidth <= dialog.clientWidth), true)
           await accounts.getByRole('button', { name: 'Закрыть' }).click()
-          await sidebar.getByRole('button', { name: 'Закрыть чаты' }).click()
+          await closeChats()
           const viewer = await browser.newPage({ viewport: { width, height }, hasTouch: true })
           try {
             await viewer.goto(address)
@@ -420,7 +452,7 @@ bridge_send_command = ${JSON.stringify([process.execPath, bridgeScript, bridgeTr
         await page.getByRole('button', { name: 'Закрыть панель деталей' }).click()
         if (width === 390) {
           const mobileFolder = await post('/api/folders', { name: 'Папка для телефона' })
-          const scrollingChats = await Promise.all(Array.from({ length: 10 }, (_, index) =>
+          const scrollingChats = await Promise.all(Array.from({ length: 24 }, (_, index) =>
             post('/api/chats', { title: `Чат для прокрутки ${index}` })))
           await page.reload()
           await page.getByRole('heading', { name: 'Проверка релиза' }).waitFor()
@@ -452,7 +484,7 @@ bridge_send_command = ${JSON.stringify([process.execPath, bridgeScript, bridgeTr
           await touch.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] })
           await page.waitForFunction(() => document.querySelector('.chat-list').scrollTop > 0)
           await touch.detach()
-          await page.getByRole('button', { name: 'Закрыть чаты', exact: true }).click()
+          await closeChats()
           assert.ok((await proxyFetch(address + '/api/folders/' + mobileFolder.id, { method: 'DELETE' })).ok)
           for (const chat of scrollingChats) {
             assert.ok((await proxyFetch(address + '/api/chats/' + chat.id, { method: 'DELETE' })).ok)
@@ -479,7 +511,9 @@ bridge_send_command = ${JSON.stringify([process.execPath, bridgeScript, bridgeTr
           await page.getByAltText('Прикреплённое изображение').waitFor()
           await input.fill('slow smoke')
           await page.getByRole('button', { name: 'Отправить сообщение' }).click()
-          await page.getByRole('button', { name: 'Остановить текущий ход' }).waitFor()
+          const directProgress = page.locator('.live-progress')
+          await directProgress.getByRole('button', { name: 'Остановить текущий ход' }).waitFor()
+          await directProgress.locator('.live-progress__track').waitFor()
           await feed.locator('article:not(.msg--streaming)').getByText(/^Изображение прочитано/).waitFor()
           await feed.getByText('Доставлено', { exact: true }).last().waitFor()
           await page.getByRole('button', { name: 'Открыть изображение' }).last().click()
@@ -591,32 +625,6 @@ bridge_send_command = ${JSON.stringify([process.execPath, bridgeScript, bridgeTr
           await bulk.getByRole('button', { name: 'Применить к выбранным чатам' }).click()
           await bulk.waitFor({ state: 'hidden' })
           await page.getByText(/Переключено: 1/).waitFor()
-          const project = page.getByRole('region', { name: 'Синтетическая папка' })
-          const unfiled = page.getByRole('region', { name: 'Без папки' })
-          const notes = scope => scope.getByRole('listitem').filter({ hasText: 'Заметки' })
-          const releaseRow = project.getByRole('listitem').filter({ hasText: 'Проверка релиза' })
-          const notesHandle = scope => notes(scope).getByTitle('Перетащить чат')
-          await releaseRow.waitFor()
-          await notesHandle(unfiled).dragTo(releaseRow, { targetPosition: { x: 45, y: 8 } })
-          await notes(project).waitFor()
-          const order = () => project.locator('.chat-item__title').allTextContents()
-          assert.deepEqual(await order(), ['Заметки', 'Проверка релиза'])
-          const row = await releaseRow.boundingBox()
-          await notesHandle(project).dragTo(releaseRow, { targetPosition: { x: 45, y: row.height - 8 } })
-          await page.waitForFunction(() => document.querySelector('.chat-group[aria-label="Синтетическая папка"] .chat-item__title')
-            ?.textContent === 'Проверка релиза')
-          await project.getByRole('button', { name: /Синтетическая папка · 2/ }).click()
-          await releaseRow.waitFor({ state: 'hidden' })
-          await page.reload()
-          const heading = project.getByRole('button', { name: /Синтетическая папка · 2/ })
-          await heading.waitFor()
-          assert.equal(await heading.getAttribute('aria-expanded'), 'false')
-          await heading.click()
-          assert.deepEqual(await order(), ['Проверка релиза', 'Заметки'])
-          await notesHandle(project).dragTo(unfiled.getByRole('button', { name: /Без папки · 0/ }))
-          await notes(unfiled).waitFor()
-          assert.equal(await notes(project).count(), 0)
-
           const queue = page.getByRole('region', { name: 'Очередь сообщений' })
           assert.equal(await queue.count(), 0)
           await post(`/api/chats/${first.id}/queue/pause`, { paused: true })
@@ -653,12 +661,38 @@ bridge_send_command = ${JSON.stringify([process.execPath, bridgeScript, bridgeTr
         }
         await page.keyboard.press('Escape')
         await menu.waitFor({ state: 'hidden' })
-        if (width === 390) await page.getByRole('button', { name: 'Закрыть чаты' }).click()
+        if (width === 390) await closeChats()
         await page.locator('html[data-theme=dark]').waitFor()
         await assertCollapsed()
         await editor()
         await verifyModelLayout()
         if (width === 1440) {
+          const project = page.getByRole('region', { name: 'Синтетическая папка' })
+          const unfiled = page.getByRole('region', { name: 'Без папки' })
+          const notes = scope => scope.getByRole('listitem').filter({ hasText: 'Заметки' })
+          const releaseRow = project.getByRole('listitem').filter({ hasText: 'Проверка релиза' })
+          const notesHandle = scope => notes(scope).getByTitle('Перетащить чат')
+          await releaseRow.waitFor()
+          await notesHandle(unfiled).dragTo(releaseRow, { targetPosition: { x: 45, y: 8 } })
+          await notes(project).waitFor()
+          const order = () => project.locator('.chat-item__title').allTextContents()
+          assert.deepEqual(await order(), ['Заметки', 'Проверка релиза'])
+          const row = await releaseRow.boundingBox()
+          await notesHandle(project).dragTo(releaseRow, { targetPosition: { x: 45, y: row.height - 8 } })
+          await page.waitForFunction(() => document.querySelector('.chat-group[aria-label="Синтетическая папка"] .chat-item__title')
+            ?.textContent === 'Проверка релиза')
+          await project.getByRole('button', { name: /Синтетическая папка · 2/ }).click()
+          await releaseRow.waitFor({ state: 'hidden' })
+          await page.reload()
+          const heading = project.getByRole('button', { name: /Синтетическая папка · 2/ })
+          await heading.waitFor()
+          assert.equal(await heading.getAttribute('aria-expanded'), 'false')
+          await heading.click()
+          assert.deepEqual(await order(), ['Проверка релиза', 'Заметки'])
+          await notesHandle(project).dragTo(unfiled.getByRole('button', { name: /Без папки · 0/ }))
+          await notes(unfiled).waitFor()
+          assert.equal(await notes(project).count(), 0)
+
           await openModel()
           await model.getByText('Осталось 88%').waitFor()
           await model.getByText('Осталось 65%').waitFor()
@@ -722,14 +756,43 @@ bridge_send_command = ${JSON.stringify([process.execPath, bridgeScript, bridgeTr
       await page.getByRole('tab', { name: 'В работе' }).click()
       const card = page.locator('.chat-item').filter({ hasText: 'Чат моста' })
       assert.equal(await card.count(), 0)
-      for (const [state, label] of [['running', 'Работает'], ['delegate', 'Делегат: Проверка']]) {
-        await writeFile(bridgeStatus, JSON.stringify({ 'native-fixture': { state, label, ...(state === 'delegate' && { delegates: 1 }) } }))
-        await card.locator(`.live-badge--${state}[title="${label}"]`).waitFor()
-        await page.locator(`.chat-header__left .bridge-badge + .live-badge--${state}[title="${label}"]`).waitFor()
-        const chats = await proxyFetch(address + '/api/chats').then(response => response.json())
-        assert.deepEqual(chats.find(chat => chat.id === 'smoke-bridge').liveStatus,
-          { state, label, ...(state === 'delegate' && { delegates: 1 }) })
+      const header = page.locator('.chat-header__left')
+      const progress = page.locator('.live-progress')
+      const timer = progress.locator('.mono-num')
+      const publish = status => writeFile(bridgeStatus, JSON.stringify({ 'native-fixture': status }))
+      const apiStatus = async () => (await proxyFetch(address + '/api/chats').then(response => response.json()))
+        .find(chat => chat.id === 'smoke-bridge').liveStatus
+      const startedAt = Date.now() - 10_000
+      const active = { state: 'running', label: 'Работает', action: 'Думает…', startedAt, delegates: 2 }
+      await publish(active)
+      await card.locator('.pulse-dot[title="Думает…"]').waitFor()
+      await header.locator('.bridge-badge + .live-badge[title="Думает…"]').waitFor()
+      for (const scope of [card, header]) {
+        await scope.getByRole('img', { name: 'Запущено делегатов: 2' }).waitFor()
       }
+      await progress.getByRole('status').getByText('Думает…').waitFor()
+      await progress.locator('.live-progress__track').waitFor()
+      assert.equal(await progress.getByRole('button', { name: 'Остановить текущий ход' }).count(), 0)
+      const elapsed = await timer.innerText()
+      assert.match(elapsed, /^00:1\d$/)
+      await timer.filter({ hasNotText: elapsed }).waitFor()
+      assert.deepEqual(await apiStatus(), active)
+
+      const tool = { ...active, action: 'Выполняет fixture_tool…' }
+      await publish(tool)
+      await progress.getByRole('status').getByText(tool.action).waitFor()
+      assert.deepEqual(await apiStatus(), tool)
+
+      await publish({ ...tool, startedAt: startedAt - 60_000 })
+      await timer.filter({ hasText: /^01:/ }).waitFor()
+
+      await publish({ state: 'delegate', label: 'Делегат: Проверка' })
+      await card.getByRole('img', { name: 'Запущено делегатов: 1' }).waitFor()
+      await header.getByRole('img', { name: 'Запущено делегатов: 1' }).waitFor()
+      await progress.waitFor({ state: 'hidden' })
+      assert.equal(await card.locator('.pulse-dot').count(), 0)
+      assert.equal(await header.locator('.live-badge').count(), 0)
+      assert.deepEqual(await apiStatus(), { state: 'idle', label: 'Делегат: Проверка', delegates: 1 })
       await writeFile(bridgeStatus, '{}')
       await card.waitFor({ state: 'hidden' })
       await page.getByRole('tab', { name: 'Все' }).click()

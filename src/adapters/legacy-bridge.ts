@@ -13,10 +13,16 @@ export async function readLegacyStatuses([command, ...args]: string[], signal: A
   const statuses = new Map<string, LiveStatus>()
   for (const [id, value] of Object.entries(snapshot)) {
     if (!value || typeof value !== 'object') continue
-    const { state, label, delegates } = value as Partial<LiveStatus>
-    if ((state === 'running' || state === 'delegate' || state === 'idle' || state === 'stopped') && typeof label === 'string') {
-      statuses.set(id, { state, label, ...(Number.isSafeInteger(delegates) && { delegates }) })
-    }
+    const { state, label, action, startedAt, delegates } = value as Record<string, unknown>
+    if ((state !== 'running' && state !== 'delegate' && state !== 'idle' && state !== 'stopped') || typeof label !== 'string') continue
+    const count = typeof delegates === 'number' && Number.isSafeInteger(delegates) && delegates >= 0 ? delegates : undefined
+    statuses.set(id, {
+      state: state === 'delegate' ? 'idle' : state,
+      label,
+      ...(typeof action === 'string' && { action }),
+      ...(typeof startedAt === 'number' && Number.isSafeInteger(startedAt) && startedAt > 0 && { startedAt }),
+      ...(state === 'delegate' ? { delegates: Math.max(1, count ?? 0) } : count !== undefined && { delegates: count })
+    })
   }
   return statuses
 }

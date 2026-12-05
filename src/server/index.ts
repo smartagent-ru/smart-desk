@@ -151,7 +151,8 @@ export async function createServer(config: Config, driver?: Driver) {
       const changed = [...new Set([...previous.keys(), ...next.keys()])].filter(id => {
         const before = previous.get(id)
         const after = next.get(id)
-        return before?.state !== after?.state || before?.label !== after?.label || before?.delegates !== after?.delegates
+        return before?.state !== after?.state || before?.label !== after?.label ||
+          before?.action !== after?.action || before?.startedAt !== after?.startedAt || before?.delegates !== after?.delegates
       })
       if (!changed.length) return
       const changedIds = new Set(changed)
@@ -265,19 +266,18 @@ export async function createServer(config: Config, driver?: Driver) {
     const progress = queue.progress(chat.id)
     const processState = queue.state(chat.id)
     const { bridgeAvailable, bridgeEnabled, bridgeNativeId } = queue.bridgePrefs(chat)
-    const delegates = queue.liveDelegates(chat.id)
     const bridgeStatus = bridgeNativeId === undefined ? undefined : legacyStatuses.get(bridgeNativeId)
-    const liveStatus: LiveStatus = bridgeStatus ?? (progress ? { state: 'running', label: progress.action || 'Работает' }
-      : delegates?.size ? { state: 'delegate', delegates: delegates.size,
-        label: delegates.size === 1 ? `Делегат: ${delegates.values().next().value}` : `Делегаты: ${delegates.size}` }
-      : processState === 'asleep' ? { state: 'stopped', label: 'Остановился' }
-      : { state: 'idle', label: 'Ожидает' })
+    const delegates = (queue.liveDelegates(chat.id)?.size ?? 0) + (bridgeStatus?.delegates ?? 0)
+    const liveStatus: LiveStatus = progress
+      ? { state: 'running', label: progress.action || 'Работает', action: progress.action, startedAt: progress.startedAt }
+      : bridgeStatus ?? (processState === 'asleep' ? { state: 'stopped', label: 'Остановился' }
+        : { state: 'idle', label: 'Ожидает' })
     return { id: chat.id, title: chat.title, profileId: chat.profile_id, profileLabel: profile?.label ?? chat.profile_id,
       model: chat.selected_model ?? profile?.model ?? null, actualModel: typeof machine?.model === 'string' ? machine.model : null, effort: chat.effort ?? profile?.effort ?? null, updatedAt: chat.updated_at,
       preview: visibleMessageText(String(latest?.text ?? '')).slice(0, 240), progress, usage: usage ?? null,
       activeGoal: getGoal(chat.id)?.status === 'active', pinned: Boolean(chat.pinned_at || prefs?.pinned),
       folder: chat.owner === user ? chat.folder : null, sortOrder: chat.sort_order, owner: chat.owner === user, canManage: account.role !== 'viewer' && (chat.owner === user || account.role === 'admin'), archived: Boolean(chat.archived),
-      bridgeAvailable, bridgeEnabled, liveStatus, routerLocked: Boolean(chat.router_locked), pinned_at: chat.pinned_at, unread: counts.unread_count > 0, ...counts,
+      bridgeAvailable, bridgeEnabled, liveStatus: { ...liveStatus, ...(delegates > 0 && { delegates }) }, routerLocked: Boolean(chat.router_locked), pinned_at: chat.pinned_at, unread: counts.unread_count > 0, ...counts,
       sleeping: processState === 'asleep', processState, driver: profile?.driver ?? 'agy', approvals: queue.approvals(chat.id),
       canPauseGoal: chatCapabilities(chat)?.goalPause ?? !chatCapabilities(chat)?.nativeGoal,
       images: chatCapabilities(chat)?.images ?? false }

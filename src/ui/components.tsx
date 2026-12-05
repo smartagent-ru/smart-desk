@@ -241,14 +241,18 @@ export function Message({ entry, jump, reply, retry, showImage, copy, copyLink, 
   </article>
 }
 
-export function ProgressBar({ value, now, stop }: { value: Progress; now: number; stop?: () => void }) {
-  return <div class="live-progress" role="status">
+export function ProgressBar({ action, startedAt, now, progress, stop }: {
+  action: string; startedAt?: number; now: number; progress: Progress | null; stop?: () => void
+}) {
+  const firstSeen = useRef(Date.now())
+  return <div class="live-progress">
+    <div class="live-progress__track" aria-hidden="true" />
     <div class="live-progress__main"><span class="pulse-dot" aria-hidden="true" />
-      <div class="live-progress__text"><span class="live-progress__action">{value.action}</span>
+      <div class="live-progress__text"><span class="live-progress__action" role="status">{action}</span>
         <span class="live-progress__meta">
-          {value.stepCount > 0 && <span>Шаг {value.stepCount} · </span>}
-          {value.activeToolCount > 0 && <span>Инструменты {value.activeToolCount} · </span>}
-          <span class="mono-num">{duration(now - value.startedAt)}</span>
+          {progress && progress.stepCount > 0 && <span>Шаг {progress.stepCount} · </span>}
+          {progress && progress.activeToolCount > 0 && <span>Инструменты {progress.activeToolCount} · </span>}
+          <span class="mono-num">{duration(now - (startedAt ?? firstSeen.current))}</span>
         </span>
       </div>
     </div>
