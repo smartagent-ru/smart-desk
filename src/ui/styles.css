@@ -1965,38 +1965,6 @@ textarea:focus-visible,
 }
 
 /* Диалог выбора модели, effort и аккаунта */
-.model-dialog {
-  position: fixed;
-  top: 50%;
-  left: 50%;
-  transform: translate(-50%, -50%);
-  width: min(520px, calc(100vw - 24px));
-  max-height: min(82dvh, 680px);
-  background: var(--bg-elevated);
-  border: 1px solid var(--border-strong);
-  border-radius: var(--r-xl);
-  box-shadow: var(--shadow-lg);
-  z-index: 75;
-  display: flex;
-  flex-direction: column;
-  overflow: hidden;
-}
-
-.model-dialog__header {
-  padding: var(--sp-4) var(--sp-4) var(--sp-3);
-  border-bottom: 1px solid var(--border);
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: var(--sp-2);
-}
-
-.model-dialog__title {
-  margin: 0;
-  font-size: 14.5px;
-  font-weight: 600;
-}
-
 .model-dialog__sub {
   margin: 2px 0 0;
   font-size: 12px;
@@ -2004,12 +1972,12 @@ textarea:focus-visible,
 }
 
 .model-dialog__effort {
-  padding: var(--sp-3) var(--sp-4);
+  padding: var(--sp-1) var(--sp-3);
   border-bottom: 1px solid var(--border);
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: var(--sp-3);
+  gap: var(--sp-1) var(--sp-2);
   flex-wrap: wrap;
 }
 
@@ -2044,50 +2012,23 @@ textarea:focus-visible,
 }
 
 .model-dialog__groups {
-  flex: 1 1 auto;
+  min-height: 0;
   overflow-y: auto;
-  padding: var(--sp-3) var(--sp-4) var(--sp-4);
+  overscroll-behavior: contain;
+  padding: var(--sp-2) var(--sp-3) var(--sp-3);
   display: flex;
   flex-direction: column;
   gap: var(--sp-4);
 }
 
-.engine-group {
-  display: flex;
-  flex-direction: column;
-  gap: var(--sp-2);
-}
-
-.engine-group__head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: var(--sp-2);
-}
-
-.engine-group__name {
-  font-size: 12px;
-  font-weight: 700;
-  text-transform: uppercase;
-  letter-spacing: 0.04em;
-  color: var(--text-muted);
-}
-
-.engine-group__updated {
-  font-size: 12px;
-  color: var(--text-muted);
-}
-
 .account-card {
   width: 100%;
   text-align: left;
-  padding: 10px 12px;
+  min-height: 44px;
+  padding: 4px 8px;
   border-radius: var(--r-md);
   border: 1px solid var(--border);
   background: var(--bg-surface);
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
   transition: border-color 0.15s ease, background 0.15s ease;
 }
 
@@ -2100,45 +2041,10 @@ textarea:focus-visible,
   background: var(--accent-soft);
 }
 
-.account-card__top {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: var(--sp-2);
-}
-
 .account-card__model {
-  font-size: 13.5px;
+  font-size: 13px;
   font-weight: 600;
-}
-
-.account-card__profile {
-  font-size: 12px;
-  color: var(--text-secondary);
-}
-
-.quota-bar {
-  height: 6px;
-  border-radius: var(--r-pill);
-  background: var(--bg-subtle);
-  overflow: hidden;
-}
-
-.quota-bar__fill {
-  height: 100%;
-  border-radius: var(--r-pill);
-  background: var(--status-ok);
-}
-
-.quota-bar__fill--warn {
-  background: var(--status-warn);
-}
-
-.account-card__quota-text {
-  display: flex;
-  justify-content: space-between;
-  font-size: 12px;
-  color: var(--text-muted);
+  overflow-wrap: anywhere;
 }
 
 /* Лайтбокс */
@@ -2381,20 +2287,7 @@ textarea:focus-visible,
     z-index: 52;
   }
 
-  /* Нижняя шторка для меню модели */
-  .model-dialog {
-    top: auto;
-    bottom: 0;
-    left: 0;
-    right: 0;
-    transform: none;
-    width: 100%;
-    max-height: 85dvh;
-    border-radius: var(--r-xl) var(--r-xl) 0 0;
-    border-left: none;
-    border-right: none;
-    border-bottom: none;
-  }
+
 }
 
 /* Дублирование мобильного поведения для предпросмотра 390px на десктопе */
@@ -2508,13 +2401,11 @@ textarea:focus-visible,
 }
 .approval-card pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 12rem; overflow: auto; }
 .approval-actions { display: flex; flex-wrap: wrap; gap: var(--sp-2); }
-.driver-group, .profile-group { display: grid; min-width: 0; gap: var(--sp-2); }
-.driver-group + .driver-group { margin-top: var(--sp-4); }
+.driver-group, .profile-group { display: grid; min-width: 0; gap: var(--sp-1); }
+.profile-group + .profile-group { margin-top: var(--sp-2); }
 .driver-group h3 { margin: 0; }
 .profile-group__name { color: var(--text-secondary); font-size: 13px; overflow-wrap: anywhere; }
 .carry-context { display: flex; gap: var(--sp-2); min-height: 44px; align-items: center; font-size: 13px; }
-.quota { display: grid; gap: var(--sp-1); font-size: 12px; }
-.quota progress { width: 100%; accent-color: var(--accent); }
 
 .folder-bar, .feed-tools, .wave-actions, .wave-list-row {
   display: flex;
@@ -2721,7 +2612,7 @@ textarea:focus-visible,
   overflow: auto;
   overscroll-behavior: contain;
 }
-.chat-actions-list, .schedule-form, .quota-panel { display: grid; min-width: 0; gap: var(--sp-2); }
+.chat-actions-list, .schedule-form { display: grid; min-width: 0; gap: var(--sp-2); }
 .chat-actions-list { gap: 2px; }
 .chat-actions-list > button {
   display: flex;
@@ -2770,9 +2661,43 @@ textarea:focus-visible,
 .route-label { display: inline-flex; gap: var(--sp-1); align-items: center; margin-inline-start: auto; color: var(--text-secondary); font-size: 12px; }
 .route-label svg { flex-shrink: 0; }
 .model-selection { padding: 0 var(--sp-4); overflow-wrap: anywhere; }
-.quota-panel { margin-bottom: var(--sp-2); }
-.quota-panel progress { height: 7px; }
+.account-quotas, .profile-group__header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--sp-1) var(--sp-2);
+}
+.account-quotas__badge {
+  border-radius: var(--r-sm);
+  padding: 2px var(--sp-1);
+  background: var(--bg-subtle);
+  color: var(--text-secondary);
+  font-size: 11px;
+}
+.profile-group__models {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 168px), 1fr));
+  gap: var(--sp-1);
+}
+.model-dialog__filters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px;
+  padding: 2px var(--sp-3);
+  border-bottom: 1px solid var(--border);
+}
+.model-dialog__filters button { min-width: 44px; }
+.model-dialog__filters .is-active { background: var(--accent-soft); }
+.bulk-select { min-height: 44px; }
 @media (max-width: 719px) {
   .wave-dialog--sheet { width: 100%; max-height: 85dvh; margin: auto auto 0; border-radius: var(--r-xl) var(--r-xl) 0 0; }
   .wave-dialog--sheet .segmented__btn { min-height: 44px; }
+}
+
+.wave-dialog.model-dialog[open] {
+  display: flex;
+  flex-direction: column;
+  max-height: min(82vh, 720px);
+  max-height: min(82dvh, 720px);
+  overflow: hidden;
 }

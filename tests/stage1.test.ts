@@ -513,6 +513,9 @@ test('Wave 2: mass model change skips route locks and preserves manual model sel
     assert.equal((await call({ method: 'PATCH', url: '/api/chats/' + id, payload })).statusCode, 200)
   }
   const route = { profileId: 'default', model: 'fixture-target' }
+  const empty = await call({ method: 'POST', url: '/api/models/bulk', payload: { ...route, chatIds: [] } })
+  assert.deepEqual(empty.json(), { switched: 0, skippedLocked: 0, ids: [] })
+  assert.equal((await call({ url: '/api/chats' })).json().find(chat => chat.id === ordinary).model, 'fixture-original')
   const bulk = await call({ method: 'POST', url: '/api/models/bulk', payload: route })
   assert.equal(bulk.statusCode, 200, bulk.body)
   assert.deepEqual(bulk.json(), { switched: 1, skippedLocked: 1, ids: [ordinary] })

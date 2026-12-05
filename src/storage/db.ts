@@ -125,7 +125,14 @@ const migrations: (string | ((db: DatabaseSync) => void))[] = [`
   if (!db.prepare('PRAGMA table_info(folders)').all().some(column => column.name === 'updated_at')) {
     db.exec('ALTER TABLE folders ADD COLUMN updated_at INTEGER NOT NULL DEFAULT 0')
   }
-}]
+}, `
+  ALTER TABLE import_cursors ADD COLUMN last_timestamp INTEGER;
+  ALTER TABLE import_cursors ADD COLUMN initial_read_seq INTEGER;
+  ALTER TABLE session_segments ADD COLUMN source_replay_offset INTEGER;
+`, `
+  CREATE INDEX messages_quote ON messages(quote_id) WHERE quote_id IS NOT NULL;
+  CREATE INDEX scheduled_messages_quote ON scheduled_messages(quote_id) WHERE quote_id IS NOT NULL;
+`]
 
 export function transaction<T>(db: DatabaseSync, run: () => T): T {
   db.exec('BEGIN IMMEDIATE')

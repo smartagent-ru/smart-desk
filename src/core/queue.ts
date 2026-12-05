@@ -3,7 +3,7 @@ import type { ApprovalDecision, Driver, DriverEvent, DriverSession, GoalAction }
 import type { Account, Approval, Goal, Progress, Quote, Receipt, QueueView, ToolStep, TurnOutcome } from '../shared/protocol.js'
 import type { Attachments } from '../storage/attachments.js'
 import { transaction, type Db } from '../storage/db.js'
-import { attachmentIds, chatById, messageById, readDraft, receipt, storeDraft, type QueueRow } from '../storage/history.js'
+import { attachmentIds, chatById, messageById, readDraft, receipt, storeChatUsage, storeDraft, type QueueRow } from '../storage/history.js'
 import { allowed, type Config, type DriverName } from './config.js'
 import { confirmedContext } from '../storage/context.js'
 import { Sleep } from './sleep.js'
@@ -588,9 +588,7 @@ export class Queue {
     }
     if (event.type === 'usage') {
       const now = Date.now()
-      this.db.prepare(`INSERT INTO chat_usage VALUES (?,?,?,?) ON CONFLICT(chat_id) DO UPDATE SET
-        used=excluded.used,context_limit=excluded.context_limit,updated_at=excluded.updated_at`)
-        .run(chatId, event.used, event.limit, now)
+      storeChatUsage(this.db, chatId, event.used, event.limit, now)
       this.ephemera(chatId, 'usage', { used: event.used, limit: event.limit, updatedAt: now })
       return
     }

@@ -113,7 +113,7 @@
           status: 'running',
           duration: '01:12',
           summary: 'Проверяет 500 RPS на /v2/orders и сбор p95/p99.',
-          details: 'wrk -t4 -c64 -d60s http://staging-gw.local/v2/orders\nТекущий p95: 38.4 ms | Ошибок: 0 | Соединения: стабильны'
+          details: 'wrk -t4 -c64 -d60s http://staging-gw.example/v2/orders\nТекущий p95: 38.4 ms | Ошибок: 0 | Соединения: стабильны'
         },
         {
           id: 'del-102',

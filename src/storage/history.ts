@@ -28,6 +28,22 @@ export function createChat(db: Db, chat: { id?: string; title: string; owner: st
   db.prepare('INSERT INTO chats(id,title,owner,profile_id,created_at,updated_at) VALUES (?,?,?,?,?,?)').run(id, chat.title, chat.owner, chat.profileId, at, at)
   return chatById(db, id)!
 }
+export function updateChatFromHistory(db: Db, chatId: string) {
+  db.prepare(`UPDATE chats SET updated_at=coalesce((
+    SELECT max(created_at) FROM messages WHERE chat_id=?
+  ), updated_at) WHERE id=?`).run(chatId, chatId)
+}
+
+export function markImportedArchiveRead(db: Db, user: string, chatId: string, previous: number, last: number) {
+  db.prepare(`INSERT INTO user_chats(user_id,chat_id,last_read_seq) VALUES (?,?,?)
+    ON CONFLICT(user_id,chat_id) DO UPDATE SET last_read_seq=excluded.last_read_seq
+    WHERE last_read_seq=0 OR last_read_seq=?`).run(user, chatId, last, previous)
+}
+
+export function storeChatUsage(db: Db, chatId: string, used: number, limit: number | null, at: number) {
+  db.prepare(`INSERT INTO chat_usage VALUES (?,?,?,?) ON CONFLICT(chat_id) DO UPDATE SET
+    used=excluded.used,context_limit=excluded.context_limit,updated_at=excluded.updated_at`).run(chatId, used, limit, at)
+}
 export function attachmentIds(db: Db, messageId: string) {
   return db.prepare('SELECT id FROM message_attachments WHERE message_id=? ORDER BY position')
     .all(messageId).map(row => String(row.id))

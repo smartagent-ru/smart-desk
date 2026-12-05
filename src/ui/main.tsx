@@ -2,7 +2,7 @@ import { Fragment, render, type JSX } from 'preact'
 import { useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks'
 import type { Approval, AttachmentInfo, ChatSummary, Delegate, Draft, Folder, Goal, HistoryMessage, LiveEvent, ProcessState, Progress, QueueView, Receipt, ScheduledMessage, Usage } from '../shared/protocol'
 import { api, ApiError, imageUrl, type Page, type Profile } from './api'
-import { date, duration, fileLabel, Icon, isImageId, Message, ProgressBar, time } from './components'
+import { chatTime, date, duration, fileLabel, Icon, isImageId, Message, ProgressBar, time } from './components'
 import { Drafts, emptyDraft } from './drafts'
 import { AccountQuotas, BulkModels, ChatControls, FolderControls, Modal, ScheduleControls, WaitingQueue } from './wave-controls'
 import './styles.css'
@@ -22,7 +22,7 @@ const emptyPage: Page = { messages: [], cursor: null, nextCursor: null }
 const themes: [Theme, string][] = [['auto', 'Авто'], ['light', 'Светлая'], ['dark', 'Тёмная']]
 const tabs: [Tab, string][] = [['delegates', 'Делегаты'], ['goal', 'Цель'], ['session', 'Сеанс']]
 const filters: [Filter, string][] = [['all', 'Все'], ['running', 'В работе'], ['unread', 'Новые'], ['asleep', 'Спят']]
-const drivers: Record<string, string> = { agy: 'Antigravity', codex: 'Codex', claude: 'Claude', 'openai-compat': 'OpenAI-compatible' }
+const drivers: Record<string, string> = { agy: 'Antigravity', codex: 'Codex', claude: 'Claude', 'openai-compat': 'API' }
 const goalStatuses: Record<Goal['status'], string> = { active: 'Активна', paused: 'На паузе', completed: 'Завершена',
   blocked: 'Заблокирована', usageLimited: 'Достигнут лимит использования', budgetLimited: 'Исчерпан бюджет' }
 const processLabels: Partial<Record<ProcessState, string>> = { asleep: '☾ Спит · 0 МБ RAM',
@@ -81,6 +81,7 @@ function App() {
   const [panel, setPanel] = useState<Tab | null>(null)
   const [carryContext, setCarryContext] = useState(false)
   const [dialog, setDialog] = useState<'new' | 'model' | null>(null)
+  const [modelDriver, setModelDriver] = useState('all')
   const [context, setContext] = useState(false)
   const [image, setImage] = useState<string | null>(null)
   const [theme, setTheme] = useState<Theme>('auto')
@@ -97,6 +98,7 @@ function App() {
   const [newProfile, setNewProfile] = useState('default')
   const [draftVersion, setDraftVersion] = useState(0)
   const feed = useRef<HTMLElement>(null)
+  const modelList = useRef<HTMLDivElement>(null)
   const input = useRef<HTMLTextAreaElement>(null)
   const picker = useRef<HTMLInputElement>(null)
   const panelTrigger = useRef<HTMLButtonElement>(null)
@@ -601,6 +603,7 @@ function App() {
   const scheduledItems = scheduled?.chatId === id ? scheduled.items : []
   const currentProfile = profiles.find(profile => profile.id === chat?.profileId)
   const efforts = currentProfile?.models.find(model => model.id === chat?.model)?.capabilities.efforts ?? []
+  const availableDrivers = Object.entries(drivers).filter(([driver]) => profiles.some(profile => profile.driver === driver))
   async function goalAction(action: 'clear' | 'pause' | 'resume') {
     const value = await api.goalAction(id, action)
     if (selected.current === id) { setGoal(value); setGoalText(value?.text ?? '') }
@@ -728,7 +731,8 @@ function App() {
                     <button class={`chat-item${entry.id === id ? ' is-active' : ''}`} onClick={() => select(entry.id)}
                         aria-current={entry.id === id ? 'page' : undefined}>
                       <span class="chat-item__top"><span class="chat-item__title-wrap"><span class="chat-item__title">
-                        {entry.pinned && '📎 '}{entry.title}</span></span><time class="chat-item__time">{time(entry.updatedAt)}</time></span>
+                        {entry.pinned && '📎 '}{entry.title}</span></span><time class="chat-item__time"
+                          dateTime={new Date(entry.updatedAt).toISOString()}>{chatTime(entry.updatedAt)}</time></span>
                       <span class="chat-item__preview">{entry.preview || 'История пока пуста'}</span>
                       <span class="chat-item__bottom">
                         <span class={`status-tag status-tag--${entry.progress ? 'running' : entry.sleeping ? 'asleep' : 'ready'}`}>
@@ -797,7 +801,9 @@ function App() {
               <Icon name="more" />{chat.routerLocked && <span class="route-badge"><Icon name="lock" size={12} /></span>}
             </button>}
             {chat && <button class="pill-btn model-pill" aria-haspopup="dialog" aria-expanded={dialog === 'model'}
-              title="Модель, усилие и аккаунт" onClick={() => { setCarryContext(false); setDialog('model') }}>
+              title="Модель, усилие и аккаунт" onClick={() => {
+                setCarryContext(false); setModelDriver('all'); setDialog('model')
+              }}>
               <span class="model-pill__dot" /><span class="model-pill__text">{chat.model ?? chat.actualModel ?? drivers[chat.driver]}
                 {chat.effort && ` · ${chat.effort}`}</span><Icon name="down" size={14} />
             </button>}
@@ -1036,7 +1042,7 @@ function App() {
     </div>}
 
     {dialog && <Modal title={dialog === 'new' ? 'Новый чат' : 'Модель, усилие и аккаунт'}
-      close={() => setDialog(null)} sheet>
+      close={() => setDialog(null)} sheet className="model-dialog">
         {chat && dialog === 'model' && <p class="model-dialog__sub model-selection">
           Выбрано · {chat.model ?? 'Модель по умолчанию'}<br />
           {chat.actualModel ? `Подтверждено ${chat.driver === 'openai-compat' ? 'API' : 'CLI'} · ${chat.actualModel}`
@@ -1051,7 +1057,15 @@ function App() {
               }}>{effort}</button>)}
           </div>
         </div>}
-        <div class="model-dialog__groups">
+        {dialog === 'model' && <div class="model-dialog__filters" role="group" aria-label="Движок модели">
+          {[['all', 'Все'], ...availableDrivers].map(([driver, label]) =>
+            <button key={driver} class={`segmented__btn${modelDriver === driver ? ' is-active' : ''}`}
+              aria-pressed={modelDriver === driver} onClick={() => {
+                setModelDriver(driver)
+                if (modelList.current) modelList.current.scrollTop = 0
+              }}>{label}</button>)}
+        </div>}
+        <div class="model-dialog__groups" ref={modelList}>
           {dialog === 'new' ? <form class="stage1-form" onSubmit={event => {
             event.preventDefault()
             void api.create(title, newProfile).then(created => {
@@ -1069,16 +1083,17 @@ function App() {
           </form> : <>
             <label class="carry-context"><input type="checkbox" checked={carryContext}
               onChange={event => setCarryContext(event.currentTarget.checked)} />Перенести подтверждённый текст в новый сеанс</label>
-            {Object.entries(drivers).map(([driver, label]) => {
+            {availableDrivers.filter(([driver]) => modelDriver === 'all' || driver === modelDriver).map(([driver, label]) => {
               const accounts = profiles.filter(profile => profile.driver === driver)
-              return accounts.length > 0 && <section key={driver} class="driver-group">
-                <h3 class="field-label">{label}</h3>
+              return <section key={driver} class="driver-group">
+                {modelDriver === 'all' && <h3 class="field-label">{label}</h3>}
                 {accounts.map(profile => <div key={profile.id} class="profile-group">
-                  <div class="profile-group__name">{profile.label}
-                    {profile.account && ` · ${[profile.account.type, profile.account.plan].filter(Boolean).join(' · ')}`}</div>
-                  {(driver === 'agy' || driver === 'codex' || profile.account?.quota?.length) &&
-                    <AccountQuotas account={profile.account} />}
-                  {profile.models.map(model => {
+                  <div class="profile-group__header">
+                    <div class="profile-group__name">{[profile.label, profile.account?.type, profile.account?.plan]
+                      .filter(Boolean).join(' · ')}</div>
+                    <AccountQuotas account={profile.account} />
+                  </div>
+                  <div class="profile-group__models">{profile.models.map(model => {
                     const chosen = profile.id === chat?.profileId && model.id === chat.model
                     return <button key={model.id ?? ''} class={`account-card${chosen ? ' is-selected' : ''}`}
                       aria-pressed={chosen} disabled={!chat?.owner} onClick={() => {
@@ -1087,10 +1102,8 @@ function App() {
                         }).catch(report)
                       }}>
                       <span class="account-card__model">{model.id ?? 'Модель по умолчанию'}</span>
-                      <span class="account-card__quota-text">{[model.capabilities.images && 'Изображения',
-                        model.capabilities.contextUsage && 'Телеметрия контекста'].filter(Boolean).join(' · ')}</span>
                     </button>
-                  })}
+                  })}</div>
                 </div>)}
               </section>
             })}

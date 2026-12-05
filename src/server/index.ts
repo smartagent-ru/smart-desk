@@ -523,7 +523,13 @@ export async function createServer(config: Config, driver?: Driver) {
       for (const source of config.sources) {
         if (closing) break
         try {
-          const result = await importJsonl(db, source, hub, files)
+          const readers = new Set([source.owner])
+          for (const [user, grants] of Object.entries(config.acl)) {
+            if (grants.includes(source.chatId)) readers.add(user)
+          }
+          const result = await importJsonl(db, source, hub, files, {
+            profile: config.profiles[source.profileId], readers: [...readers]
+          })
           if (result.skipped) console.info('Skipped unsupported or malformed legacy rows:', result.skipped)
         } catch (error) {
           console.error('Legacy import failed:', (error as NodeJS.ErrnoException).code ?? 'invalid source')

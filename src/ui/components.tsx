@@ -24,9 +24,42 @@ export function Icon({ name, size = 18 }: { name: keyof typeof paths; size?: num
 }
 
 const clock = new Intl.DateTimeFormat('ru', { hour: '2-digit', minute: '2-digit' })
-const day = new Intl.DateTimeFormat('ru', { dateStyle: 'long' })
+const weekdays = ['вс', 'пн', 'вт', 'ср', 'чт', 'пт', 'сб']
+const longDay = new Intl.DateTimeFormat('ru', { weekday: 'long', day: 'numeric', month: 'long' })
+const fullDay = new Intl.DateTimeFormat('ru', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' })
+const numericDay = new Intl.DateTimeFormat('ru', { day: '2-digit', month: '2-digit' })
+const numericDate = new Intl.DateTimeFormat('ru', { day: '2-digit', month: '2-digit', year: 'numeric' })
 export const time = (at: number) => clock.format(at)
-export const date = (at: number) => day.format(at)
+
+function relativeDay(value: Date, now: Date) {
+  const sameDay = (other: Date) => value.getFullYear() === other.getFullYear() &&
+    value.getMonth() === other.getMonth() && value.getDate() === other.getDate()
+  if (sameDay(now)) return 'сегодня'
+  const yesterday = new Date(now.getTime())
+  yesterday.setDate(yesterday.getDate() - 1)
+  if (sameDay(yesterday)) return 'вчера'
+}
+
+export function date(at: number, now = new Date()) {
+  const value = new Date(at)
+  const relative = relativeDay(value, now)
+  if (relative) return `${relative[0].toUpperCase()}${relative.slice(1)} · ${longDay.format(value)}`
+  return fullDay.format(value)
+}
+
+export function messageTime(at: number, now = new Date()) {
+  const value = new Date(at)
+  const formatter = value.getFullYear() === now.getFullYear() ? numericDay : numericDate
+  const day = relativeDay(value, now) ?? `${weekdays[value.getDay()]} ${formatter.format(value)}`
+  return `${day}, ${time(at)}`
+}
+
+export function chatTime(at: number, now = new Date()) {
+  const value = new Date(at)
+  const relative = relativeDay(value, now)
+  if (relative === 'сегодня') return time(at)
+  return relative ?? `${weekdays[value.getDay()]} ${numericDay.format(value)}`
+}
 export const duration = (ms: number) => {
   const seconds = Math.max(0, Math.floor(ms / 1000))
   return [Math.floor(seconds / 60), seconds % 60].map(value => String(value).padStart(2, '0')).join(':')
@@ -135,7 +168,7 @@ export function Message({ entry, jump, reply, retry, showImage, copy, copyLink, 
   return <article id={`msg-${entry.id}`} data-msg-id={entry.id} tabIndex={-1}
       class={`msg msg--${entry.role === 'user' ? 'user' : 'assistant'}`}>
     <div class="msg__meta-top"><span class="msg__author">{entry.role === 'user' ? 'Пользователь' : 'Агент'}</span>
-      <time dateTime={new Date(entry.createdAt).toISOString()}>{time(entry.createdAt)}</time></div>
+      <time dateTime={new Date(entry.createdAt).toISOString()}>{messageTime(entry.createdAt)}</time></div>
     <div class="msg__bubble">
       {entry.quote && <button class="msg-quote" onClick={() => jump(entry.quote!.messageId)} title="Перейти к оригиналу">
         <span class="msg-quote__bar" aria-hidden="true" /><span class="msg-quote__content">

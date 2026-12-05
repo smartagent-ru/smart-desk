@@ -4,8 +4,8 @@ import type { Account, BulkResult, ChatSummary, Folder, QueueView, ScheduledMess
 import { api, type Profile } from './api'
 import { Icon } from './components'
 
-export function Modal({ title, close, children, full = false, sheet = false }: {
-  title: string; close: () => void; children: ComponentChildren; full?: boolean; sheet?: boolean
+export function Modal({ title, close, children, full = false, sheet = false, className = '' }: {
+  title: string; close: () => void; children: ComponentChildren; full?: boolean; sheet?: boolean; className?: string
 }) {
   const box = useRef<HTMLDialogElement>(null)
   useEffect(() => {
@@ -13,7 +13,7 @@ export function Modal({ title, close, children, full = false, sheet = false }: {
     dialog.showModal()
     return () => { dialog.close() }
   }, [])
-  return <dialog ref={box} class={`wave-dialog${full ? ' wave-dialog--full' : ''}${sheet ? ' wave-dialog--sheet' : ''}`} aria-label={title}
+  return <dialog ref={box} class={`wave-dialog${full ? ' wave-dialog--full' : ''}${sheet ? ' wave-dialog--sheet' : ''} ${className}`} aria-label={title}
     onCancel={event => { event.preventDefault(); close() }}>
     <div class="wave-dialog__header"><h2>{title}</h2>
       <button class="icon-btn" aria-label="Закрыть" title="Закрыть" onClick={close}><Icon name="close" /></button>
@@ -193,16 +193,19 @@ export function BulkModels({ chats, profiles, close, done, report }: {
     ({ profile, model, key: JSON.stringify([profile.id, model.id]) })))
   const [key, setKey] = useState('')
   const [effort, setEffort] = useState('')
-  const [selected, setSelected] = useState(() => new Set(candidates.filter(chat => !chat.pinned && !chat.routerLocked).map(chat => chat.id)))
+  const [selection, setSelection] = useState(() => new Set(candidates.filter(chat => !chat.pinned && !chat.routerLocked).map(chat => chat.id)))
   const [busy, setBusy] = useState(false)
+  const selectable = candidates.filter(chat => !chat.routerLocked)
+  const selectedIds = new Set(selectable.filter(chat => selection.has(chat.id)).map(chat => chat.id))
+  const allSelected = selectedIds.size === selectable.length
   const choice = choices.find(item => item.key === key)
   return <Modal title="Массовая смена модели" close={close} sheet>
     <form class="wave-dialog__body" onSubmit={event => {
       event.preventDefault()
-      if (!choice || !selected.size) return
+      if (!choice || !selectedIds.size) return
       setBusy(true)
       void api.bulkModels({ profileId: choice.profile.id, model: choice.model.id, effort: effort || undefined,
-        chatIds: [...selected] }).then(done).catch(report).finally(() => setBusy(false))
+        chatIds: [...selectedIds] }).then(done).catch(report).finally(() => setBusy(false))
     }}>
       <label class="wave-field">Профиль и модель
         <select required value={key} onChange={event => { setKey(event.currentTarget.value); setEffort('') }}>
@@ -218,36 +221,44 @@ export function BulkModels({ chats, profiles, close, done, report }: {
           {choice.model.capabilities.efforts.map(level => <option key={level}>{level}</option>)}
         </select>
       </label>}
-      <fieldset class="bulk-chats"><legend>Чаты ({selected.size})</legend>
+      <fieldset class="bulk-chats"><legend>Чаты ({selectedIds.size})</legend>
+        <button type="button" class="text-btn bulk-select" disabled={busy || !selectable.length}
+          onClick={() => setSelection(new Set(allSelected ? [] : selectable.map(chat => chat.id)))}>
+          {allSelected && selectable.length > 0 ? 'Снять все' : 'Выбрать все'}
+        </button>
         {candidates.map(chat => <label key={chat.id} class="bulk-chat">
-          <input type="checkbox" checked={selected.has(chat.id)} disabled={chat.routerLocked || busy}
+          <input type="checkbox" checked={selectedIds.has(chat.id)} disabled={chat.routerLocked || busy}
             onChange={event => {
-              const next = new Set(selected)
-              if (event.currentTarget.checked) next.add(chat.id)
-              else next.delete(chat.id)
-              setSelected(next)
+              const { checked } = event.currentTarget
+              setSelection(current => {
+                const next = new Set(current)
+                if (checked) next.add(chat.id)
+                else next.delete(chat.id)
+                return next
+              })
             }} />
           <span>{chat.title}</span>
           {chat.routerLocked && <span class="route-label"><Icon name="lock" /> Маршрут закреплён</span>}
         </label>)}
       </fieldset>
-      <button class="btn-primary" disabled={!choice || !selected.size || busy}>Применить к выбранным чатам</button>
+      <button class="btn-primary" disabled={!choice || !selectedIds.size || busy}>Применить к выбранным чатам</button>
     </form>
   </Modal>
 }
 
 export function AccountQuotas({ account }: { account: Account | null }) {
-  return <div class="quota-panel">
-    {([[300, '5 часов'], [10_080, 'Неделя']] as const).map(([minutes, label]) => {
-      const quota = account?.quota?.find(value => value.windowMinutes === minutes)
-      return <div class="quota" key={minutes}><span>{label} · {quota
-        ? `${Math.round(quota.usedPercent)}% израсходовано` : 'Нет данных'}</span>
-        {quota && <progress aria-label={`Расход квоты за период «${label}»`} value={quota.usedPercent} max={100} />}
-      </div>
+  if (!account?.quota?.length) return null
+  const updated = account.quotaAt && new Date(account.quotaAt).toLocaleString('ru', {
+    timeZone: 'Europe/Moscow', dateStyle: 'short', timeStyle: 'short'
+  })
+  return <div class="account-quotas">
+    {account.quota.map(({ windowMinutes, usedPercent }, index) => {
+      const label = windowMinutes === 300 ? '5 часов' : windowMinutes === 10_080 ? 'Неделя'
+        : windowMinutes ? `${windowMinutes} мин` : 'Квота'
+      return <span key={index} class="account-quotas__badge" title={updated ? `Обновлено ${updated} МСК` : undefined}>
+        {`${label} · ${Math.round(usedPercent)}% израсходовано`}
+      </span>
     })}
-    {account?.quotaAt && <small>Квота обновлена · {new Date(account.quotaAt).toLocaleString('ru', {
-      timeZone: 'Europe/Moscow', dateStyle: 'short', timeStyle: 'short'
-    })} МСК</small>}
   </div>
 }
 
