@@ -109,7 +109,7 @@ export function ChatControls({ anchor, chat, folders, close, changed, copy, copy
         </button>
         {chat.bridgeAvailable && <button disabled={busy} aria-pressed={chat.bridgeEnabled}
           onClick={() => change(() => api.bridge(chat.id, !chat.bridgeEnabled))}>
-          <span aria-hidden="true">⇄</span>Мост со старым Пультом ({chat.bridgeEnabled ? 'вкл' : 'выкл'})
+          <span aria-hidden="true">⇄</span>Синхронизация со старым Пультом ({chat.bridgeEnabled ? 'вкл' : 'выкл'})
         </button>}
         <button disabled={busy} aria-pressed={chat.routerLocked} onClick={() => change(() =>
           api.updateChat(chat.id, { routerLocked: !chat.routerLocked }), () => {})}>

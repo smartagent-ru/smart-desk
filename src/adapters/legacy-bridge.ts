@@ -1,12 +1,32 @@
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import type { ImportSource } from '../core/config.js'
-import type { LiveStatus } from '../shared/protocol.js'
+import type { DelegateItem, LiveStatus } from '../shared/protocol.js'
 import type { Db } from '../storage/db.js'
 
 const exec = promisify(execFile)
 const readCount = (value: unknown) =>
   typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : undefined
+
+function readDelegateItems(rows: unknown): DelegateItem[] | undefined {
+  if (!Array.isArray(rows)) return
+  const items = new Map<string, DelegateItem>()
+  for (const row of rows) {
+    if (!row || typeof row !== 'object') continue
+    const { id, title, status, summary, kind, engine, logPath } = row
+    const startedAt = readCount(row.startedAt)
+    if (typeof id !== 'string' || !id || typeof title !== 'string' ||
+      (status !== 'running' && status !== 'completed' && status !== 'failed')) continue
+    items.set(id, { id, title, status,
+      ...(typeof summary === 'string' && { summary }),
+      ...(typeof kind === 'string' && { kind }),
+      ...(typeof engine === 'string' && { engine }),
+      ...(startedAt && { startedAt }),
+      ...(typeof logPath === 'string' && { logPath })
+    })
+  }
+  return [...items.values()]
+}
 
 export async function readLegacyStatuses([command, ...args]: string[], signal: AbortSignal) {
   const { stdout } = await exec(command, args, { timeout: 4000, signal, shell: false })
@@ -17,7 +37,8 @@ export async function readLegacyStatuses([command, ...args]: string[], signal: A
     if (!value || typeof value !== 'object') continue
     const { state, label, action, startedAt, ...counts } = value as Record<string, unknown>
     if ((state !== 'running' && state !== 'delegate' && state !== 'idle' && state !== 'stopped') || typeof label !== 'string') continue
-    const delegates = readCount(counts.delegates)
+    const delegateItems = readDelegateItems(counts.delegateItems)
+    const delegates = delegateItems?.filter(item => item.status === 'running').length ?? readCount(counts.delegates)
     const stepCount = readCount(counts.stepCount)
     const activeToolCount = readCount(counts.activeToolCount)
     statuses.set(id, {
@@ -27,7 +48,8 @@ export async function readLegacyStatuses([command, ...args]: string[], signal: A
       ...(typeof startedAt === 'number' && Number.isSafeInteger(startedAt) && startedAt > 0 && { startedAt }),
       ...(stepCount !== undefined && { stepCount }),
       ...(activeToolCount !== undefined && { activeToolCount }),
-      ...(state === 'delegate' ? { delegates: Math.max(1, delegates ?? 0) } : delegates !== undefined && { delegates })
+      ...(delegateItems && { delegateItems }),
+      ...(state === 'delegate' && !delegateItems ? { delegates: Math.max(1, delegates ?? 0) } : delegates !== undefined && { delegates })
     })
   }
   return statuses

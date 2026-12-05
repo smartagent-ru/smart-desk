@@ -13,11 +13,14 @@ test('release RSS and responsive real REST/WS UI', { timeout: 90_000 }, async t 
   const quotaFile = join(directory, 'quotas.json')
   const note = join(directory, 'notes.md')
   const noteUrl = '/api/files?' + new URLSearchParams({ path: note })
+  const delegateLog = join(directory, 'worker.out')
+  const delegateLogUrl = '/api/files?' + new URLSearchParams({ path: delegateLog })
   const bridgeTranscript = join(directory, 'bridge.jsonl')
   const bridgeScript = join(directory, 'bridge.mjs')
   const bridgeStatus = join(directory, 'bridge-status.json')
   await writeFile(bridgeStatus, '{}')
   await writeFile(note, 'Synthetic preview')
+  await writeFile(delegateLog, 'Synthetic worker log')
   await writeFile(bridgeTranscript, JSON.stringify({ id: 'legacy-seed', role: 'assistant', text: 'История моста', createdAt: 1 }) + '\n')
   await writeFile(bridgeScript, `
 import { appendFile } from 'node:fs/promises'
@@ -611,7 +614,10 @@ bridge_send_command = ${JSON.stringify([process.execPath, bridgeScript, bridgeTr
           await jump.click()
           await markRead.waitFor({ state: 'hidden' })
 
-          await page.getByRole('button', { name: 'Управление папками' }).click()
+          assert.equal(await page.locator('#chat-sidebar .folder-bar').count(), 0)
+          assert.equal(await page.getByText('+ Папка', { exact: true }).count(), 0)
+          await page.getByRole('button', { name: 'Меню', exact: true }).click()
+          await page.getByRole('button', { name: 'Новая папка' }).click()
           const folders = page.getByRole('dialog', { name: 'Папки чатов' })
           await folders.getByRole('textbox', { name: 'Название папки' }).fill('Синтетическая папка')
           await folders.getByRole('button', { name: 'Создать папку' }).click()
@@ -791,7 +797,10 @@ bridge_send_command = ${JSON.stringify([process.execPath, bridgeScript, bridgeTr
       await card.locator('.pulse-dot[title="Думает…"]').waitFor()
       await header.locator('.bridge-badge + .live-badge[title="Думает…"]').waitFor()
       for (const scope of [card, header]) {
-        await scope.getByRole('img', { name: 'Запущено делегатов: 2' }).waitFor()
+        const badge = scope.locator('.delegate-badge')
+        await badge.waitFor()
+        assert.equal(await badge.innerText(), '⚙ 2')
+        assert.equal(await badge.evaluate(element => getComputedStyle(element).color), 'rgb(15, 118, 110)')
       }
       await progress.getByRole('status').getByText('Думает…').waitFor()
       await bar.waitFor()
@@ -826,13 +835,54 @@ bridge_send_command = ${JSON.stringify([process.execPath, bridgeScript, bridgeTr
       await timer.filter({ hasText: /^01:/ }).waitFor()
 
       await publish({ state: 'delegate', label: 'Делегат: Проверка' })
-      await card.getByRole('img', { name: 'Запущено делегатов: 1' }).waitFor()
-      await header.getByRole('img', { name: 'Запущено делегатов: 1' }).waitFor()
+      await card.getByTitle('В работе делегатов/скриптов: 1').waitFor()
+      const badge = header.getByRole('button', { name: 'В работе делегатов/скриптов: 1' })
+      await badge.waitFor()
       await progress.waitFor({ state: 'hidden' })
       assert.equal(await card.locator('.pulse-dot').count(), 0)
       assert.equal(await header.locator('.live-badge').count(), 0)
       assert.deepEqual(await apiStatus(), { state: 'idle', label: 'Делегат: Проверка', delegates: 1 })
+
+      const worker = { id: 'outside', title: 'Проверка фонового воркера', summary: 'Сверяет тестовые данные.',
+        engine: 'codex', startedAt, status: 'running', logPath: delegateLog }
+      const script = { id: 'script', title: 'Сборка отчёта', kind: 'script', status: 'completed' }
+      const external = { state: 'idle', label: 'Ожидает', delegates: 1, delegateItems: [worker, script] }
+      await badge.click()
+      await page.getByRole('tab', { name: 'Делегаты', selected: true }).waitFor()
+      await publish(external)
+      const panel = page.getByRole('complementary', { name: 'Детали чата' })
+      const workerCard = panel.locator('.delegate-card').filter({ hasText: worker.title })
+      await workerCard.getByText(worker.summary).waitFor()
+      await workerCard.getByText('Codex', { exact: true }).waitFor()
+      await panel.getByText('Скрипт', { exact: true }).waitFor()
+      await workerCard.getByText(/^Запущен в \d\d:\d\d$/).waitFor()
+      const workerTimer = workerCard.locator('.delegate-card__timer')
+      const initialTime = await workerTimer.innerText()
+      await workerTimer.filter({ hasNotText: initialTime }).waitFor()
+      const logLink = workerCard.getByRole('link', { name: 'Лог', exact: true })
+      assert.equal(await logLink.getAttribute('href'), delegateLogUrl)
+      assert.equal(await logLink.getAttribute('target'), '_blank')
+      assert.equal(await workerCard.getByRole('link', { name: 'Скачать лог' }).getAttribute('href'), delegateLogUrl + '&download=1')
+      const logResponse = await proxyFetch(address + delegateLogUrl)
+      assert.equal(await logResponse.text(), 'Synthetic worker log')
+      assert.match(logResponse.headers.get('content-type'), /^text\/plain/)
+      const readDelegates = async () => (await proxyFetch(address + '/api/chats/smoke-bridge/delegates')).json()
+      assert.deepEqual(await readDelegates(), [worker, script])
+      assert.deepEqual(await apiStatus(), external)
+      for (const [width, height] of [[390, 844], [800, 860], [1440, 900]]) {
+        await page.setViewportSize({ width, height })
+        assert.ok(await panel.evaluate(element => element.scrollWidth <= element.clientWidth &&
+          document.documentElement.scrollWidth <= innerWidth))
+      }
+      await page.emulateMedia({ colorScheme: 'dark' })
+      assert.equal(await badge.locator('.delegate-badge').evaluate(element => getComputedStyle(element).color), 'rgb(45, 212, 191)')
+      await publish({ ...external, delegateItems: [worker, { ...worker, summary: 'Формирует отчёт.' }] })
+      await workerCard.getByText('Формирует отчёт.').waitFor()
+      assert.equal((await readDelegates()).length, 1)
+      assert.equal(await workerCard.count(), 1)
       await writeFile(bridgeStatus, '{}')
+      await workerCard.waitFor({ state: 'hidden' })
+      await panel.getByRole('button', { name: 'Закрыть панель деталей' }).click()
       await card.waitFor({ state: 'hidden' })
       await page.getByRole('tab', { name: 'Все' }).click()
       await card.getByRole('img', { name: 'Остановился' }).waitFor()
@@ -868,7 +918,24 @@ bridge_send_command = ${JSON.stringify([process.execPath, bridgeScript, bridgeTr
       await feed.getByText('Ответ через мост', { exact: true }).waitFor()
       assert.equal(await bubble.count(), 1)
       assert.equal(await bubble.locator('xpath=ancestor::article').getAttribute('data-msg-id'), messageId)
+      assert.equal(await page.getByText('Доставлено через мост', { exact: true }).count(), 0)
       assert.equal(await page.getByText(/Служба «node»/).count(), 0)
+      await page.getByText('Восстанавливаем соединение').waitFor({ state: 'hidden' })
+      await page.getByRole('button', { name: 'Управление чатом', exact: true }).click()
+      await page.getByRole('button', { name: 'Синхронизация со старым Пультом (вкл)' }).waitFor()
+      await page.keyboard.press('Escape')
+      await page.evaluate(() => {
+        window.deliveryToastSeen = false
+        new MutationObserver(() => {
+          window.deliveryToastSeen ||= document.querySelector('.toast')?.textContent === 'Доставлено через мост'
+        }).observe(document.body, { childList: true, subtree: true })
+      })
+      const onlineText = 'Обычная отправка в режиме синхронизации'
+      await page.getByRole('textbox', { name: 'Текст сообщения' }).fill(onlineText)
+      await page.getByRole('button', { name: 'Отправить сообщение' }).click()
+      const onlineMessage = feed.locator('.msg--user').filter({ hasText: onlineText })
+      await onlineMessage.locator('.receipt--received, .receipt--delivered').waitFor()
+      assert.equal(await page.evaluate(() => window.deliveryToastSeen), false)
     } finally { await page.close() }
   })
   await t.test('history pill counts unloaded messages and jumps to the latest page in dark mode', async () => {

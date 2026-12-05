@@ -1,8 +1,8 @@
 import { Fragment, render, type JSX } from 'preact'
 import { useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks'
-import type { Approval, AttachmentInfo, ChatSummary, Delegate, Draft, Folder, Goal, HistoryMessage, HistoryPage, JumpMode, LiveEvent, ProcessState, Progress, QueueView, Receipt, ScheduledMessage, Usage, UserProfile } from '../shared/protocol'
+import type { Approval, AttachmentInfo, ChatSummary, DelegateRun, Draft, Folder, Goal, HistoryMessage, HistoryPage, JumpMode, LiveEvent, ProcessState, Progress, QueueView, Receipt, ScheduledMessage, Usage, UserProfile } from '../shared/protocol'
 import { api, ApiError, imageUrl, type Profile } from './api'
-import { chatTime, date, duration, fileLabel, Icon, isImageId, Message, ProgressBar, time } from './components'
+import { chatTime, date, duration, fileLabel, fileUrl, Icon, isImageId, Message, ProgressBar, time } from './components'
 import { Drafts, emptyDraft } from './drafts'
 import { AccountQuotas, AnchoredPopover, BulkModels, ChatControls, FolderControls, Modal, ScheduleControls, WaitingQueue } from './wave-controls'
 import { Login, roleLabels, UserManager } from './accounts'
@@ -35,10 +35,51 @@ function statusLabel(chat: ChatSummary) {
 const isRunning = (chat: ChatSummary) => Boolean(chat.progress) || chat.liveStatus?.state === 'running'
 const liveAction = (chat: ChatSummary) => chat.progress?.action || chat.liveStatus?.action || chat.liveStatus?.label || 'Думает…'
 
-function DelegateBadge({ count }: { count: number }) {
+function DelegateBadge({ count, open, expanded }: { count: number; open?: (button: HTMLButtonElement) => void; expanded?: boolean }) {
   if (!count) return null
-  const label = `Запущено делегатов: ${count}`
-  return <span class="delegate-badge" role="img" aria-label={label} title={label}>{count}</span>
+  const label = `В работе делегатов/скриптов: ${count}`
+  return open
+    ? <button class="delegate-badge-trigger" type="button" aria-label={label} aria-expanded={expanded}
+      title={label} onClick={event => open(event.currentTarget)}><span class="delegate-badge">⚙ {count}</span></button>
+    : <span class="delegate-badge" title={label}>⚙ {count}</span>
+}
+
+function DelegateCard({ run, driver, now, jump }: {
+  run: DelegateRun; driver: string; now: number; jump: (messageId: string) => void
+}) {
+  const running = run.status === 'running'
+  const failed = run.status === 'failed'
+  const status = running ? 'В работе' : failed ? 'Ошибка' : 'Завершён'
+  const engine = run.engine ?? ('detail' in run ? driver : undefined)
+  const kind = run.kind === 'script' ? 'Скрипт' : run.kind ?? 'Делегат'
+  const type = engine ? drivers[engine] ?? (engine === 'deepinfra' ? 'DeepInfra' : engine) : kind
+  const summary = (run.summary || run.detail)?.replace(/\s+/g, ' ').trim()
+  const description = summary && summary.length > 220 ? summary.slice(0, 219).trimEnd() + '…' : summary
+  const log = run.logPath && fileUrl(run.logPath)
+  const messageId = run.messageId
+  return <article class="detail-card delegate-card">
+    <div class="delegate-card__heading">
+      {running ? <span class="pulse-dot" role="img" aria-label={status} title={status} />
+        : <span class={failed ? 'delegate-card__failed' : 'delegate-card__done'} role="img" aria-label={status} title={status}>{failed ? '⚠' : '✓'}</span>}
+      <strong>{run.title}</strong>
+      <span class="delegate-badge">{type}</span>
+    </div>
+    {description && <p class="delegate-card__summary">{description}</p>}
+    <div class="delegate-card__meta">
+      {run.startedAt !== undefined && <>
+        <span>Запущен в {time(run.startedAt)}</span>
+        {(running || run.finishedAt != null) && <span class="delegate-card__timer" aria-label="Длительность работы">
+          {duration((run.finishedAt ?? now) - run.startedAt)}</span>}
+      </>}
+      {log && <>
+        <a href={log} target="_blank" rel="noopener noreferrer">Лог</a>
+        <a href={log + '&download=1'} download aria-label="Скачать лог" title="Скачать лог">⬇</a>
+      </>}
+    </div>
+    {run.detail && run.detail.replace(/\s+/g, ' ').trim() !== description &&
+      <details class="delegate-card__result"><summary>Результат</summary>{run.detail}</details>}
+    {messageId && <button class="text-btn" onClick={() => jump(messageId)}>Открыть ход</button>}
+  </article>
 }
 
 function merge(first: HistoryMessage[], second: HistoryMessage[]) {
@@ -115,7 +156,7 @@ function Workspace({ account, signOut, refreshAccount }: {
   const [notice, setNotice] = useState('')
   const [goal, setGoal] = useState<Goal | null>(null)
   const [goalText, setGoalText] = useState('')
-  const [delegates, setDelegates] = useState<Delegate[]>([])
+  const [delegates, setDelegates] = useState<DelegateRun[]>([])
   const [delta, setDelta] = useState('')
   const [now, setNow] = useState(Date.now)
   const [sending, setSending] = useState(false)
@@ -128,6 +169,8 @@ function Workspace({ account, signOut, refreshAccount }: {
   const input = useRef<HTMLTextAreaElement>(null)
   const picker = useRef<HTMLInputElement>(null)
   const panelTrigger = useRef<HTMLButtonElement>(null)
+  const panelOpener = useRef<HTMLButtonElement>()
+  const delegateRequest = useRef(0)
   const chatsTrigger = useRef<HTMLButtonElement>(null)
   const touch = useRef<{ x: number; y: number }>()
   const noticeTimer = useRef<number>()
@@ -297,11 +340,15 @@ function Workspace({ account, signOut, refreshAccount }: {
     else sessionStorage.removeItem(chatStorageKey)
   }
   async function details(chatId: string) {
-    const [activeGoal, runs] = await Promise.all([api.goal(chatId), api.delegates(chatId)])
+    const activeGoal = await api.goal(chatId)
     if (selected.current !== chatId) return
     setGoal(activeGoal)
     setGoalText(activeGoal?.text ?? '')
-    setDelegates(runs)
+  }
+  async function refreshDelegates(chatId: string) {
+    const request = ++delegateRequest.current
+    const runs = await api.delegates(chatId)
+    if (selected.current === chatId && request === delegateRequest.current) setDelegates(runs)
   }
   async function loadLatest(chatId: string, signal?: AbortSignal, preserve = false, opening = false) {
     const tail = preserve && pageRef.current.nextCursor
@@ -391,11 +438,16 @@ function Workspace({ account, signOut, refreshAccount }: {
     return () => controller.abort()
   }, [id])
   useEffect(() => {
-    if (!running) return
+    if (!id || panel !== 'delegates') return
+    void refreshDelegates(id).catch(report)
+  }, [id, panel])
+  const ticking = running || (panel === 'delegates' && delegates.some(run => run.status === 'running'))
+  useEffect(() => {
+    if (!ticking) return
     setNow(Date.now())
-    const timer = window.setInterval(() => setNow(Date.now()), 500)
+    const timer = window.setInterval(() => setNow(Date.now()), 1000)
     return () => clearInterval(timer)
-  }, [id, running])
+  }, [id, ticking])
   useEffect(() => {
     const box = input.current
     if (box) {
@@ -472,10 +524,7 @@ function Workspace({ account, signOut, refreshAccount }: {
     } else if (frame.type === 'receipt' && active) {
       const receipt = frame.payload as Receipt
       void refreshQueue(frame.chatId).catch(report)
-      if (receipt.bridged) {
-        if (receipt.status === 'delivered') toast('Доставлено через мост')
-        if (receipt.status === 'uncertain') setBridgeFailure(receipt)
-      }
+      if (receipt.bridged && receipt.status === 'uncertain') setBridgeFailure(receipt)
       usePage({ ...pageRef.current, messages: pageRef.current.messages.map(message =>
         message.id === receipt.messageId ? { ...message, receipt } : message) })
     } else if (frame.type === 'draft') book.receive(frame.chatId, frame.payload as Draft)
@@ -485,7 +534,7 @@ function Workspace({ account, signOut, refreshAccount }: {
       if (active) { setGoal(value); setGoalText(value?.text ?? '') }
     } else if (frame.type === 'delegate') {
       scheduleList()
-      if (active) void api.delegates(frame.chatId).then(runs => { if (selected.current === frame.chatId) setDelegates(runs) }).catch(report)
+      if (active) void refreshDelegates(frame.chatId).catch(report)
     } else if (frame.type === 'chat' || frame.type === 'chat_deleted' || frame.type === 'history') {
       scheduleList()
       if (active && frame.type === 'history') void loadLatest(frame.chatId, undefined, true).catch(report)
@@ -514,7 +563,8 @@ function Workspace({ account, signOut, refreshAccount }: {
           setDelta('')
           void refreshList().then(() => {
             if (selected.current) return Promise.all([
-              loadLatest(selected.current, undefined, true), refreshQueue(selected.current), refreshScheduled(selected.current)
+              loadLatest(selected.current, undefined, true), refreshQueue(selected.current), refreshScheduled(selected.current),
+              refreshDelegates(selected.current)
             ])
           }).catch(report)
         } else if (!['connected', 'cursor'].includes(frame.type)) event(frame)
@@ -623,7 +673,16 @@ function Workspace({ account, signOut, refreshAccount }: {
     setSidebarWidth(value)
     localStorage.setItem('cockpit.sidebarWidth', String(value))
   }
-  function closePanel() { setPanel(null); panelTrigger.current?.focus() }
+  function openDelegates(button: HTMLButtonElement) {
+    panelOpener.current = button
+    setPanel('delegates')
+  }
+  function closePanel() {
+    setPanel(null)
+    const opener = panelOpener.current?.isConnected ? panelOpener.current : panelTrigger.current
+    opener?.focus()
+    panelOpener.current = undefined
+  }
   function closeDrawer() { setDrawer(false); chatsTrigger.current?.focus() }
 
   async function upload(files: File[]) {
@@ -806,7 +865,6 @@ function Workspace({ account, signOut, refreshAccount }: {
     orderedIds.splice(index + Number(after), 0, source)
     void api.reorderChats(folder, orderedIds).then(refreshList).catch(report)
   }
-  const activeDelegates = delegates.filter(run => run.status === 'running').length
   const actions = {
     jump: (messageId: string) => { void jump(messageId).catch(report) },
     retry: canWrite ? (receipt: Receipt) => { void retry(receipt).catch(report) } : undefined,
@@ -857,6 +915,11 @@ function Workspace({ account, signOut, refreshAccount }: {
               <div class="sidebar-account__identity"><strong title={account.displayName}>{account.displayName}</strong>
                 <span class="account-role">{roleLabels[account.role]}</span></div>
               <div class="chat-actions-list">
+                {canWrite && <button onClick={() => {
+                  closeSidebarMenu()
+                  setWaveDialog('folders')
+                  void refreshFolders().catch(report)
+                }}>Новая папка</button>}
                 {account.isAdmin && <button onClick={() => { closeSidebarMenu(); setUserManager(true) }}>Пользователи</button>}
                 {canWrite && <button onClick={() => {
                   closeSidebarMenu()
@@ -881,10 +944,6 @@ function Workspace({ account, signOut, refreshAccount }: {
               class={`filter-pill${value === filter ? ' is-active' : ''}`} onClick={() => setFilter(value)}>{name}</button>)}
           </div>
         </div>
-        {canWrite && <div class="folder-bar">
-          <button class="text-btn" aria-label="Управление папками" title="Управление папками"
-            onClick={() => { setWaveDialog('folders'); void refreshFolders().catch(report) }}>+ Папка</button>
-        </div>}
         <div class="chat-list" onDragLeave={event => {
           if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setDropTarget(undefined)
         }}>
@@ -978,7 +1037,7 @@ function Workspace({ account, signOut, refreshAccount }: {
             {chat && running && <span class="live-badge" title={liveAction(chat)}>
               <span class="pulse-dot" aria-hidden="true" /><span class="live-badge__label">Работает</span>
             </span>}
-            <DelegateBadge count={chat?.liveStatus?.delegates ?? 0} />
+            <DelegateBadge count={chat?.liveStatus?.delegates ?? 0} open={openDelegates} expanded={panel === 'delegates'} />
             {chat?.activeGoal && <button class="goal-chip" onClick={() => setPanel('goal')}>Цель активна</button>}
           </div>
           {chat && (page.messages.length > 0 || chat.question_count > 0 || unreadCount > 0) && <div class="chat-header__navigation">
@@ -1014,9 +1073,7 @@ function Workspace({ account, signOut, refreshAccount }: {
             </button>}
             {chat && <button ref={panelTrigger} class="icon-btn panel-toggle-btn" aria-expanded={Boolean(panel)}
               aria-label="Делегаты и детали чата" title="Делегаты, цель и сеанс"
-              onClick={() => panel ? closePanel() : setPanel('delegates')}><Icon name="panel" />
-              {activeDelegates > 0 && <span class="btn-badge">{activeDelegates}</span>}
-            </button>}
+              onClick={event => panel ? closePanel() : openDelegates(event.currentTarget)}><Icon name="panel" /></button>}
           </div>
         </header>
         {canWrite && bridgeFailure?.sessionId === id && <div class="status-banners">
@@ -1169,12 +1226,9 @@ function Workspace({ account, signOut, refreshAccount }: {
           </div><button class="icon-btn icon-btn--sm" aria-label="Закрыть панель деталей" title="Закрыть (Esc)"
             onClick={closePanel}><Icon name="close" /></button></div>
           <div class="details-panel__body">
-            {panel === 'delegates' && (delegates.length ? delegates.map(run => <details class="detail-card delegate-details" key={run.id}>
-              <summary>{run.status === 'running' ? '▶ В работе' : run.status === 'done' ? '✓ Завершён' : '⚠ Ошибка'} · {run.title}</summary>
-              <p>{duration((run.finishedAt ?? now) - run.startedAt)}</p>
-              {run.detail && <p>{run.detail}</p>}
-              {run.messageId && <button class="text-btn" onClick={() => actions.jump(run.messageId!)}>Открыть ход</button>}
-            </details>) : <div class="detail-card">Делегатов пока нет</div>)}
+            {panel === 'delegates' && (delegates.length
+              ? delegates.map(run => <DelegateCard key={run.id} run={run} driver={chat.driver} now={now} jump={actions.jump} />)
+              : <div class="detail-card">Делегатов пока нет</div>)}
             {panel === 'goal' && !canWrite && <div class="detail-card">{goal?.text ?? 'Цель не задана'}</div>}
             {panel === 'goal' && canWrite && <form class="detail-card stage1-form goal-form" onSubmit={event => {
               event.preventDefault(); void setCurrentGoal(goalText, goal?.status === 'paused' && chat.canPauseGoal ? 'paused' : 'active').catch(report)

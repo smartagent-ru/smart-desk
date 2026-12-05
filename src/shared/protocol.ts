@@ -58,11 +58,17 @@ export type Draft = { text: string; quote: Quote | null; attachments: string[]; 
 export type Goal = { text: string; status: 'active' | 'paused' | 'completed' | 'blocked' | 'usageLimited' | 'budgetLimited'; updatedAt: number }
 export type Delegate = { id: string; title: string; status: 'running' | 'done' | 'failed'; messageId: string | null;
   startedAt: number; finishedAt: number | null; detail: string | null }
+export type DelegateItem = { id: string; title: string; summary?: string; kind?: string; engine?: string;
+  startedAt?: number; status: 'running' | 'completed' | 'failed'; logPath?: string }
+export type DelegateRun = Omit<DelegateItem, 'status'> & {
+  status: DelegateItem['status'] | Delegate['status'];
+  messageId?: string | null; finishedAt?: number | null; detail?: string | null
+}
 export type Progress = { ticket: string; startedAt: number; action: string; stepCount: number; activeToolCount: number }
 export type Usage = { used: number; limit: number | null; updatedAt: number }
 export type ProcessState = 'warm' | 'closing' | 'asleep' | 'starting'
 export type LiveStatus = { state: 'running' | 'idle' | 'stopped'; label: string; action?: string; startedAt?: number
-  stepCount?: number; activeToolCount?: number; delegates?: number }
+  stepCount?: number; activeToolCount?: number; delegates?: number; delegateItems?: DelegateItem[] }
 export type Approval = { requestId: string; action: string }
 export type QuotaWindow = { label?: string; usedPercent: number; remainingPercent?: number; windowMinutes?: number; resetsAt?: string }
 export type Account = { type: string; login?: string; plan?: string; status?: string; updatedAt: number; quotaAt?: number; quota?: QuotaWindow[] }

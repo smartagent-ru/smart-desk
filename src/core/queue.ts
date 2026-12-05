@@ -51,7 +51,7 @@ export class Queue {
     const nativeId = this.bridgeRoute(chat.id)?.nativeId
     const bridgeAvailable = nativeId !== undefined
     const bridgeEnabled = bridgeAvailable && chat.bridge_enabled !== 0
-    return { bridgeAvailable, bridgeEnabled, bridgeNativeId: bridgeEnabled ? nativeId : undefined }
+    return { bridgeAvailable, bridgeEnabled, bridgeNativeId: nativeId }
   }
 
   private get(ticket: string) {

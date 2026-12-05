@@ -71,6 +71,47 @@ ${command}
 `
 const chatPath = '/api/chats/imported-chat'
 
+test('external delegate metadata merges with SQLite runs and links logs for chat readers', async t => {
+  const { directory, clean } = await scratch()
+  t.after(clean)
+  const transcript = join(directory, 'legacy.jsonl')
+  const log = join(directory, 'worker.out')
+  const snapshot = join(directory, 'status.json')
+  const startedAt = Date.now()
+  const shared = { id: 'shared-run', title: 'External name', summary: 'Checks a fixture', status: 'running',
+    engine: 'codex', startedAt, logPath: log }
+  const script = { id: 'script-run', title: 'Background script', kind: 'script', status: 'running', startedAt }
+  await Promise.all([
+    writeFile(transcript, line({ id: 'initial', role: 'assistant', text: 'Fixture', createdAt: 1 })),
+    writeFile(log, 'Synthetic log'),
+    writeFile(snapshot, JSON.stringify({ 'fixture-native': { state: 'idle', label: 'Idle', delegateItems: [shared, script] } }))
+  ])
+  const { app, call, db } = await environment(t, directory, `
+[legacy]
+status_command = ${JSON.stringify([process.execPath, '-e', 'process.stdout.write(require("node:fs").readFileSync(process.argv[1]))', snapshot])}
+${legacySource(transcript, 'bridge_send_command = ["true"]')}
+`)
+  await until(async () => (await call(chatPath + '/delegates')).json().some?.((run: { id: string }) => run.id === script.id))
+  db.prepare('INSERT INTO delegates VALUES (?,?,?,?,?,?,?,?)')
+    .run('imported-chat', shared.id, 'SQLite name', 'done', null, startedAt, startedAt + 1, 'Result')
+  assert.deepEqual((await call(chatPath + '/delegates')).json(), [
+    script, { ...shared, title: 'SQLite name', status: 'done', detail: 'Result', messageId: null, finishedAt: startedAt + 1 }
+  ])
+  assert.equal((await call('/api/chats')).json<ChatSummary[]>()[0].liveStatus?.delegates, 1)
+
+  const member = (await call('/api/users', { username: 'reader', displayName: 'Reader',
+    password: 'synthetic reader passphrase', role: 'member', allowedChats: [] })).json()
+  const read = (url: string) => app.inject({ url, headers: { 'x-cockpit-user': 'reader' } })
+  const logUrl = '/api/files?' + new URLSearchParams({ path: log })
+  assert.equal((await read(chatPath + '/delegates')).statusCode, 404)
+  assert.equal((await read(logUrl)).statusCode, 404)
+  assert.equal((await call('/api/users/' + member.id, { allowedChats: ['imported-chat'] }, 'PATCH')).statusCode, 200)
+  assert.equal((await read(chatPath + '/delegates')).statusCode, 200)
+  const download = await read(logUrl + '&download=1')
+  assert.equal(download.body, 'Synthetic log')
+  assert.match(String(download.headers['content-disposition']), /^attachment;/)
+})
+
 test('bridge dispatch uses literal arguments and imports canonical history with polling disabled', async t => {
   const { directory, clean } = await scratch()
   t.after(clean)

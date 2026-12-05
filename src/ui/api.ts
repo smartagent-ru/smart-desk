@@ -1,4 +1,4 @@
-import type { Account, AttachmentInfo, BulkResult, ChatSummary, Delegate, Draft, Folder, Goal, HistoryMessage, HistoryPage, JumpMode, QueueView, Receipt, ScheduledMessage, NewUser, UserAccount, UserPatch, UserProfile } from '../shared/protocol'
+import type { Account, AttachmentInfo, BulkResult, ChatSummary, DelegateRun, Draft, Folder, Goal, HistoryMessage, HistoryPage, JumpMode, QueueView, Receipt, ScheduledMessage, NewUser, UserAccount, UserPatch, UserProfile } from '../shared/protocol'
 
 export type Profile = { id: string; label: string; model: string | null; effort: string | null; driver: string; account: Account | null
   models: { id: string | null; capabilities: { images: boolean; contextUsage: boolean; efforts: string[] } }[] }
@@ -80,5 +80,5 @@ export const api = {
     request<Goal | null>(chat(id) + '/goal/' + action, 'POST'),
   approval: (id: string, requestId: string, decision: 'allow' | 'deny') =>
     request(chat(id) + '/approval', 'POST', { requestId, decision }),
-  delegates: (id: string) => request<Delegate[]>(chat(id) + '/delegates')
+  delegates: (id: string) => request<DelegateRun[]>(chat(id) + '/delegates')
 }

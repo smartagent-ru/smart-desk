@@ -69,7 +69,7 @@ export const duration = (ms: number) => {
 const escape = (text: string) => text.replace(/[&<>"']/g, char =>
   ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[char] ?? char)
 const plainLink = new RegExp(`https?://[^\\s<>()"'\\x60]+|${absoluteFilePath.source}`, 'gu')
-const fileUrl = (path: string) => '/api/files?' + new URLSearchParams({ path })
+export const fileUrl = (path: string) => '/api/files?' + new URLSearchParams({ path })
 function fileReference(path: string, label: string) {
   const url = escape(fileUrl(path))
   const fullPath = escape(path)
