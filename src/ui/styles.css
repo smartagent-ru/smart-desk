@@ -1736,28 +1736,47 @@ textarea:focus-visible,
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: var(--sp-2);
-  padding: 6px 10px 8px;
+  flex-wrap: nowrap;
+  gap: 4px;
+  padding: 4px 8px 6px;
 }
 
 .composer__toolbar-left,
 .composer__toolbar-right {
   display: flex;
   align-items: center;
-  gap: 6px;
+  flex-wrap: nowrap;
+  gap: 4px;
+  min-width: 0;
+}
+
+.composer__toolbar .icon-btn {
+  width: 30px;
+  height: 30px;
+  min-width: 30px;
+  min-height: 30px;
+}
+
+.composer__toolbar .text-btn {
+  height: 30px;
+  min-height: 30px;
+  padding: 0 7px;
+  font-size: 12px;
+  white-space: nowrap;
 }
 
 .thumb-chats-btn {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  height: 44px;
-  padding: 0 12px;
+  gap: 4px;
+  height: 32px;
+  padding: 0 8px;
   border-radius: var(--r-md);
   background: var(--bg-subtle);
   color: var(--text-primary);
-  font-size: 13px;
+  font-size: 12px;
   font-weight: 600;
+  white-space: nowrap;
   transition: background 0.15s ease;
 }
 
@@ -1770,14 +1789,15 @@ textarea:focus-visible,
 .context-ring-btn {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
-  height: 38px;
-  padding: 0 9px 0 6px;
+  gap: 4px;
+  height: 32px;
+  padding: 0 7px 0 5px;
   border-radius: var(--r-pill);
   background: var(--bg-subtle);
   color: var(--text-secondary);
-  font-size: 12px;
+  font-size: 11.5px;
   font-weight: 600;
+  white-space: nowrap;
   transition: background 0.15s ease, color 0.15s ease;
 }
 
@@ -1810,10 +1830,10 @@ textarea:focus-visible,
 }
 
 .send-btn {
-  width: 40px;
-  height: 40px;
-  min-width: 40px;
-  min-height: 40px;
+  width: 32px;
+  height: 32px;
+  min-width: 32px;
+  min-height: 32px;
   border-radius: var(--r-pill);
   background: var(--accent);
   color: var(--accent-on);
@@ -2542,7 +2562,7 @@ textarea:focus-visible,
   clip-path: inset(0 var(--jump-clip) 0 0);
   transition: clip-path 120ms ease-out;
 }
-.composer__toolbar { flex-wrap: wrap; }
+.composer__toolbar { flex-wrap: nowrap; }
 .composer__toolbar-right { margin-left: auto; }
 .composer-attach { max-height: 22dvh; overflow-y: auto; }
 .wave-urgent {
