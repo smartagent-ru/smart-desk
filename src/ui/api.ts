@@ -1,6 +1,5 @@
-import type { Account, AttachmentInfo, BulkResult, ChatSummary, Delegate, Draft, Folder, Goal, HistoryMessage, JumpMode, QueueView, Receipt, ScheduledMessage, NewUser, UserAccount, UserPatch, UserProfile } from '../shared/protocol'
+import type { Account, AttachmentInfo, BulkResult, ChatSummary, Delegate, Draft, Folder, Goal, HistoryMessage, HistoryPage, JumpMode, QueueView, Receipt, ScheduledMessage, NewUser, UserAccount, UserPatch, UserProfile } from '../shared/protocol'
 
-export type Page = { messages: HistoryMessage[]; cursor: string | null; nextCursor: string | null }
 export type Profile = { id: string; label: string; model: string | null; effort: string | null; driver: string; account: Account | null
   models: { id: string | null; capabilities: { images: boolean; contextUsage: boolean; efforts: string[] } }[] }
 export class ApiError extends Error {
@@ -62,7 +61,7 @@ export const api = {
     request<ChatSummary>(chat(id) + '/preferences', 'PUT', prefs),
   bridge: (id: string, bridgeEnabled: boolean) => request<ChatSummary>(chat(id) + '/prefs', 'PATCH', { bridgeEnabled }),
   messages: (id: string, options: Record<string, string> = {}, signal?: AbortSignal) =>
-    request<Page>(chat(id) + '/messages?' + new URLSearchParams(options), 'GET', undefined, signal),
+    request<HistoryPage>(chat(id) + '/messages?' + new URLSearchParams(options), 'GET', undefined, signal),
   send: (id: string, input: { clientMessageId: string; text: string; attachments: string[];
     quoteId?: string; draftRevision?: number; urgent?: boolean }) =>
     request<Receipt & { message?: HistoryMessage }>(chat(id) + '/messages', 'POST', input),

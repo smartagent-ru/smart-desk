@@ -50,6 +50,10 @@ export type HistoryMessage = Sender & {
   id: string; role: 'user' | 'assistant'; text: string; createdAt: number
   quote: Quote | null; attachments: string[]; attachmentInfo?: AttachmentInfo[]; toolSteps?: ToolStep[]; receipt?: Receipt
 }
+export type HistoryPage = {
+  messages: HistoryMessage[]; cursor: string | null; nextCursor: string | null
+  total: number; afterCount: number
+}
 export type Draft = { text: string; quote: Quote | null; attachments: string[]; revision: number }
 export type Goal = { text: string; status: 'active' | 'paused' | 'completed' | 'blocked' | 'usageLimited' | 'budgetLimited'; updatedAt: number }
 export type Delegate = { id: string; title: string; status: 'running' | 'done' | 'failed'; messageId: string | null;

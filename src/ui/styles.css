@@ -2515,12 +2515,32 @@ textarea:focus-visible,
 .main-area { container-type: inline-size; }
 .feed-window { flex: 1 1 auto; min-height: 0; display: flex; position: relative; }
 .feed-window > .feed { min-width: 0; }
-.jump-bottom {
+.btn-secondary.jump-bottom {
   position: absolute;
   right: 16px;
   bottom: var(--sp-3);
+  display: grid;
+  min-height: 44px;
   max-width: calc(100% - 32px);
+  padding: 0;
+  border: 1px solid var(--accent);
+  border-radius: var(--r-pill);
   box-shadow: var(--shadow-md);
+  font-variant-numeric: tabular-nums;
+}
+.jump-bottom > span {
+  grid-area: 1 / 1;
+  display: grid;
+  place-items: center;
+  padding: 0 var(--sp-3);
+  border-radius: inherit;
+}
+.jump-bottom__fill {
+  background: var(--accent);
+  color: #fff;
+  text-shadow: 0 0 2px #141226, 0 0 2px #141226;
+  clip-path: inset(0 var(--jump-clip) 0 0);
+  transition: clip-path 120ms ease-out;
 }
 .composer__toolbar { flex-wrap: wrap; }
 .composer__toolbar-right { margin-left: auto; }

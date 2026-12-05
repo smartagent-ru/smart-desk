@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { bridgeStage, type Db } from './db.js'
-import type { AttachmentInfo, Draft, HistoryMessage, JumpMode, Quote, QueueStatus, Receipt, Sender, TurnOutcome, UserAccount } from '../shared/protocol.js'
+import type { AttachmentInfo, Draft, HistoryMessage, HistoryPage, JumpMode, Quote, QueueStatus, Receipt, Sender, TurnOutcome, UserAccount } from '../shared/protocol.js'
 import { classifySender, visibleMessageText } from './senders.js'
 import { HttpError } from '../core/errors.js'
 
@@ -78,7 +78,7 @@ export function messageById(db: Db, id: string) {
   return row && message(db, row)
 }
 
-export function history(db: Db, chatId: string, limit: number, before?: string, anchor?: string, after?: string) {
+export function history(db: Db, chatId: string, limit: number, before?: string, anchor?: string, after?: string): HistoryPage {
   if ([before, anchor, after].filter(Boolean).length > 1) throw new HttpError(400, 'Choose one history cursor')
   const locate = (id: string) => {
     const key = db.prepare(`SELECT created_at,row_id FROM messages WHERE chat_id=? AND bridge_staging<>${bridgeStage.hidden} AND id=?`).get(chatId, id)
@@ -98,9 +98,15 @@ export function history(db: Db, chatId: string, limit: number, before?: string, 
   const half = Math.floor(limit / 2)
   const rows = anchor ? [...older(half, anchor).reverse(), ...newer(limit - half, anchor, true)] :
     after ? newer(limit, after) : older(limit, before).reverse()
+  const last = rows.at(-1)
+  const total = Number(db.prepare(`SELECT count(*) AS count FROM messages
+    WHERE chat_id=? AND bridge_staging<>${bridgeStage.hidden}`).get(chatId)?.count)
+  const afterCount = last && (before || anchor || after) ? Number(db.prepare(`SELECT count(*) AS count FROM messages
+    WHERE chat_id=? AND bridge_staging<>${bridgeStage.hidden} AND (created_at,row_id)>(?,?)`)
+    .get(chatId, last.created_at, last.row_id)?.count) : 0
   return { messages: rows.map(row => message(db, row)),
     cursor: rows.length && older(1, rows[0].id).length ? rows[0].id : null,
-    nextCursor: rows.length && newer(1, rows.at(-1)!.id).length ? rows.at(-1)!.id : null }
+    nextCursor: afterCount && last ? last.id : null, total, afterCount }
 }
 
 export function quoteFor(db: Db, chatId: string, id: string): Quote {

@@ -7,7 +7,7 @@ import { createServer } from '../src/server/index.js'
 import { loadConfig, type ImportSource } from '../src/core/config.js'
 import { importJsonl } from '../src/adapters/legacy-jsonl.js'
 import { createChat } from '../src/storage/history.js'
-import { openDb } from '../src/storage/db.js'
+import { bridgeStage, openDb } from '../src/storage/db.js'
 import { answerPrefix, type HistoryMessage, type Receipt } from '../src/shared/protocol.js'
 import { fixture, png, scratch, until } from './helpers.mjs'
 
@@ -261,14 +261,30 @@ test('history anchors and cursor pagination, delegates and goal lifecycle', asyn
   const chat = await create()
   for (let index = 0; index < 65; index++) {
     db.prepare("INSERT INTO messages(id,chat_id,role,text,created_at) VALUES (?,?,'user',?,?)")
-      .run(`history-${index}`, chat, String(index), index)
+      .run(`history-${index}`, chat, String(index), Math.floor(index / 2))
   }
+  db.prepare("INSERT INTO messages(id,chat_id,role,text,created_at,bridge_staging) VALUES (?,?,'user',?,?,?)")
+    .run('hidden-history', chat, 'Hidden bridge history', 100, bridgeStage.hidden)
   const path = `/api/chats/${chat}/messages`
   const last = (await call({ url: path + '?limit=10' })).json()
   assert.equal(last.messages[0].id, 'history-55')
-  assert.equal((await call({ url: path + `?cursor=${last.cursor}&limit=10` })).json().messages[0].id, 'history-45')
+  assert.equal(last.total, 65)
+  assert.equal(last.afterCount, 0)
+  assert.equal(last.nextCursor, null)
+  const previous = (await call({ url: path + `?cursor=${last.cursor}&limit=10` })).json()
+  assert.equal(previous.messages[0].id, 'history-45')
+  assert.equal(previous.total, 65)
+  assert.equal(previous.afterCount, 10)
+  const next = (await call({ url: path + `?after=${previous.nextCursor}&limit=4` })).json()
+  assert.equal(next.messages[0].id, 'history-55')
+  assert.equal(next.total, 65)
+  assert.equal(next.afterCount, 6)
   const jump = (await call({ url: path + '?anchor=history-10&limit=10' })).json()
   assert.ok(jump.messages.some((row: HistoryMessage) => row.id === 'history-10'))
+  assert.equal(jump.total, 65)
+  assert.equal(jump.afterCount, 50)
+  const empty = (await call({ url: path + '?after=history-64' })).json()
+  assert.deepEqual(empty, { messages: [], cursor: null, nextCursor: null, total: 65, afterCount: 0 })
   assert.equal((await call({ url: path + '?anchor=missing' })).statusCode, 404)
   const target = `/api/chats/${chat}/goal`
   assert.equal((await call({ method: 'POST', url: target, payload: { text: 'Synthetic goal' } })).json().status, 'active')

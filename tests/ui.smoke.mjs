@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { once } from 'node:events'
-import { readFile, writeFile } from 'node:fs/promises'
+import { appendFile, readFile, writeFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import { test } from 'node:test'
 import { chromium } from 'playwright'
@@ -300,7 +300,8 @@ bridge_send_command = ${JSON.stringify([process.execPath, bridgeScript, bridgeTr
           const feed = document.querySelector('.feed')
           return feed.scrollHeight - feed.clientHeight - feed.scrollTop <= 2
         })
-        await page.getByRole('button', { name: '↓ Вниз к новым' }).waitFor({ state: 'hidden' })
+        const jump = page.getByRole('button', { name: /^↓ (ниже:|Вниз)/ })
+        await jump.waitFor({ state: 'hidden' })
         await until(async () => {
           const chats = await proxyFetch(address + '/api/chats').then(response => response.json())
           return !chats.find(chat => chat.id === first.id).unread
@@ -350,16 +351,32 @@ bridge_send_command = ${JSON.stringify([process.execPath, bridgeScript, bridgeTr
         await composer.fill('Проверка перерисовки')
         await collapse.waitFor()
         await composer.fill('')
+        await feed.evaluate(element => element.scrollTo({ top: element.scrollHeight, behavior: 'instant' }))
+        await jump.waitFor({ state: 'hidden' })
         await feed.evaluate(element => element.scrollTo({ top: 0, behavior: 'instant' }))
-        const jump = page.getByRole('button', { name: '↓ Вниз к новым' })
-        await jump.waitFor()
+        const { total } = await proxyFetch(address + `/api/chats/${first.id}/messages`).then(response => response.json())
+        await page.waitForFunction(total => {
+          const feed = document.querySelector('.feed')
+          const pill = document.querySelector('.jump-bottom')
+          const bottom = feed.getBoundingClientRect().bottom - 12
+          const below = [...feed.querySelectorAll('[data-msg-id]')].filter(card => card.getBoundingClientRect().top > bottom).length
+          return below > 0 && pill?.dataset.below === String(below) && pill.dataset.progress === '0' &&
+            pill.firstElementChild.textContent === `↓ ниже: ${below} / ${total}`
+        }, total)
         const feedBox = await feed.boundingBox()
         const jumpBox = await jump.boundingBox()
         assert.ok(jumpBox.x >= feedBox.x && jumpBox.x + jumpBox.width <= width)
         assert.equal(feedBox.x + feedBox.width - (jumpBox.x + jumpBox.width), 16)
-        assert.ok(jumpBox.width <= feedBox.width - 32)
+        assert.ok(jumpBox.width <= feedBox.width - 32 && jumpBox.height >= 44)
+        await feed.evaluate(element => element.scrollTo({ top: (element.scrollHeight - element.clientHeight) / 2, behavior: 'instant' }))
+        await page.waitForFunction(() => {
+          const pill = document.querySelector('.jump-bottom')
+          return Math.abs(Number(pill?.dataset.progress) - 50) < 1
+        })
+        assert.match(await jump.locator('.jump-bottom__fill').evaluate(fill => getComputedStyle(fill).clipPath), /^inset\(0px [45]\d(?:\.\d+)?% 0px 0px\)$/)
         await jump.click()
         await jump.waitFor({ state: 'hidden' })
+        assert.ok(await feed.evaluate(element => element.scrollHeight - element.clientHeight - element.scrollTop <= 2))
         await collapse.click()
         await assertCollapsed()
         async function editor() {
@@ -405,7 +422,8 @@ bridge_send_command = ${JSON.stringify([process.execPath, bridgeScript, bridgeTr
           const box = await separator.boundingBox()
           await page.mouse.move(box.x + box.width / 2, box.y + 100)
           await page.mouse.down()
-          await page.mouse.move(box.x + box.width / 2 + 60, box.y + 100, { steps: 4 })
+          await page.mouse.move(box.x + box.width / 2 + 60, box.y + 100)
+          await page.waitForFunction(expected => document.getElementById('chat-sidebar').offsetWidth === expected, before + 60)
           await page.mouse.up()
           assert.equal((await sidebar.boundingBox()).width, before + 60)
           await page.getByRole('button', { name: 'Свернуть список чатов' }).click()
@@ -587,7 +605,7 @@ bridge_send_command = ${JSON.stringify([process.execPath, bridgeScript, bridgeTr
           await page.setViewportSize({ width, height })
           await page.waitForTimeout(400)
           assert.ok(await markRead.isVisible(), 'Older history should stay unread')
-          await page.getByRole('button', { name: '↓ Вниз к новым' }).click()
+          await jump.click()
           await markRead.waitFor({ state: 'hidden' })
 
           await page.getByRole('button', { name: 'Управление папками' }).click()
@@ -830,6 +848,46 @@ bridge_send_command = ${JSON.stringify([process.execPath, bridgeScript, bridgeTr
       assert.equal(await bubble.count(), 1)
       assert.equal(await bubble.locator('xpath=ancestor::article').getAttribute('data-msg-id'), messageId)
       assert.equal(await page.getByText(/Служба «node»/).count(), 0)
+    } finally { await page.close() }
+  })
+  await t.test('history pill counts unloaded messages and jumps to the latest page in dark mode', async () => {
+    const historyUrl = address + '/api/chats/smoke-bridge/messages'
+    const { messages: [old] } = await proxyFetch(historyUrl).then(response => response.json())
+    const at = Date.now() + 1000
+    await appendFile(bridgeTranscript, Array.from({ length: 110 }, (_, index) =>
+      JSON.stringify({ id: `pill-${index}`, role: 'assistant', text: `История прокрутки ${index}`, createdAt: at + index })
+    ).join('\n') + '\n')
+    await post('/api/chats/smoke-bridge/messages', { text: 'Импорт страниц истории', clientMessageId: 'pill-import' })
+    await until(async () => {
+      const { messages } = await proxyFetch(historyUrl).then(response => response.json())
+      return messages.some(message => message.text === 'История прокрутки 109')
+    })
+    const anchor = await until(async () => {
+      const current = await proxyFetch(historyUrl + '?anchor=' + encodeURIComponent(old.id)).then(response => response.json())
+      return current.afterCount > 50 && current
+    })
+    const page = await browser.newPage({ viewport: { width: 390, height: 844 }, colorScheme: 'dark', reducedMotion: 'no-preference' })
+    try {
+      await page.goto(address + '/?chat=smoke-bridge#msg-' + encodeURIComponent(old.id))
+      await page.getByLabel('Логин', { exact: true }).fill('local')
+      await page.getByLabel('Пароль', { exact: true }).fill(operatorPassword)
+      await page.getByRole('button', { name: 'Войти', exact: true }).click()
+      const feed = page.getByRole('region', { name: 'Лента сообщений' })
+      await feed.locator('.is-highlighted[data-msg-id]').waitFor()
+      await feed.getByRole('button', { name: 'Загрузить следующие' }).waitFor()
+      await feed.evaluate(element => element.scrollTo({ top: element.scrollHeight, behavior: 'instant' }))
+      const jump = page.getByRole('button', { name: `↓ ниже: ${anchor.afterCount} / ${anchor.total}` })
+      await jump.waitFor()
+      assert.equal(await jump.getAttribute('data-below'), String(anchor.afterCount))
+      assert.equal(await jump.getAttribute('data-progress'), '0')
+      assert.deepEqual(await jump.locator('.jump-bottom__fill').evaluate(fill => {
+        const { backgroundColor, color, transitionProperty } = getComputedStyle(fill)
+        return { backgroundColor, color, transitionProperty }
+      }), { backgroundColor: 'rgb(182, 171, 255)', color: 'rgb(255, 255, 255)', transitionProperty: 'clip-path' })
+      await jump.click()
+      await feed.getByText('История прокрутки 109', { exact: true }).waitFor()
+      await page.locator('.jump-bottom').waitFor({ state: 'hidden' })
+      assert.ok(await feed.evaluate(element => element.scrollHeight - element.clientHeight - element.scrollTop <= 2))
     } finally { await page.close() }
   })
   await t.test('service worker serves the cached shell offline and never caches API responses', async () => {

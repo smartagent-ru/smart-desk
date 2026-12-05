@@ -23,7 +23,7 @@ import { enqueueMail, resolveSession } from '../adapters/chat-send.js'
 import { visibleMessageText } from '../storage/senders.js'
 import { Users, sessionSeconds, usernamePattern, userRoleProfile } from '../storage/users.js'
 import { absoluteFilePath, fileLinkPath, userRoles, type AllowedChats, type ChatSummary, type Folder, type Goal, type Sender, type UserAccount,
-  type LiveStatus, type UserPatch, type UserRole } from '../shared/protocol.js'
+  type HistoryPage, type LiveStatus, type UserPatch, type UserRole } from '../shared/protocol.js'
 
 type Auth = { account: UserAccount; viaProxy: boolean }
 declare module 'fastify' {
@@ -595,7 +595,7 @@ export async function createServer(config: Config, driver?: Driver) {
     const { chat, user } = requireChat(request)
     return scheduler.cancel(chat.id, user, param(request).schedId)
   })
-  app.get('/api/chats/:id/messages', async request => {
+  app.get<{ Reply: HistoryPage }>('/api/chats/:id/messages', async request => {
     const { chat } = requireChat(request)
     const { cursor, after, anchor, limit } = query(request)
     return history(db, chat.id, Math.max(1, integer(limit === undefined ? 50 : Number(limit), 100)),

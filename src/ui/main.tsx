@@ -1,7 +1,7 @@
 import { Fragment, render, type JSX } from 'preact'
 import { useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks'
-import type { Approval, AttachmentInfo, ChatSummary, Delegate, Draft, Folder, Goal, HistoryMessage, JumpMode, LiveEvent, ProcessState, Progress, QueueView, Receipt, ScheduledMessage, Usage, UserProfile } from '../shared/protocol'
-import { api, ApiError, imageUrl, type Page, type Profile } from './api'
+import type { Approval, AttachmentInfo, ChatSummary, Delegate, Draft, Folder, Goal, HistoryMessage, HistoryPage, JumpMode, LiveEvent, ProcessState, Progress, QueueView, Receipt, ScheduledMessage, Usage, UserProfile } from '../shared/protocol'
+import { api, ApiError, imageUrl, type Profile } from './api'
 import { chatTime, date, duration, fileLabel, Icon, isImageId, Message, ProgressBar, time } from './components'
 import { Drafts, emptyDraft } from './drafts'
 import { AccountQuotas, AnchoredPopover, BulkModels, ChatControls, FolderControls, Modal, ScheduleControls, WaitingQueue } from './wave-controls'
@@ -19,7 +19,7 @@ const sidebarCollapsedKey = 'cockpit.sidebarCollapsed'
 const collapsedGroupsKey = 'cockpit.collapsedChatGroups'
 const clampWidth = (width: number) => Math.round(Math.max(220, Math.min(480, width)))
 const linkedChat = () => new URL(location.href).searchParams.get('chat')
-const emptyPage: Page = { messages: [], cursor: null, nextCursor: null }
+const emptyPage: HistoryPage = { messages: [], cursor: null, nextCursor: null, total: 0, afterCount: 0 }
 const themes: [Theme, string][] = [['auto', 'Авто'], ['light', 'Светлая'], ['dark', 'Тёмная']]
 const tabs: [Tab, string][] = [['delegates', 'Делегаты'], ['goal', 'Цель'], ['session', 'Сеанс']]
 const filters: [Filter, string][] = [['all', 'Все'], ['running', 'В работе'], ['unread', 'Новые'], ['asleep', 'Спят']]
@@ -59,9 +59,10 @@ function Workspace({ account, signOut, refreshAccount }: {
   const initialChat = useRef(linkedChat() ?? sessionStorage.getItem(chatStorageKey))
   const [id, setId] = useState('')
   const selected = useRef(id)
-  const [page, setPage] = useState<Page>(emptyPage)
-  const historyCache = useRef(new Map<string, Page>())
+  const [page, setPage] = useState<HistoryPage>(emptyPage)
+  const historyCache = useRef(new Map<string, HistoryPage>())
   const pageRef = useRef(page)
+  const pagedCountsRequest = useRef(0)
   const [loading, setLoading] = useState(true)
   const [offline, setOffline] = useState(false)
   const [search, setSearch] = useState('')
@@ -91,6 +92,10 @@ function Workspace({ account, signOut, refreshAccount }: {
   const [queue, setQueue] = useState<{ chatId: string; value: QueueView }>()
   const queueRequest = useRef(0)
   const [awayFromBottom, setAwayFromBottom] = useState(false)
+  const [belowInDom, setBelowInDom] = useState(0)
+  const [pillPct, setPillPct] = useState(0)
+  const pillDist0 = useRef(0)
+  const pillFrame = useRef<number>()
   const [jumpMode, setJumpMode] = useState<JumpMode>('mine')
   const jumpAnchor = useRef<string>()
   const navigationRequest = useRef(0)
@@ -147,8 +152,12 @@ function Workspace({ account, signOut, refreshAccount }: {
   const progress = chat?.progress ?? null
   const running = Boolean(chat && isRunning(chat))
   const activeQueue = queue?.chatId === id ? queue.value : undefined
+  const belowCount = belowInDom + (page.afterCount ?? 0)
+  const pillText = belowCount > 0
+    ? `↓ ниже: ${belowCount}${page.total > 0 ? ` / ${page.total}` : ''}`
+    : `↓ Вниз · ${page.total}`
 
-  function usePage(next: Page) {
+  function usePage(next: HistoryPage) {
     pageRef.current = next
     setPage(next)
   }
@@ -161,7 +170,10 @@ function Workspace({ account, signOut, refreshAccount }: {
   function scrollBottom(reached?: () => void) {
     adjustScroll(element => {
       element.scrollTo({ top: element.scrollHeight, behavior: 'instant' })
+      pillDist0.current = 0
+      setPillPct(0)
       setAwayFromBottom(false)
+      measurePill()
       reached?.()
     })
   }
@@ -169,10 +181,46 @@ function Workspace({ account, signOut, refreshAccount }: {
     const element = feed.current
     return !element || element.scrollHeight - element.scrollTop - element.clientHeight < 110
   }
+  function measurePill() {
+    if (pillFrame.current !== undefined) return
+    pillFrame.current = requestAnimationFrame(() => {
+      pillFrame.current = undefined
+      const element = feed.current
+      if (!element) return
+      const away = !nearEnd()
+      setAwayFromBottom(away)
+      const dist = Math.max(0, element.scrollHeight - element.scrollTop - element.clientHeight)
+      pillDist0.current = away ? Math.max(dist, pillDist0.current) : 0
+      setPillPct(pillDist0.current > 0 ? 100 * Math.max(0, Math.min(1, 1 - dist / pillDist0.current)) : 0)
+      let below = 0
+      if (away || pageRef.current.nextCursor) {
+        const bottom = element.getBoundingClientRect().bottom - 12
+        for (const card of element.querySelectorAll('[data-msg-id]')) {
+          if (card.getBoundingClientRect().top > bottom) below++
+        }
+      }
+      setBelowInDom(below)
+    })
+  }
+  useLayoutEffect(measurePill, [page])
+  useLayoutEffect(() => {
+    const element = feed.current
+    const inner = element?.firstElementChild
+    if (!element || !inner) return
+    const observer = new ResizeObserver(measurePill)
+    observer.observe(element)
+    observer.observe(inner)
+    return () => {
+      observer.disconnect()
+      if (pillFrame.current !== undefined) cancelAnimationFrame(pillFrame.current)
+    }
+  }, [])
   function append(message: HistoryMessage) {
-    if (pageRef.current.nextCursor) return
+    const current = pageRef.current
+    if (current.nextCursor) return
     const follow = nearEnd()
-    usePage({ ...pageRef.current, messages: merge(pageRef.current.messages, [message]) })
+    const messages = merge(current.messages, [message])
+    usePage({ ...current, messages, total: current.total + messages.length - current.messages.length })
     if (follow) scrollBottom()
   }
   const listRequest = useRef(0)
@@ -254,6 +302,16 @@ function Workspace({ account, signOut, refreshAccount }: {
     setDelegates(runs)
   }
   async function loadLatest(chatId: string, signal?: AbortSignal, preserve = false, opening = false) {
+    const tail = preserve && pageRef.current.nextCursor
+    if (tail) {
+      const request = ++pagedCountsRequest.current
+      const result = await api.messages(chatId, { after: tail, limit: '1' }, signal)
+      const current = pageRef.current
+      if (selected.current !== chatId || signal?.aborted || current.nextCursor !== tail || request !== pagedCountsRequest.current) return
+      const afterCount = result.afterCount + result.messages.length
+      usePage({ ...current, total: result.total, afterCount, nextCursor: afterCount ? tail : null })
+      return
+    }
     const latest = await api.messages(chatId, {}, signal)
     if (selected.current !== chatId || signal?.aborted) return
     if (preserve && pageRef.current.nextCursor) return
@@ -262,7 +320,7 @@ function Workspace({ account, signOut, refreshAccount }: {
       const current = pageRef.current
       const overlaps = latest.messages.some(entry => current.messages.some(known => known.id === entry.id))
       if (overlaps) {
-        usePage({ messages: merge(current.messages, latest.messages), cursor: current.cursor, nextCursor: null })
+        usePage({ ...latest, messages: merge(current.messages, latest.messages), cursor: current.cursor })
       } else usePage(latest)
     } else usePage(latest)
     if (follow) scrollBottom(() => {
@@ -302,6 +360,10 @@ function Workspace({ account, signOut, refreshAccount }: {
     setDelta('')
     setUrgent(false)
     setAwayFromBottom(false)
+    setBelowInDom(0)
+    setPillPct(0)
+    pillDist0.current = 0
+    pagedCountsRequest.current++
     setJumpMode('mine')
     jumpAnchor.current = undefined
     navigationRequest.current++
@@ -389,7 +451,8 @@ function Workspace({ account, signOut, refreshAccount }: {
     } else if (frame.type === 'message') {
       const message = frame.payload as HistoryMessage
       if (active) {
-        append(message)
+        if (pageRef.current.nextCursor) void loadLatest(frame.chatId, undefined, true).catch(report)
+        else append(message)
         if (message.role === 'user') void refreshQueue(frame.chatId).catch(report)
       }
       scheduleList()
@@ -493,10 +556,10 @@ function Workspace({ account, signOut, refreshAccount }: {
     if (selected.current !== chatId || controller.signal.aborted) return
     const old = pageRef.current
     if (mode === 'older') {
-      usePage({ ...old, messages: merge(result.messages, old.messages), cursor: result.cursor })
+      usePage({ ...old, messages: merge(result.messages, old.messages), cursor: result.cursor, total: result.total })
       adjustScroll(element => { element.scrollTop += element.scrollHeight - beforeHeight })
     } else if (mode === 'newer') {
-      usePage({ ...old, messages: merge(old.messages, result.messages), nextCursor: result.nextCursor })
+      usePage({ ...result, messages: merge(old.messages, result.messages), cursor: old.cursor })
     } else usePage(result)
   }
   async function jump(messageId: string) {
@@ -542,6 +605,8 @@ function Workspace({ account, signOut, refreshAccount }: {
   }
   async function jumpBottom() {
     const chatId = selected.current
+    pillDist0.current = 0
+    setPillPct(0)
     if (pageRef.current.nextCursor) {
       historyRequest.current?.abort()
       await loadLatest(chatId)
@@ -959,7 +1024,7 @@ function Workspace({ account, signOut, refreshAccount }: {
         </div>}
         {offline && <div class="status-banners"><div class="banner banner--offline" role="status">◷ Восстанавливаем соединение</div></div>}
 
-        <div class="feed-window"><section ref={feed} class="feed" aria-label="Лента сообщений" onScroll={() => setAwayFromBottom(!nearEnd())} onTouchStart={event => {
+        <div class="feed-window"><section ref={feed} class="feed" aria-label="Лента сообщений" onScroll={measurePill} onTouchStart={event => {
           touch.current = { x: event.touches[0].clientX, y: event.touches[0].clientY }
         }} onTouchEnd={event => {
           const start = touch.current
@@ -1005,8 +1070,13 @@ function Workspace({ account, signOut, refreshAccount }: {
             </div>}
           </div>
         </section>
-        {chat && (awayFromBottom || page.nextCursor) && <button class="btn-secondary jump-bottom"
-          onClick={() => { void jumpBottom().catch(report) }}>↓ Вниз к новым</button>}
+        {chat && (awayFromBottom || page.nextCursor) && <button class="btn-secondary jump-bottom" type="button"
+          data-progress={pillPct} data-below={belowCount} title="Перейти к концу истории"
+          style={{ '--jump-clip': `${100 - pillPct}%` }}
+          onClick={() => { void jumpBottom().catch(report) }}>
+          <span>{pillText}</span>
+          <span class="jump-bottom__fill" aria-hidden="true">{pillText}</span>
+        </button>}
         </div>
 
         {canWrite && chat && activeQueue && <WaitingQueue key={id} id={id} value={activeQueue}
