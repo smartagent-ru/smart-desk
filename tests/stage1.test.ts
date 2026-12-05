@@ -390,13 +390,36 @@ test('Wave 1: exact unread sequence and prefix navigation across history pages',
   const [theirs] = (await call({ url: '/api/chats', headers: bob })).json()
   assert.equal(ours.unread_count, 2)
   assert.equal(theirs.unread_count, 4)
-  assert.equal(ours.question_count, 2)
+  assert.equal(ours.question_count, 1)
   for (const [query, expected] of [['up', 'second'], ['up&from=second', 'first'], ['down', 'first'],
     ['down&from=first', 'second'], ['down&from=second', null]]) {
     assert.equal((await call({ url: route + '/questions?direction=' + query })).json().messageId, expected)
   }
   const { messages: around } = (await call({ url: route + '/messages?anchor=first&limit=5' })).json()
   assert.ok(around.some(message => message.id === 'first'))
+})
+
+test('Question count resets only after a human message in the same chat', async t => {
+  const { call, create, db } = await setup(t)
+  const chat = await create()
+  const other = await create()
+  const insert = db.prepare('INSERT INTO messages(id,chat_id,role,text,created_at,sender_kind) VALUES (?,?,?,?,?,?)')
+  const questionCount = async () => (await call({ url: '/api/chats' })).json()
+    .find(entry => entry.id === chat).question_count
+
+  insert.run('question', chat, 'assistant', answerPrefix + ' first', 10, 'agent')
+  assert.equal(await questionCount(), 1)
+  insert.run('script', chat, 'user', 'Script notification', 20, 'script')
+  assert.equal(await questionCount(), 1)
+  insert.run('chat', chat, 'user', 'Message from another chat', 20, 'chat')
+  insert.run('other-reply', other, 'user', 'Unrelated reply', 20, 'human')
+  assert.equal(await questionCount(), 1)
+  insert.run('reply', chat, 'user', 'Human reply', 5, 'human')
+  assert.equal(await questionCount(), 0)
+  insert.run('next-question', chat, 'assistant', answerPrefix + ' second', 5, 'agent')
+  assert.equal(await questionCount(), 1)
+  insert.run('old-record', chat, 'user', 'Reply from an older release', 5, null)
+  assert.equal(await questionCount(), 0)
 })
 
 test('Wave 1: durable paused queue lets urgent work overtake, edit and cancel', async t => {

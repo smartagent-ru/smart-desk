@@ -38,6 +38,16 @@ await appendFile(file, [
 driver = "agy"
 env = { FAKE_LINK_PATH = ${JSON.stringify(note)} }
 
+[profiles.agy-work]
+driver = "agy"
+label = "Рабочий профиль"
+models = { "fixture-agy-pro" = {}, "fixture-agy-fast" = {}, "fixture-agy-lite" = {} }
+
+[profiles.agy-lab]
+driver = "agy"
+label = "Лабораторный профиль"
+models = { "fixture-lab-pro" = {}, "fixture-lab-fast" = {}, "fixture-lab-lite" = {} }
+
 [profiles.codex]
 driver = "codex"
 label = "Синтетический профиль"
@@ -153,13 +163,6 @@ bridge_send_command = ${JSON.stringify([process.execPath, bridgeScript, bridgeTr
   })
   const longText = 'Строка для прокрутки.\n'.repeat(40).trimEnd()
   await post(`/api/chats/${first.id}/messages`, { text: longText, clientMessageId: 'smoke-scroll' })
-  for (const word of ['Первый', 'Второй']) {
-    await post(`/api/chats/${first.id}/messages`, { text: `wave-question ${word}`, clientMessageId: `question-${word}` })
-  }
-  await until(async () => {
-    const [chat] = await proxyFetch(address + '/api/chats').then(response => response.json())
-    return chat.question_count === 2
-  })
   const linkedUser = await post(`/api/chats/${first.id}/messages`, { text: `Проверка ссылок ${note} https://example.test/notes`,
     clientMessageId: 'linked-user' })
   await post(`/api/chats/${first.id}/messages`, { text: 'Синтетическое уведомление службы',
@@ -168,13 +171,23 @@ bridge_send_command = ${JSON.stringify([process.execPath, bridgeScript, bridgeTr
     clientMessageId: 'linked-chat', senderKind: 'chat', senderLabel: 'Чат «Тест»' })
   await until(async () => {
     const { messages } = await proxyFetch(address + `/api/chats/${first.id}/messages`).then(response => response.json())
-    return messages.filter(message => message.receipt?.outcome === 'completed').length === 7
+    return messages.filter(message => message.receipt?.outcome === 'completed').length === 5
   })
   browser = await chromium.launch({ executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE || undefined,
     env: { PATH: process.env.PATH, HOME: directory, TMPDIR: directory, LANG: process.env.LANG },
     headless: true })
   for (const [width, height] of [[390, 844], [800, 860], [1440, 900]]) {
     await t.test(`${width}×${height}`, async () => {
+      if (width === 800) {
+        for (const word of ['Первый', 'Второй']) {
+          await post(`/api/chats/${first.id}/messages`, { text: `wave-question ${word}`,
+            clientMessageId: `question-${word}`, senderKind: 'script' })
+        }
+        await until(async () => {
+          const chats = await proxyFetch(address + '/api/chats').then(response => response.json())
+          return chats.find(chat => chat.id === first.id).question_count === 2
+        })
+      }
       const page = await browser.newPage({ viewport: { width, height }, colorScheme: 'light', reducedMotion: 'reduce', hasTouch: width < 1000 })
       await page.context().grantPermissions(['clipboard-read', 'clipboard-write'])
       const consoleErrors = []
@@ -313,16 +326,37 @@ bridge_send_command = ${JSON.stringify([process.execPath, bridgeScript, bridgeTr
         const openModel = () => page.getByTitle('Модель, усилие и аккаунт').click()
         async function verifyModelLayout() {
           await openModel()
-          await model.getByText('Осталось 88%').waitFor()
+          await model.getByTitle('5ч · Осталось 88%', { exact: true }).waitFor()
           await model.getByRole('progressbar', { name: 'Неделя' }).first().waitFor()
-          assert.equal(await model.evaluate(dialog => {
+          await model.getByRole('checkbox', { name: 'Перенести контекст' }).waitFor()
+          const layout = await model.evaluate(dialog => {
             const rect = dialog.getBoundingClientRect()
             const groups = dialog.querySelector('.model-dialog__groups')
+            const list = groups.getBoundingClientRect()
+            const visibleAccounts = [...groups.querySelectorAll('.account-panel')].filter(panel => {
+              const box = panel.getBoundingClientRect()
+              return box.top >= list.top && box.bottom <= list.bottom
+            }).length
             const bars = [...dialog.querySelectorAll('.quota-window__fill')]
-            return rect.left >= 0 && rect.right <= innerWidth && rect.top >= 0 && rect.bottom <= innerHeight &&
-              dialog.scrollWidth <= dialog.clientWidth && groups.scrollWidth <= groups.clientWidth &&
-              bars.some(bar => parseFloat(bar.style.width) === 88 && getComputedStyle(bar).backgroundColor !== 'rgba(0, 0, 0, 0)')
-          }), true)
+            return { visibleAccounts, scrollTop: groups.scrollTop, rect: rect.toJSON(),
+              viewport: [innerWidth, innerHeight, document.documentElement.scrollWidth],
+              widths: [dialog.scrollWidth, dialog.clientWidth, groups.scrollWidth, groups.clientWidth],
+              headerHeight: dialog.querySelector('.wave-dialog__header').offsetHeight,
+              footerHeight: dialog.querySelector('.model-dialog__footer').offsetHeight,
+              fits: rect.left >= 0 && rect.right <= innerWidth && rect.top >= 0 && rect.bottom <= innerHeight &&
+                document.documentElement.scrollWidth <= innerWidth &&
+                dialog.scrollWidth <= dialog.clientWidth && groups.scrollWidth <= groups.clientWidth,
+              quota: bars.some(bar => bar.style.width === '88%' && bar.offsetHeight === 4 &&
+                getComputedStyle(bar).backgroundColor !== 'rgba(0, 0, 0, 0)') }
+          })
+          assert.ok(layout.fits && layout.quota, JSON.stringify(layout))
+          assert.equal(layout.headerHeight, 38)
+          assert.equal(layout.footerHeight, 39)
+          if (width === 1440) {
+            assert.equal(layout.scrollTop, 0)
+            assert.ok(layout.visibleAccounts >= 3, JSON.stringify(layout))
+            t.diagnostic(`Model picker at 1440×900: ${layout.visibleAccounts} full accounts visible`)
+          }
           await model.getByRole('button', { name: 'Закрыть', exact: true }).click()
         }
         await verifyModelLayout()
@@ -599,8 +633,12 @@ bridge_send_command = ${JSON.stringify([process.execPath, bridgeScript, bridgeTr
           assert.equal(await mode.getAttribute('aria-pressed'), 'false')
           await page.goto(link)
           await latestQuestion.locator('xpath=self::*[contains(@class,"is-highlighted")]').waitFor()
+          await mode.click()
           await feed.evaluate(element => element.scrollTo({ top: 0, behavior: 'instant' }))
           await post(`/api/chats/${first.id}/messages`, { text: 'Проверка прочтения', clientMessageId: 'seen-smoke' })
+          await mode.waitFor({ state: 'hidden' })
+          await page.getByRole('button', { name: 'Предыдущее моё сообщение' }).waitFor()
+          assert.equal(await page.locator('.chat-item').filter({ hasText: 'Проверка релиза' }).locator('.question-badge').count(), 0)
           const markRead = page.getByRole('button', { name: /Прочитано/ })
           await markRead.waitFor()
           assert.ok(await header.evaluate(element => element.scrollWidth <= element.clientWidth))
@@ -721,13 +759,12 @@ bridge_send_command = ${JSON.stringify([process.execPath, bridgeScript, bridgeTr
           assert.equal(await notes(project).count(), 0)
 
           await openModel()
-          await model.getByText('Осталось 88%').waitFor()
-          await model.getByText('Осталось 65%').waitFor()
-          await model.getByText('Осталось 72%').waitFor()
-          await model.getByText('Осталось 38%').waitFor()
+          for (const [name, remaining] of [['5ч', 88], ['Неделя', 65], ['5ч', 72], ['Неделя', 38]]) {
+            await model.getByTitle(`${name} · Осталось ${remaining}%`, { exact: true }).waitFor()
+          }
           const drivers = model.getByRole('group', { name: 'Движок модели' })
           await drivers.getByRole('button', { name: 'Codex' }).click()
-          await model.getByText('Осталось 88%').waitFor({ state: 'hidden' })
+          await model.getByTitle('5ч · Осталось 88%', { exact: true }).waitFor({ state: 'hidden' })
           await model.getByRole('button', { name: /^fixture-codex/ }).click()
           await model.waitFor({ state: 'hidden' })
           await header.getByTitle('Проверка релиза · Codex · Синтетический профиль', { exact: true }).waitFor()

@@ -4,8 +4,9 @@ import type { Account, BulkResult, ChatSummary, Folder, QueueView, ScheduledMess
 import { api, type Profile } from './api'
 import { Icon } from './components'
 
-export function Modal({ title, close, children, full = false, sheet = false, className = '' }: {
-  title: string; close: () => void; children: ComponentChildren; full?: boolean; sheet?: boolean; className?: string
+export function Modal({ title, close, children, header, full = false, sheet = false, className = '' }: {
+  title: string; close: () => void; children: ComponentChildren; header?: ComponentChildren;
+  full?: boolean; sheet?: boolean; className?: string
 }) {
   const box = useRef<HTMLDialogElement>(null)
   useEffect(() => {
@@ -15,7 +16,7 @@ export function Modal({ title, close, children, full = false, sheet = false, cla
   }, [])
   return <dialog ref={box} class={`wave-dialog${full ? ' wave-dialog--full' : ''}${sheet ? ' wave-dialog--sheet' : ''} ${className}`} aria-label={title}
     onCancel={event => { event.preventDefault(); close() }}>
-    <div class="wave-dialog__header"><h2>{title}</h2>
+    <div class="wave-dialog__header">{header ?? <h2>{title}</h2>}
       <button class="icon-btn" aria-label="Закрыть" title="Закрыть" onClick={close}><Icon name="close" /></button>
     </div>
     {children}
@@ -259,6 +260,7 @@ export function AccountQuotas({ account }: { account: Account | null }) {
     {account.quota.map(({ label, windowMinutes, remainingPercent, usedPercent, resetsAt }) => {
       const remaining = Math.max(0, Math.min(100, remainingPercent ?? Math.round(100 - usedPercent)))
       const name = label ?? (windowMinutes === 300 ? '5ч' : windowMinutes === 10_080 ? 'Неделя' : 'Квота')
+      const shortName = name === 'Неделя' ? 'Нед' : name
       const reset = resetsAt && new Date(resetsAt)
       const now = new Date()
       const resetLabel = reset && (reset.toDateString() === now.toDateString()
@@ -266,14 +268,15 @@ export function AccountQuotas({ account }: { account: Account | null }) {
         : reset.toLocaleDateString('ru', { day: '2-digit', month: '2-digit' }))
       const tone = remaining > 40 ? 'ok' : remaining >= 15 ? 'warn' : 'danger'
       return <div key={name} class={`quota-window quota-window--${tone}`}>
-        <div class="quota-window__line"><strong>{name}</strong><span>Осталось {remaining}%</span></div>
+        <div class="quota-window__line">
+          <strong title={`${name} · Осталось ${remaining}%`}>
+            <span class="quota-window__name">{shortName}</span><span class="quota-window__percent"> · {remaining}%</span>
+          </strong>
+          {resetLabel && <time dateTime={resetsAt}>сброс {resetLabel}</time>}
+        </div>
         <div class="quota-window__track" role="progressbar" aria-label={name}
           aria-valuenow={remaining} aria-valuemin={0} aria-valuemax={100}>
           <div class="quota-window__fill" style={{ width: `${remaining}%` }} />
-        </div>
-        <div class="quota-window__line quota-window__detail">
-          {resetLabel && <time dateTime={resetsAt}>сброс {resetLabel}</time>}
-          {remaining === 0 && <span>Лимит исчерпан</span>}
         </div>
       </div>
     })}

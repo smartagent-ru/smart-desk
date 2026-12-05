@@ -392,6 +392,14 @@ function Workspace({ account, signOut, refreshAccount }: {
   }
 
   const unreadCount = chat?.unread_count ?? 0
+  const questionCount = chat?.question_count ?? 0
+  useEffect(() => {
+    if (questionCount || jumpMode !== 'questions') return
+    jumpAnchor.current = undefined
+    navigationRequest.current++
+    setJumpMode('mine')
+  }, [questionCount, jumpMode])
+
   useEffect(() => {
     if (!id || !unreadCount || loading || offline || page.nextCursor) return
     return autoSeen(document, () => selected.current === id && !pageRef.current.nextCursor && nearEnd(),
@@ -1052,6 +1060,7 @@ function Workspace({ account, signOut, refreshAccount }: {
               {chat.question_count > 0 && <button class="icon-btn question-toggle" aria-pressed={jumpMode === 'questions'}
                 aria-label={`Вопросы агента: ${chat.question_count}`} title="Навигация по вопросам агента"
                 onClick={() => {
+                  jumpAnchor.current = undefined
                   navigationRequest.current++
                   setJumpMode(jumpMode === 'mine' ? 'questions' : 'mine')
                 }}>❓ {chat.question_count}</button>}
@@ -1303,32 +1312,16 @@ function Workspace({ account, signOut, refreshAccount }: {
     </div>}
 
     {dialog && <Modal title={dialog === 'new' ? 'Новый чат' : 'Модель, усилие и аккаунт'}
-      close={() => setDialog(null)} sheet className={dialog === 'model' ? 'model-dialog model-picker' : 'model-dialog'}>
-        {dialog === 'model' && <div class="model-dialog__controls">
-          {chat && <p class="model-dialog__sub model-selection">
-            <strong>{chat.model ?? chat.actualModel ?? 'Модель по умолчанию'}</strong>
-            <span>{chat.profileLabel}{chat.actualModel && chat.actualModel !== chat.model ? ` · В движке ${chat.actualModel}` : ''}</span>
-          </p>}
-          {chat && efforts.length > 0 && <div class="model-dialog__effort">
-            <span class="field-label">Усилие (effort)</span>
-            <div class="segmented" role="group" aria-label="Уровень усилия">
-              {['low', 'medium', 'high', 'xhigh', 'max'].map(effort => <button key={effort} aria-pressed={chat.effort === effort}
-                disabled={!chat.canManage || !efforts.includes(effort)}
-                class={`segmented__btn${chat.effort === effort ? ' is-active' : ''}`} onClick={() => {
-                  void api.profile(id, chat.profileId, { effort }).then(value => patchChat(id, value)).catch(report)
-                }}>{effort}</button>)}
-            </div>
-          </div>}
-          <div class="model-dialog__filters" role="group" aria-label="Движок модели">
-            {[['all', 'Все'], ...Object.entries(drivers).filter(([driver]) => driver !== 'openai-compat' ||
-              availableDrivers.some(([available]) => available === driver))].map(([driver, label]) =>
-              <button key={driver} class={`segmented__btn${modelDriver === driver ? ' is-active' : ''}`}
-                aria-pressed={modelDriver === driver} onClick={() => {
-                  setModelDriver(driver)
-                  if (modelList.current) modelList.current.scrollTop = 0
-                }}>{label}<span>{driver === 'all' ? profiles.length : profiles.filter(profile => profile.driver === driver).length}</span></button>)}
-          </div>
-        </div>}
+      close={() => setDialog(null)} sheet className={dialog === 'model' ? 'model-dialog model-picker' : 'model-dialog'}
+      header={dialog === 'model' ? <div class="model-dialog__filters" role="group" aria-label="Движок модели">
+        {[['all', 'Все'], ...Object.entries(drivers).filter(([driver]) => driver !== 'openai-compat' ||
+          availableDrivers.some(([available]) => available === driver))].map(([driver, label]) =>
+          <button key={driver} class={`segmented__btn${modelDriver === driver ? ' is-active' : ''}`}
+            aria-pressed={modelDriver === driver} onClick={() => {
+              setModelDriver(driver)
+              if (modelList.current) modelList.current.scrollTop = 0
+            }}>{label}</button>)}
+      </div> : undefined}>
         <div class="model-dialog__groups" ref={modelList}>
           {dialog === 'new' ? <form class="stage1-form" onSubmit={event => {
             event.preventDefault()
@@ -1345,8 +1338,6 @@ function Workspace({ account, signOut, refreshAccount }: {
             </select>
             <button class="btn-primary" disabled={!title.trim()}>Создать</button>
           </form> : <>
-            <label class="carry-context"><input type="checkbox" checked={carryContext}
-              onChange={event => setCarryContext(event.currentTarget.checked)} />Перенести подтверждённый текст в новый сеанс</label>
             {modelDriver !== 'all' && !availableDrivers.some(([driver]) => driver === modelDriver) &&
               <p class="quota-empty">Нет профилей у этого провайдера</p>}
             {availableDrivers.filter(([driver]) => modelDriver === 'all' || driver === modelDriver).map(([driver, label]) => {
@@ -1356,8 +1347,8 @@ function Workspace({ account, signOut, refreshAccount }: {
                 {accounts.map(profile => <div key={profile.id} class="account-panel">
                   <div class="account-panel__header">
                     <div class="account-panel__identity">
-                      <strong>{profile.label}</strong>
-                      {profile.account?.login && <span>{profile.account.login}</span>}
+                      <strong title={profile.label}>{profile.label}</strong>
+                      {profile.account?.login && <span title={profile.account.login}>{profile.account.login}</span>}
                     </div>
                     <div class="account-panel__meta">
                       {profile.account?.plan && <span class="account-panel__plan">{profile.account.plan}</span>}
@@ -1383,6 +1374,17 @@ function Workspace({ account, signOut, refreshAccount }: {
             })}
           </>}
         </div>
+        {dialog === 'model' && <div class="model-dialog__footer">
+          {chat && efforts.length > 0 && <div class="segmented" role="group" aria-label="Уровень усилия">
+            {['low', 'medium', 'high', 'xhigh', 'max'].map(effort => <button key={effort} aria-pressed={chat.effort === effort}
+              disabled={!chat.canManage || !efforts.includes(effort)}
+              class={`segmented__btn${chat.effort === effort ? ' is-active' : ''}`} onClick={() => {
+                void api.profile(id, chat.profileId, { effort }).then(value => patchChat(id, value)).catch(report)
+              }}>{effort === 'medium' ? 'med' : effort}</button>)}
+          </div>}
+          <label class="carry-context" title="Перенести подтверждённый текст в новый сеанс"><input type="checkbox" checked={carryContext}
+            onChange={event => setCarryContext(event.currentTarget.checked)} />Перенести контекст</label>
+        </div>}
     </Modal>}
 
     {image && <div class="lightbox" role="dialog" aria-modal="true" aria-label="Просмотр изображения">

@@ -133,8 +133,12 @@ export function storeDraft(db: Db, user: string, chatId: string, draft: Draft) {
 export function messageCounts(db: Db, chatId: string, lastReadSeq: number) {
   return db.prepare(`SELECT
     (SELECT count(*) FROM messages WHERE chat_id=? AND bridge_staging<>${bridgeStage.hidden} AND role='assistant' AND row_id>?) AS unread_count,
-    (SELECT count(*) FROM messages WHERE chat_id=? AND bridge_staging<>${bridgeStage.hidden} AND needs_answer=1) AS question_count`)
-    .get(chatId, lastReadSeq, chatId) as { unread_count: number; question_count: number }
+    (SELECT count(*) FROM messages WHERE chat_id=? AND bridge_staging<>${bridgeStage.hidden} AND needs_answer=1
+      AND row_id > COALESCE((
+        SELECT MAX(h.row_id) FROM messages h WHERE h.chat_id=?
+          AND h.role='user' AND COALESCE(h.sender_kind, 'human')='human'
+      ), 0)) AS question_count`)
+    .get(chatId, lastReadSeq, chatId, chatId) as { unread_count: number; question_count: number }
 }
 
 export function jumpMessage(db: Db, chatId: string, mode: JumpMode, direction: 'up' | 'down', from?: string, before?: number, user?: string) {
