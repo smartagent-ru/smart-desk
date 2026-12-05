@@ -972,7 +972,7 @@ function Workspace({ account, signOut, refreshAccount }: {
             <h1 class="chat-header__title" title={chat && `${chat.title} · ${drivers[chat.driver]} · ${chat.profileLabel}`}>
               {chat?.title ?? 'Cockpit Lite'}
             </h1>
-            {chat?.bridgeEnabled && <span class="bridge-badge">⇄ Мост</span>}
+            {chat?.bridgeEnabled && <span class="bridge-badge" title="Двусторонняя синхронизация со старым Пультом">⇄ Синхр.</span>}
             {chat && running && <span class="live-badge" title={liveAction(chat)}>
               <span class="pulse-dot" aria-hidden="true" /><span class="live-badge__label">Работает</span>
             </span>}
