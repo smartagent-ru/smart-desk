@@ -83,6 +83,7 @@ cwd = "."
 # resume = true  # Native transcripts only, using the same CLI profile.
 # native_id = "example-native-session"
 # bridge_send_command = ["chat-send", "{native_id}", "{text}"]  # Optional. Text is appended if omitted.
+# {sender_label} expands to the stored display label. {message_id} identifies the message for exact echo matching.
 
 # A shared file or command returns {"accounts":{"default":{"fiveHour":25,"weekly":40,"updatedAt":"2026-01-01T10:00:00Z"}}}.
 # Alternatively use [[quotas.sources]] and set profile to read one flat account object.

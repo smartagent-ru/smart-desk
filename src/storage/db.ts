@@ -175,6 +175,8 @@ export function transaction<T>(db: DatabaseSync, run: () => T): T {
   }
 }
 export const databaseName = 'cockpit.db'
+// Earlier releases withheld staged bridge rows, including rows whose old echo had a service header.
+export const bridgeStage = { hidden: 1, visible: 2 } as const
 export function openDb(dataDir: string) {
   if (dataDir !== ':memory:') mkdirSync(dataDir, { recursive: true, mode: 0o700 })
   return openDbFile(dataDir === ':memory:' ? dataDir : join(dataDir, databaseName))

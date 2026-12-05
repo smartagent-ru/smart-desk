@@ -13,7 +13,19 @@ test('release RSS and responsive real REST/WS UI', { timeout: 90_000 }, async t 
   const quotaFile = join(directory, 'quotas.json')
   const note = join(directory, 'notes.md')
   const noteUrl = '/api/files?' + new URLSearchParams({ path: note })
+  const bridgeTranscript = join(directory, 'bridge.jsonl')
+  const bridgeScript = join(directory, 'bridge.mjs')
   await writeFile(note, 'Synthetic preview')
+  await writeFile(bridgeTranscript, JSON.stringify({ id: 'legacy-seed', role: 'assistant', text: 'История моста', createdAt: 1 }) + '\n')
+  await writeFile(bridgeScript, `
+import { appendFile } from 'node:fs/promises'
+const [file, text] = process.argv.slice(2)
+const at = Date.now()
+await appendFile(file, [
+  { id: 'input', role: 'user', text: '\\u2063\\u200c\\u200b\\u200c\\u2063' + text, createdAt: at },
+  { id: 'reply', role: 'assistant', text: 'Ответ через мост', createdAt: at + 1 }
+].map(row => JSON.stringify(row) + '\\n').join(''))
+`)
   await writeFile(quotaFile, JSON.stringify({ fiveHour: 12, weekly: 35 }))
   const codexLog = JSON.stringify(join(directory, 'codex.ndjson'))
   await writeFile(config, `
@@ -30,6 +42,15 @@ env = { FAKE_CODEX_LOG = ${codexLog}, FAKE_CODEX_QUOTAS = "1" }
 [[quotas.sources]]
 profile = "default"
 file = ${JSON.stringify(quotaFile)}
+
+[[legacy.sources]]
+id = "smoke-bridge"
+chat_id = "smoke-bridge"
+native_id = "native-fixture"
+title = "Чат моста"
+owner = "local"
+file = ${JSON.stringify(bridgeTranscript)}
+bridge_send_command = ${JSON.stringify([process.execPath, bridgeScript, bridgeTranscript, '{text}'])}
 `)
   const server = spawn('./start.sh', ['start'], {
     env: { ...process.env, COCKPIT_CONFIG: config, COCKPIT_DATA_DIR: directory, COCKPIT_PORT: '0', COCKPIT_IDLE_MINUTES: '0',
@@ -56,6 +77,29 @@ file = ${JSON.stringify(quotaFile)}
     return output.match(/listening at (http:\/\/127\.0\.0\.1:\d+)/)?.[1]
   })
   assert.equal((await fetch(address + '/api/health')).status, 200)
+  await t.test('public PWA files have the expected MIME types and icon sizes', async () => {
+    const files = [
+      ['/manifest.webmanifest', 'application/manifest+json'],
+      ['/sw.js', 'application/javascript'],
+      ['/icon-192.png', 'image/png', 192],
+      ['/icon-512.png', 'image/png', 512],
+      ['/apple-touch-icon.png', 'image/png', 180]
+    ]
+    for (const [path, mime, size] of files) {
+      const response = await fetch(address + path, { redirect: 'manual' })
+      assert.equal(response.status, 200, path)
+      assert.equal(response.headers.get('content-type').split(';')[0], mime, path)
+      if (size) {
+        const data = Buffer.from(await response.arrayBuffer())
+        assert.equal(data.subarray(0, 8).toString('hex'), '89504e470d0a1a0a', path)
+        assert.deepEqual([data.readUInt32BE(16), data.readUInt32BE(20)], [size, size], path)
+      } else if (path === '/manifest.webmanifest') {
+        const manifest = await response.json()
+        assert.equal(manifest.display, 'standalone')
+        assert.ok(manifest.icons.some(icon => icon.purpose === 'maskable'))
+      } else assert.match(await response.text(), /addEventListener\('fetch'/)
+    }
+  })
   async function memory() {
     const status = await readFile(`/proc/${server.pid}/status`, 'utf8')
     const kib = Number(status.match(/^VmRSS:\s+(\d+)\s+kB/m)?.[1])
@@ -83,6 +127,17 @@ file = ${JSON.stringify(quotaFile)}
     body: JSON.stringify({ password: operatorPassword, displayName: 'Оператор теста' }) })).status, 200)
   const first = await post('/api/chats', { title: 'Проверка релиза' })
   await post('/api/chats', { title: 'Заметки' })
+  await until(async () => {
+    const chats = await proxyFetch(address + '/api/chats').then(response => response.json())
+    return chats.some(chat => chat.id === 'smoke-bridge')
+  })
+  const archiveBridge = async archived => {
+    const response = await proxyFetch(address + '/api/chats/smoke-bridge', {
+      method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ archived })
+    })
+    assert.equal(response.status, 200)
+  }
+  await archiveBridge(true)
   await post(`/api/chats/${first.id}/messages`, { text: 'Начальная проверка', clientMessageId: 'smoke-seed' })
   await until(async () => {
     const { messages } = await proxyFetch(address + `/api/chats/${first.id}/messages`).then(response => response.json())
@@ -123,12 +178,19 @@ file = ${JSON.stringify(quotaFile)}
         await page.getByLabel('Пароль', { exact: true }).fill(operatorPassword)
         await page.getByRole('button', { name: 'Войти', exact: true }).click()
         await page.getByRole('heading', { name: 'Проверка релиза' }).waitFor()
+        assert.equal(await page.locator('.composer').evaluate(element => {
+          const inset = (element.parentElement.getBoundingClientRect().width - element.getBoundingClientRect().width) / 2
+          return inset === (innerWidth < 720 ? 8 : 16)
+        }), true)
         page.on('console', message => {
           if (message.type() === 'error') consoleErrors.push(message.text() + ' ' + message.location().url.replace(address, ''))
         })
         if (width === 390) {
           const sidebar = page.getByRole('complementary', { name: 'Список чатов' })
           await page.getByRole('button', { name: 'Открыть список чатов' }).click()
+          await sidebar.locator('.chat-item').first().waitFor()
+          assert.equal(await sidebar.locator('.chat-item').first().evaluate(element =>
+            element.children.length === 2 && element.offsetHeight >= 44 && element.offsetHeight <= 48), true)
           await sidebar.getByRole('button', { name: 'Пользователи' }).click()
           const accounts = page.getByRole('dialog', { name: 'Пользователи' })
           await accounts.getByLabel('Логин', { exact: true }).fill('smoke-viewer')
@@ -594,6 +656,59 @@ file = ${JSON.stringify(quotaFile)}
       } finally { await page.close() }
     })
   }
+  await t.test('bridge send appears during WebSocket reconnect and merges the legacy echo', async () => {
+    const page = await browser.newPage()
+    try {
+      let reconnect = false
+      await page.routeWebSocket('**/ws*', socket => {
+        if (reconnect) socket.connectToServer()
+        else socket.close({ code: 1013 })
+      })
+      await archiveBridge(false)
+      await post('/api/chats/smoke-bridge/queue/pause', { paused: true })
+      await page.goto(address + '/?chat=smoke-bridge')
+      await page.getByLabel('Логин', { exact: true }).fill('local')
+      await page.getByLabel('Пароль', { exact: true }).fill(operatorPassword)
+      await page.getByRole('button', { name: 'Войти', exact: true }).click()
+      await page.getByText('Восстанавливаем соединение').waitFor()
+      const feed = page.getByRole('region', { name: 'Лента сообщений' })
+      await feed.getByText('История моста', { exact: true }).waitFor()
+      const input = 'Отправлено через мост'
+      const bubble = page.locator('.msg--user .msg__text').getByText(input, { exact: true })
+      await page.getByRole('textbox', { name: 'Текст сообщения' }).fill(input)
+      await page.getByRole('button', { name: 'Отправить сообщение' }).click()
+      await bubble.waitFor()
+      assert.equal(await bubble.count(), 1)
+      assert.equal(await page.getByText('Восстанавливаем соединение').isVisible(), true)
+      const messageId = await bubble.locator('xpath=ancestor::article').getAttribute('data-msg-id')
+      reconnect = true
+      await post('/api/chats/smoke-bridge/queue/pause', { paused: false })
+      await feed.getByText('Ответ через мост', { exact: true }).waitFor()
+      assert.equal(await bubble.count(), 1)
+      assert.equal(await bubble.locator('xpath=ancestor::article').getAttribute('data-msg-id'), messageId)
+      assert.equal(await page.getByText(/Служба «node»/).count(), 0)
+    } finally { await page.close() }
+  })
+  await t.test('service worker serves the cached shell offline and never caches API responses', async () => {
+    const page = await browser.newPage()
+    try {
+      await page.goto(address)
+      await page.waitForFunction(() => navigator.serviceWorker.controller?.scriptURL.endsWith('/sw.js'))
+      await page.reload()
+      assert.equal(await page.evaluate(async () => {
+        const [icon, health] = await Promise.all([fetch('/icon-192.png'), fetch('/api/health')])
+        return icon.ok && health.ok && !(await caches.match('/api/health'))
+      }), true)
+      await page.context().setOffline(true)
+      assert.equal((await page.reload()).fromServiceWorker(), true)
+      assert.equal(await page.evaluate(async () => {
+        const icon = await fetch('/icon-192.png')
+        const healthAvailable = await fetch('/api/health').then(() => true, () => false)
+        const shellCached = Boolean(await caches.match('/'))
+        return icon.ok && shellCached && !healthAvailable
+      }), true)
+    } finally { await page.close() }
+  })
   await until(async () => (await readFile(`/proc/${server.pid}/task/${server.pid}/children`, 'utf8')).trim() === '')
   t.diagnostic(`release pid=${server.pid} after UI turns ${await memory()}`)
 })

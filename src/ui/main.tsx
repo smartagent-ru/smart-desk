@@ -397,10 +397,9 @@ function Workspace({ account, signOut, refreshAccount }: {
       if (receipt.bridged) {
         if (receipt.status === 'delivered') toast('Доставлено через мост')
         if (receipt.status === 'uncertain') setBridgeFailure(receipt)
-      } else {
-        usePage({ ...pageRef.current, messages: pageRef.current.messages.map(message =>
-          message.id === receipt.messageId ? { ...message, receipt } : message) })
       }
+      usePage({ ...pageRef.current, messages: pageRef.current.messages.map(message =>
+        message.id === receipt.messageId ? { ...message, receipt } : message) })
     } else if (frame.type === 'draft') book.receive(frame.chatId, frame.payload as Draft)
     else if (frame.type === 'goal') {
       const value = frame.payload as Goal | null
@@ -628,11 +627,13 @@ function Workspace({ account, signOut, refreshAccount }: {
         if (waveDialog === 'editor') setWaveDialog(null)
         void refreshQueue(chatId).catch(report)
       }
-      if (!receipt.bridged && selected.current === chatId && !pageRef.current.messages.some(message => message.id === receipt.messageId)) {
-        append({ id: receipt.messageId, role: 'user', senderKind: 'human', senderLabel: account.displayName,
+      if (selected.current === chatId && !pageRef.current.messages.some(message => message.id === receipt.messageId)) {
+        if (receipt.message) append(receipt.message)
+        else if (!receipt.bridged) append({ id: receipt.messageId, role: 'user', senderKind: 'human', senderLabel: account.displayName,
           text: saved.text, attachments: saved.attachments,
           quote: saved.quote, receipt, attachmentInfo: saved.attachments.map(file => attachmentInfo[file]).filter(Boolean), createdAt: Date.now() })
       }
+      if (receipt.bridged && selected.current === chatId) void jumpBottom().catch(report)
       await book.sent(chatId, saved)
     } finally { setSending(false) }
   }
@@ -799,6 +800,9 @@ function Workspace({ account, signOut, refreshAccount }: {
                 {group.entries.map(entry => {
                   const draggable = canWrite && entry.owner && !group.archive
                   const marker = dropTarget?.row === entry.id ? dropTarget.after ? ' is-drop-after' : ' is-drop-before' : ''
+                  const status = statusLabel(entry) + (entry.activeGoal ? ' · Цель активна' : '')
+                  const symbol = entry.sleeping ? '☾' : processLabels[entry.processState] ? '◷' :
+                    entry.approvals.length ? '⚠' : entry.progress ? '●' : '○'
                   return <div key={entry.id} role="listitem" class={`chat-row${marker}`}
                     onDragOver={draggable ? event => acceptDrag(event, group.folder, entry.id) : undefined}
                     onDrop={draggable ? event => dropChat(event, group.folder, entry.id) : undefined}>
@@ -812,17 +816,17 @@ function Workspace({ account, signOut, refreshAccount }: {
                       }} onDragEnd={endDrag}>⋮⋮</span>}
                     <button class={`chat-item${entry.id === id ? ' is-active' : ''}`} onClick={() => select(entry.id)}
                         aria-current={entry.id === id ? 'page' : undefined}>
-                      <span class="chat-item__top"><span class="chat-item__title-wrap"><span class="chat-item__title">
-                        {entry.pinned && '📎 '}{entry.title}</span></span><time class="chat-item__time"
-                          dateTime={new Date(entry.updatedAt).toISOString()}>{chatTime(entry.updatedAt)}</time></span>
-                      <span class="chat-item__preview">{entry.preview || 'История пока пуста'}</span>
-                      <span class="chat-item__bottom">
-                        <span class={`status-tag status-tag--${entry.progress ? 'running' : entry.sleeping ? 'asleep' : 'ready'}`}>
-                          {statusLabel(entry)}
-                        </span>
+                      <span class="chat-item__top">
+                        {entry.pinned && <span class="chat-item__pin" role="img" aria-label="Закреплён">📎</span>}
+                        <span class="chat-item__title">{entry.title}</span>
+                        <time class="chat-item__time" dateTime={new Date(entry.updatedAt).toISOString()}>{chatTime(entry.updatedAt)}</time>
                         {entry.unread_count > 0 && <span class="unread-badge" aria-label={`Непрочитанных: ${entry.unread_count}`}>{entry.unread_count}</span>}
                         {entry.question_count > 0 && <span class="question-badge" aria-label={`Нужен ваш ответ: ${entry.question_count}`}>❓ {entry.question_count}</span>}
-                        {entry.activeGoal && <span class="goal-chip">Цель активна</span>}
+                      </span>
+                      <span class="chat-item__bottom">
+                        <span class={`chat-item__status${symbol === '●' ? ' is-running' : ''}`} role="img"
+                          aria-label={status} title={status}>{symbol}</span>
+                        <span class="chat-item__preview">{entry.preview || 'История пока пуста'}</span>
                       </span>
                     </button>
                   </div>
@@ -1322,3 +1326,4 @@ function App() {
 }
 
 render(<App />, document.getElementById('app')!)
+if ('serviceWorker' in navigator) void navigator.serviceWorker.register('/sw.js').catch(() => {})

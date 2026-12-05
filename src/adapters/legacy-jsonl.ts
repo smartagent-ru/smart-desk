@@ -1,4 +1,4 @@
-import { classifySender } from '../storage/senders.js'
+import { classifySender, visibleMessageText } from '../storage/senders.js'
 import { createHash, randomUUID } from 'node:crypto'
 import { open, realpath } from 'node:fs/promises'
 import { isAbsolute, relative, resolve } from 'node:path'
@@ -189,7 +189,7 @@ export async function importJsonl(db: Db, source: ImportSource, hub?: Hub, files
         const at = explicit ?? (claude ? lastTimestamp : null) ?? fallbackTime
         const measured = (!claude || value) && contextUsage(frame, source, profile)
         if (measured) usage = { ...measured, at }
-        if (!value || (!value.text.trim() && !value.attachments.length)) {
+        if (!value || (!visibleMessageText(value.text).trim() && !value.attachments.length)) {
           skipped++
           continue
         }
@@ -224,12 +224,12 @@ export async function importJsonl(db: Db, source: ImportSource, hub?: Hub, files
         const fallback = bridgeCommand?.every(arg => !arg.includes('{message_id}'))
         const matchBridge = bridgeCommand && db.prepare(`SELECT m.id FROM queue_items q
           JOIN messages m ON m.id=q.message_id
-          WHERE q.chat_id=? AND q.bridge_source=? AND q.status='delivered' AND m.bridge_staging=1
+          WHERE q.chat_id=? AND q.bridge_source=? AND q.status='delivered' AND m.bridge_staging<>0
           AND (m.id=? OR (?=1 AND m.text=? AND q.started_at<=?)) ORDER BY m.id=? DESC,q.position LIMIT 1`)
         let lastInserted = 0
         for (const { value, key, ids, at } of records) {
           const id = randomUUID()
-          const body = value.text || '[Изображение]'
+          const body = visibleMessageText(value.text) || '[Изображение]'
           if (value.role === 'user' && matchBridge) {
             const explicitId = value.key ?? ''
             const staged = matchBridge.get(source.chatId, source.id, explicitId, Number(fallback), body,
@@ -244,7 +244,7 @@ export async function importJsonl(db: Db, source: ImportSource, hub?: Hub, files
               continue
             }
           }
-          const sender = classifySender(value.role, body)
+          const sender = classifySender(value.role, value.text)
           const row = db.prepare(`INSERT INTO messages(id,chat_id,segment_id,role,text,source_key,created_at,sender_kind,sender_label,sender_source)
             VALUES (?,?,?,?,?,?,?,?,?,?) ON CONFLICT(chat_id,source_key) DO NOTHING`)
             .run(id, source.chatId, segment, value.role, body, key, at,

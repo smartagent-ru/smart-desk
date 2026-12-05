@@ -6,9 +6,9 @@ import { constants } from 'node:fs'
 import { open, realpath, stat } from 'node:fs/promises'
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { databaseName, openDb, transaction } from '../storage/db.js'
+import { bridgeStage, databaseName, openDb, transaction } from '../storage/db.js'
 import { Attachments, maxAttachmentBytes } from '../storage/attachments.js'
-import { canAccessChat, chatById, createChat, history, messageCounts, jumpMessage, quoteFor, readDraft, storeDraft, type Chat } from '../storage/history.js'
+import { canAccessChat, chatById, createChat, history, messageById, messageCounts, jumpMessage, quoteFor, readDraft, storeDraft, type Chat } from '../storage/history.js'
 import { createDrivers, modelCapabilities } from '../drivers/registry.js'
 import type { Driver } from '../drivers/types.js'
 import { HttpError } from '../core/errors.js'
@@ -225,7 +225,7 @@ export async function createServer(config: Config, driver?: Driver) {
   function summary(chat: Chat, account: UserAccount): ChatSummary {
     const user = account.id
     const profile = config.profiles[chat.profile_id]
-    const latest = db.prepare(`SELECT text,role,created_at FROM messages WHERE chat_id=? AND bridge_staging=0
+    const latest = db.prepare(`SELECT text,role,created_at FROM messages WHERE chat_id=? AND bridge_staging<>${bridgeStage.hidden}
       ORDER BY created_at DESC,row_id DESC LIMIT 1`).get(chat.id)
     const prefs = db.prepare('SELECT last_read_seq,pinned FROM user_chats WHERE user_id=? AND chat_id=?').get(user, chat.id)
     const counts = messageCounts(db, chat.id, Number(prefs?.last_read_seq ?? 0))
@@ -494,7 +494,8 @@ export async function createServer(config: Config, driver?: Driver) {
     if (data.pinned !== undefined) writable(request)
     transaction(db, () => {
       const old = db.prepare('SELECT pinned,seen_at,last_read_seq FROM user_chats WHERE user_id=? AND chat_id=?').get(user, chat.id)
-      const latest = data.seen === true && db.prepare('SELECT max(row_id) AS seq FROM messages WHERE chat_id=? AND bridge_staging=0').get(chat.id)
+      const latest = data.seen === true && db.prepare(`SELECT max(row_id) AS seq FROM messages
+        WHERE chat_id=? AND bridge_staging<>${bridgeStage.hidden}`).get(chat.id)
       const seen = latest ? Date.now() : Number(old?.seen_at ?? 0)
       const seq = latest ? Number(latest.seq ?? 0) : Number(old?.last_read_seq ?? 0)
       const pinned = typeof data.pinned === 'boolean' ? Number(data.pinned) : Number(old?.pinned ?? 0)
@@ -572,7 +573,7 @@ export async function createServer(config: Config, driver?: Driver) {
       quote: quoteId ? quoteFor(db, chat.id, string(quoteId, 200)) : null,
       urgent: data.urgent === undefined ? false : flag(data.urgent),
       draftRevision: data.draftRevision === undefined ? undefined : integer(data.draftRevision) })
-    return reply.code(202).send(receipt)
+    return reply.code(202).send(receipt.bridged ? { ...receipt, message: messageById(db, receipt.messageId) } : receipt)
   })
   app.post('/api/chats/:id/stop', async request => {
     const { chat } = requireChat(request)
@@ -613,7 +614,7 @@ export async function createServer(config: Config, driver?: Driver) {
     if (account.role !== 'admin' && account.allowedChats !== 'all') {
       const reference = new RegExp(`file://[^\\s<>()"'\\x60]+|${absoluteFilePath.source}`, 'gu')
       const candidates = db.prepare(`SELECT c.id,c.owner,m.text,m.sender_source AS senderSource
-        FROM messages m JOIN chats c ON c.id=m.chat_id WHERE c.deleted_at IS NULL AND m.bridge_staging=0
+        FROM messages m JOIN chats c ON c.id=m.chat_id WHERE c.deleted_at IS NULL AND m.bridge_staging<>${bridgeStage.hidden}
         AND (instr(m.text,?)>0 OR instr(m.text,'file://')>0 OR m.sender_source=?)`)
         .iterate(path, path) as Iterable<Pick<Chat, 'id' | 'owner'> & { text: string; senderSource: string | null }>
       let linked = false
@@ -733,8 +734,8 @@ export async function createServer(config: Config, driver?: Driver) {
       return type === 'chat_deleted' ? Boolean(chat && canAccessChat(current, chat)) : canRead(current, chat)
     }, since !== undefined && Number.isSafeInteger(since) && since >= 0 ? since : undefined)
   })
-  const types: Record<string, string> = { '.js': 'text/javascript', '.css': 'text/css', '.html': 'text/html',
-    '.svg': 'image/svg+xml', '.png': 'image/png' }
+  const types: Record<string, string> = { '.js': 'application/javascript', '.css': 'text/css', '.html': 'text/html',
+    '.svg': 'image/svg+xml', '.png': 'image/png', '.webmanifest': 'application/manifest+json' }
   const staticFile = async (file: string) => {
     const path = resolve(publicDir, file)
     const internal = relative(publicDir, path)
@@ -747,6 +748,12 @@ export async function createServer(config: Config, driver?: Driver) {
     const asset = await staticFile('index.html')
     return reply.type(asset.mime).header('Cache-Control', 'no-cache').send(asset.stream)
   })
+  for (const file of ['manifest.webmanifest', 'sw.js', 'icon-192.png', 'icon-512.png', 'apple-touch-icon.png']) {
+    app.get('/' + file, async (_req, reply) => {
+      const asset = await staticFile(file)
+      return reply.type(asset.mime).header('Cache-Control', 'no-cache').send(asset.stream)
+    })
+  }
   app.get('/assets/*', async (request, reply) => {
     const asset = await staticFile(join('assets', (request.params as { '*': string })['*']))
     return reply.type(asset.mime).header('Cache-Control', 'public, max-age=31536000, immutable').send(asset.stream)

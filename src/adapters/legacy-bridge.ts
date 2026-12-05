@@ -13,10 +13,14 @@ export function bridgeRoute(db: Db, source: ImportSource) {
   if (typeof nativeId === 'string') return { source, nativeId, command: source.bridgeSendCommand }
 }
 
-export function sendLegacy(route: NonNullable<ReturnType<typeof bridgeRoute>>, text: string, messageId: string, signal: AbortSignal) {
+export function sendLegacy(route: NonNullable<ReturnType<typeof bridgeRoute>>, input: {
+  text: string; messageId: string; senderLabel: string
+}, signal: AbortSignal) {
+  const { text, messageId, senderLabel } = input
+  const values = { native_id: route.nativeId, message_id: messageId, text, sender_label: senderLabel }
   const hasText = route.command.some(arg => arg.includes('{text}'))
   const [command, ...args] = route.command.map(arg =>
-    arg.replace(/\{(native_id|message_id|text)\}/g, (_match, field) => field === 'native_id' ? route.nativeId : field === 'message_id' ? messageId : text))
+    arg.replace(/\{(native_id|message_id|text|sender_label)\}/g, (_match, field: keyof typeof values) => values[field]))
   if (!hasText) args.push(text)
   return exec(command, args, { timeout: 15_000, signal, shell: false })
 }

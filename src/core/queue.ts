@@ -3,7 +3,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import type { ApprovalDecision, Driver, DriverEvent, DriverSession, GoalAction } from '../drivers/types.js'
 import type { Account, Approval, Goal, Progress, Quote, Receipt, QueueView, Sender, ToolStep, TurnOutcome } from '../shared/protocol.js'
 import type { Attachments } from '../storage/attachments.js'
-import { transaction, type Db } from '../storage/db.js'
+import { bridgeStage, transaction, type Db } from '../storage/db.js'
 import { attachmentIds, canAccessChat, chatById, messageById, readDraft, receipt, storeChatUsage, storeDraft, type QueueRow } from '../storage/history.js'
 import { allowed, type Config, type DriverName } from './config.js'
 import { userById } from '../storage/users.js'
@@ -102,17 +102,15 @@ export class Queue {
       const now = Date.now()
       this.db.prepare(`INSERT INTO messages(id,chat_id,author,role,text,quote_id,quote_text,created_at,sender_kind,sender_label,sender_source,bridge_staging)
         VALUES (?,?,?,'user',?,?,?,?,?,?,?,?)`).run(messageId, chatId, user, text, quote?.messageId ?? null, quote?.text ?? null, now,
-          attribution.senderKind, attribution.senderLabel ?? null, attribution.senderSource ?? null, Number(Boolean(route)))
+          attribution.senderKind, attribution.senderLabel ?? null, attribution.senderSource ?? null, route ? bridgeStage.visible : 0)
       const link = this.db.prepare('INSERT INTO message_attachments VALUES (?,?,?)')
       attachments.forEach((id, index) => link.run(messageId, id, index))
       this.db.prepare(`INSERT INTO queue_items(ticket,chat_id,author,client_id,message_id,input_hash,metadata,status,urgent,bridge_source)
         VALUES (?,?,?,?,?,?,?,'queued',?,?)`).run(ticket, chatId, user, clientMessageId, messageId, hash,
           metadata ? JSON.stringify(metadata) : null, Number(urgent), route?.source.id ?? null)
+      this.db.prepare('UPDATE chats SET updated_at=? WHERE id=?').run(now, chatId)
+      this.hub.append(chatId, 'message', messageById(this.db, messageId))
       if (route) this.publish(this.get(ticket))
-      else {
-        this.db.prepare('UPDATE chats SET updated_at=? WHERE id=?').run(now, chatId)
-        this.hub.append(chatId, 'message', messageById(this.db, messageId))
-      }
       if (draftRevision !== undefined && readDraft(this.db, user, chatId).revision === draftRevision) {
         const draft = storeDraft(this.db, user, chatId, { revision: draftRevision, text: '', quote: null, attachments: [] })
         this.hub.append(chatId, 'draft', draft, user)
@@ -157,8 +155,9 @@ export class Queue {
       } else {
         if (!text.trim() && !attachmentIds(this.db, row.message_id).length) throw new HttpError(400, 'Message or attachment required')
         this.db.prepare('UPDATE messages SET text=? WHERE id=?').run(text, row.message_id)
-        if (row.bridge_source) this.hub.append(chatId, 'queue', {})
-        else this.hub.append(chatId, 'message_updated', messageById(this.db, row.message_id))
+        const message = messageById(this.db, row.message_id)
+        if (message) this.hub.append(chatId, 'message_updated', message)
+        else this.hub.append(chatId, 'queue', {})
       }
       return receipt(this.get(ticket))
     })
@@ -499,10 +498,11 @@ export class Queue {
     let retrySafe = !route
     this.hub.notify()
     if (route) {
-      const input = this.db.prepare('SELECT text FROM messages WHERE id=?').get(row.message_id)!
+      const input = this.db.prepare('SELECT text,sender_label FROM messages WHERE id=?').get(row.message_id)!
       try {
         await this.legacy?.beforeSend(route.source.id)
-        await sendLegacy(route, String(input.text), row.message_id, this.shutdown.signal)
+        await sendLegacy(route, { text: String(input.text), messageId: row.message_id,
+          senderLabel: String(input.sender_label ?? row.author) }, this.shutdown.signal)
         accepted = true
       } catch (error) {
         const code = (error as NodeJS.ErrnoException).code

@@ -79,15 +79,16 @@ test('bridge dispatch uses literal arguments and imports canonical history with 
   const bridgeLog = join(directory, 'bridge.ndjson')
   const script = join(directory, 'bridge.mjs')
   await Promise.all([
-    writeFile(transcript, line({ id: 'initial', role: 'assistant', text: 'Archive', createdAt: 1 })),
+    writeFile(transcript, line({ uuid: 'initial', type: 'assistant', message: { content: 'Archive' }, timestamp: 1000 })),
     writeFile(script, `
 import { appendFile } from 'node:fs/promises'
-const [log, transcript, target, text] = process.argv.slice(2)
-await appendFile(log, JSON.stringify([target, text, process.argv.length]) + '\\n')
+const [log, transcript, target, sender, text] = process.argv.slice(2)
+await appendFile(log, JSON.stringify([target, sender, text, process.argv.length]) + '\\n')
 const at = Date.now()
+const marker = text === 'Mail follows bridge' ? '\\u200c\\u200c' : '\\u2063\\u200c\\u200b\\u200c\\u2063'
 await appendFile(transcript, [
-  { id: 'input:' + at, role: 'user', text, createdAt: at },
-  { id: 'reply:' + at, role: 'assistant', text: 'Bridge reply', createdAt: at + 1 }
+  { uuid: 'input:' + at, type: 'user', message: { content: marker + text }, timestamp: new Date(at).toISOString() },
+  { uuid: 'reply:' + at, type: 'assistant', message: { content: 'Bridge reply' }, timestamp: new Date(at + 1000).toISOString() }
 ].map(row => JSON.stringify(row) + '\\n').join(''))
 `)
   ])
@@ -96,8 +97,8 @@ await appendFile(transcript, [
 env = { FAKE_STATE = ${JSON.stringify(directLog)} }
 [legacy]
 poll_interval_ms = 0
-${legacySource(transcript, 'bridge_send_command = ' +
-    JSON.stringify([process.execPath, script, bridgeLog, transcript, 'id={native_id}']))}
+${legacySource(transcript, 'format = "claude"\nbridge_send_command = ' +
+    JSON.stringify([process.execPath, script, bridgeLog, transcript, 'id={native_id}', 'from={sender_label}']))}
 `)
   assert.equal(config.legacyPollIntervalMs, 0)
   const get = async () => (await call(chatPath + '/messages')).json<{ messages: HistoryMessage[] }>().messages
@@ -106,8 +107,12 @@ ${legacySource(transcript, 'bridge_send_command = ' +
   assert.equal(summary.bridgeEnabled, true)
   const text = 'literal "${text}" $(fixture)\nещё строка'
   const input = { text, clientMessageId: 'bridge-client-id' }
-  const queued = (await call(chatPath + '/messages', input)).json<Receipt>()
+  const response = await call(chatPath + '/messages', input)
+  assert.equal(response.statusCode, 202)
+  const queued = response.json<Receipt & { message: HistoryMessage }>()
   assert.deepEqual([queued.status, queued.receiptKind, queued.bridged], ['queued', 'sqlite', true])
+  assert.deepEqual([queued.message.id, queued.message.text, queued.message.receipt?.status], [queued.messageId, text, 'queued'])
+  assert.equal((await get()).filter(row => row.id === queued.messageId).length, 1)
   await until(() => db.prepare("SELECT 1 FROM queue_items WHERE ticket=? AND status='delivered'").get(queued.ticket))
   const delivered = (await call(chatPath + '/messages', input)).json<Receipt>()
   assert.deepEqual([delivered.ticket, delivered.status, delivered.nativeId, delivered.outcome],
@@ -116,8 +121,9 @@ ${legacySource(transcript, 'bridge_send_command = ' +
   const history = await get()
   assert.deepEqual(history.map(row => row.text), ['Archive', text, 'Bridge reply'])
   assert.deepEqual([history[1].id, history[1].senderKind, history[1].senderLabel], [queued.messageId, 'human', 'alice'])
-  assert.equal(db.prepare('SELECT author FROM messages WHERE id=?').get(queued.messageId)?.author, 'alice')
-  assert.deepEqual(JSON.parse((await readFile(bridgeLog, 'utf8')).trim()), ['id=fixture-native', text, 6])
+  assert.deepEqual({ ...db.prepare('SELECT author,text,bridge_staging FROM messages WHERE id=?').get(queued.messageId) },
+    { author: 'alice', text, bridge_staging: 0 })
+  assert.deepEqual(JSON.parse((await readFile(bridgeLog, 'utf8')).trim()), ['id=fixture-native', 'from=alice', text, 7])
   await assert.rejects(readFile(directLog), { code: 'ENOENT' })
 
   assert.equal((await call(chatPath + '/prefs', { bridgeEnabled: 0 }, 'PATCH')).json().bridgeEnabled, false)
@@ -129,9 +135,17 @@ ${legacySource(transcript, 'bridge_send_command = ' +
   const mail = { text: 'Mail follows bridge', clientMessageId: 'mail' }
   const mailTicket = (await call('/api/sessions/fixture-native/queue', mail)).json<Receipt>()
   assert.equal(mailTicket.bridged, true)
-  await until(async () => (await get()).some(row => row.text === mail.text))
+  await until(() => db.prepare('SELECT 1 FROM messages WHERE id=? AND bridge_staging=0').get(mailTicket.messageId))
   assert.equal((await get()).filter(row => row.text === mail.text).length, 1)
+  assert.equal(db.prepare('SELECT text FROM messages WHERE id=?').get(mailTicket.messageId)?.text, mail.text)
   assert.doesNotMatch(await readFile(directLog, 'utf8'), /Mail follows bridge/)
+
+  await call(chatPath + '/queue/pause', { paused: true })
+  const oldInput = { text: 'Earlier pending bridge entry', clientMessageId: 'earlier-bridge' }
+  const earlier = (await call(chatPath + '/messages', oldInput)).json<Receipt>()
+  db.prepare('UPDATE messages SET bridge_staging=1 WHERE id=?').run(earlier.messageId)
+  assert.ok(!(await get()).some(row => row.id === earlier.messageId))
+  assert.equal((await call(chatPath + '/messages', oldInput)).json().message, undefined)
 })
 
 test('legacy polling tails a partial append and announces new history and usage over WebSocket', async t => {

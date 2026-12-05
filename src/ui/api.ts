@@ -64,7 +64,8 @@ export const api = {
   messages: (id: string, options: Record<string, string> = {}, signal?: AbortSignal) =>
     request<Page>(chat(id) + '/messages?' + new URLSearchParams(options), 'GET', undefined, signal),
   send: (id: string, input: { clientMessageId: string; text: string; attachments: string[];
-    quoteId?: string; draftRevision?: number; urgent?: boolean }) => request<Receipt>(chat(id) + '/messages', 'POST', input),
+    quoteId?: string; draftRevision?: number; urgent?: boolean }) =>
+    request<Receipt & { message?: HistoryMessage }>(chat(id) + '/messages', 'POST', input),
   retry: (id: string, ticket: string, confirm: boolean) =>
     request<Receipt>(chat(id) + '/retry/' + encodeURIComponent(ticket), 'POST', { confirm }),
   stop: (id: string, ticket: string) => request(chat(id) + '/stop', 'POST', { ticket }),

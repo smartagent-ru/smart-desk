@@ -1,6 +1,7 @@
 import type { Sender } from '../shared/protocol.js'
 
-const liveMarker = /^(?:\u2063\u200c\u200b\u200c\u2063|\u200c\u200c)/
+const liveMarkers = /\u2063\u200c\u200b\u200c\u2063|\u200c\u200c/g
+const startsWithLiveMarker = new RegExp(`^(?:${liveMarkers.source})`)
 const chatPrefix = /^(?:✉️?\s*)?От чата\s+/
 const scriptPrefixes: [RegExp, string][] = [
   [/^🤖 Служба/, 'Служба'],
@@ -14,11 +15,11 @@ const scriptPrefixes: [RegExp, string][] = [
 ]
 const scriptPath = /(?:^|[\s«"'\x60(=])((?:\/[\p{L}\p{N}_.@+-]+)+\.(?:py|sh|bash|js|mjs|cjs|ts|rb|pl|php))(?=$|[\s»"'\x60):,;])/imu
 
-export function visibleMessageText(text: string) { return text.replace(liveMarker, '') }
+export function visibleMessageText(text: string) { return text.replace(liveMarkers, '') }
 
 export function classifySender(role: 'user' | 'assistant', text: string, author?: string | null): Sender {
   if (role === 'assistant') return { senderKind: 'agent', senderLabel: 'Агент' }
-  if (!liveMarker.test(text)) {
+  if (!startsWithLiveMarker.test(text)) {
     const input = text.trimStart()
     const chat = chatPrefix.exec(input)
     if (chat) {
