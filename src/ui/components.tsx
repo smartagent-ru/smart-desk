@@ -1,4 +1,5 @@
 import { Marked } from 'marked'
+import { useLayoutEffect, useRef, useState } from 'preact/hooks'
 import type { AttachmentInfo, HistoryMessage, Progress, Receipt } from '../shared/protocol'
 import { imageUrl } from './api'
 
@@ -12,6 +13,7 @@ const paths = {
   more: 'M10 4h.01M10 10h.01M10 16h.01',
   plus: 'M10 4v12M4 10h12',
   panel: 'M12.5 4v12M5 4h10a2.5 2.5 0 0 1 2.5 2.5v7A2.5 2.5 0 0 1 15 16H5a2.5 2.5 0 0 1-2.5-2.5v-7A2.5 2.5 0 0 1 5 4Z',
+  sidebar: 'M7.5 4v12M5 4h10a2.5 2.5 0 0 1 2.5 2.5v7A2.5 2.5 0 0 1 15 16H5a2.5 2.5 0 0 1-2.5-2.5v-7A2.5 2.5 0 0 1 5 4Z',
   image: 'M3 13l3.5 2 4.5-4 6 4m-12-11h10a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2Zm4 4a1 1 0 1 1-2 0 1 1 0 0 1 2 0',
   sun: 'M14 10a4 4 0 1 1-8 0 4 4 0 0 1 8 0Zm-4-7v1m0 12v1M3 10h1m12 0h1M5 5l1 1m8 8 1 1M5 15l1-1m8-8 1-1',
   bubble: 'M17.5 10a7.5 7.5 0 0 1-10.7 6.8L2 18l1.2-4.8A7.5 7.5 0 1 1 17.5 10Z'
@@ -68,6 +70,39 @@ function RichText({ value, copy }: { value: string; copy: (value: string) => voi
     if (file?.dataset.copyPath) copy(file.dataset.copyPath)
   }} dangerouslySetInnerHTML={{ __html: markdown.parse(value, { async: false }) }} />
 }
+
+function MessageBody({ entry, copy, expanded, toggleExpanded }: {
+  entry: HistoryMessage; copy: (text: string) => void; expanded: boolean; toggleExpanded: () => void
+}) {
+  const content = useRef<HTMLDivElement>(null)
+  const [long, setLong] = useState(false)
+  useLayoutEffect(() => {
+    const element = content.current!
+    const measure = () => setLong(element.getBoundingClientRect().height > 360)
+    measure()
+    const observer = new ResizeObserver(measure)
+    observer.observe(element)
+    return () => observer.disconnect()
+  }, [])
+  const collapsed = long && !expanded
+  const bodyId = `msg-body-${entry.id}`
+  return <>
+    <div id={bodyId} class={`msg__body${collapsed ? ' is-collapsed' : ''}`} onFocusCapture={event => {
+      const target = event.target as HTMLElement
+      if (collapsed && target.getBoundingClientRect().bottom > event.currentTarget.getBoundingClientRect().bottom - 32) {
+        toggleExpanded()
+      }
+    }}>
+      <div class="msg__body-content" ref={content}>
+        {entry.role === 'assistant' ? <RichText value={entry.text} copy={copy} /> :
+          <div class="msg__text"><p>{entry.text}</p></div>}
+      </div>
+    </div>
+    {long && <button type="button" class="text-btn msg__body-toggle" aria-controls={bodyId}
+      aria-expanded={expanded} onClick={toggleExpanded}>{expanded ? 'Свернуть' : 'Развернуть'}</button>}
+  </>
+}
+
 function ReceiptView({ receipt, retry }: { receipt: Receipt; retry: (receipt: Receipt) => void }) {
   const delivered = receipt.status === 'delivered'
   const finished = receipt.outcome !== 'pending'
@@ -92,9 +127,10 @@ export function fileLabel(id: string, info?: AttachmentInfo) {
   return info?.name ?? `Документ · ${id.split('.').at(-1)?.toUpperCase()}`
 }
 
-export function Message({ entry, jump, reply, retry, showImage, copy, copyLink }: {
+export function Message({ entry, jump, reply, retry, showImage, copy, copyLink, expanded, toggleExpanded }: {
   entry: HistoryMessage; jump: (id: string) => void; reply: (entry: HistoryMessage) => void
   retry: (entry: Receipt) => void; showImage: (id: string) => void; copy: (text: string) => void; copyLink: (id: string) => void
+  expanded: boolean; toggleExpanded: () => void
 }) {
   return <article id={`msg-${entry.id}`} data-msg-id={entry.id} tabIndex={-1}
       class={`msg msg--${entry.role === 'user' ? 'user' : 'assistant'}`}>
@@ -106,8 +142,7 @@ export function Message({ entry, jump, reply, retry, showImage, copy, copyLink }
           <span class="msg-quote__author">Цитата</span><span class="msg-quote__snippet">{entry.quote.text}</span>
         </span>
       </button>}
-      {entry.text && (entry.role === 'assistant' ? <RichText value={entry.text} copy={copy} /> :
-        <div class="msg__text"><p>{entry.text}</p></div>)}
+      {entry.text && <MessageBody entry={entry} copy={copy} expanded={expanded} toggleExpanded={toggleExpanded} />}
       {entry.attachments.map(id => isImageId(id) ? <button key={id} class="msg-image-btn" onClick={() => showImage(id)}
         aria-label="Открыть изображение"><img src={imageUrl(id)} alt="Вложение" loading="lazy" /></button> :
         <a key={id} href={imageUrl(id)} class="file-card" download>

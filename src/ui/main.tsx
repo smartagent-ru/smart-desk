@@ -13,6 +13,7 @@ type Filter = 'all' | 'running' | 'unread' | 'asleep'
 type View = { page: Page; scroll: number }
 const documents = '.txt,.md,.json,.log,.csv,.pdf,.yaml,.yml,.xml'
 const images = 'image/png,image/jpeg,image/gif,image/webp'
+const sidebarCollapsedKey = 'cockpit.sidebarCollapsed'
 const clampWidth = (width: number) => Math.round(Math.max(220, Math.min(480, width)))
 const linkedChat = () => new URL(location.href).searchParams.get('chat')
 const emptyPage: Page = { messages: [], cursor: null, nextCursor: null }
@@ -49,7 +50,8 @@ function App() {
   const [filter, setFilter] = useState<Filter>('all')
   const [folders, setFolders] = useState<Folder[]>([])
   const [folder, setFolder] = useState('')
-  const [collapsed, setCollapsed] = useState(() => localStorage.getItem('cockpit.sidebarCollapsed') === 'true')
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(() => localStorage.getItem(sidebarCollapsedKey) === 'true')
+  const [expandedMessages, setExpandedMessages] = useState(() => new Set<string>())
   const [sidebarWidth, setSidebarWidth] = useState(() => {
     const saved = Number(localStorage.getItem('cockpit.sidebarWidth'))
     return saved ? clampWidth(saved) : null
@@ -265,7 +267,7 @@ function App() {
       box.style.height = 'auto'
       box.style.height = `${Math.min(box.scrollHeight, 140)}px`
     }
-  }, [draft.text, sidebarWidth, collapsed])
+  }, [draft.text, sidebarWidth, sidebarCollapsed])
   const missingFiles = draft.attachments.filter(file => !isImageId(file) && !attachmentInfo[file]).join(',')
   useEffect(() => {
     if (!missingFiles) return
@@ -613,6 +615,7 @@ function App() {
 
   const sendDisabled = sending || Boolean(filePreview) || (!draft.text.trim() && !draft.attachments.length)
   const sendTitle = enterSends ? 'Отправить (Enter)' : 'Отправить (Ctrl+Enter / Cmd+Enter)'
+  const sidebarToggleLabel = sidebarCollapsed ? 'Показать список чатов' : 'Свернуть список чатов'
   const urgentButton = <button class="wave-urgent" aria-pressed={urgent} title="Отправить срочно"
     onClick={() => setUrgent(!urgent)}><span aria-hidden="true">⚡</span> Срочно</button>
   const composerEvents = {
@@ -621,8 +624,8 @@ function App() {
   }
 
   return <>
-    <div class="app-stage"><div class={`app-shell${collapsed ? ' is-sidebar-collapsed' : ''}`}
-      style={sidebarWidth ? { '--sidebar-w': `${sidebarWidth}px` } : undefined}>
+    <div class="app-stage"><div class={`app-shell${sidebarCollapsed ? ' is-sidebar-collapsed' : ''}`}
+      style={sidebarWidth ? { '--sidebar-resized-w': `${sidebarWidth}px` } : undefined}>
       {drawer && <button class="backdrop mobile-only" aria-label="Закрыть список чатов" onClick={closeDrawer} />}
       <aside class={`sidebar${drawer ? ' is-open' : ''}`} id="chat-sidebar" aria-label="Список чатов">
         <div class="sidebar__header">
@@ -684,7 +687,7 @@ function App() {
         </div></div>
       </aside>
 
-      {!collapsed && <div class="sidebar-splitter desktop-only" role="separator" aria-label="Ширина списка чатов"
+      {!sidebarCollapsed && <div class="sidebar-splitter desktop-only" role="separator" aria-label="Ширина списка чатов"
         aria-orientation="vertical" aria-valuemin={220} aria-valuemax={480} aria-valuenow={sidebarWidth ?? (innerWidth < 1200 ? 272 : 296)}
         aria-controls="chat-sidebar" tabIndex={0} onPointerDown={event => {
           if (event.button !== 0) return
@@ -705,12 +708,12 @@ function App() {
           <div class="chat-header__left">
             <button class="icon-btn mobile-only" aria-label="Назад к списку чатов" title="Список чатов"
               onClick={() => setDrawer(true)}><Icon name="back" /></button>
-            <button class="icon-btn desktop-only" aria-controls="chat-sidebar" aria-expanded={!collapsed}
-              aria-label={collapsed ? 'Развернуть список чатов' : 'Свернуть список чатов'}
-              title={collapsed ? 'Развернуть список чатов' : 'Свернуть список чатов'} onClick={() => {
-                setCollapsed(!collapsed)
-                localStorage.setItem('cockpit.sidebarCollapsed', String(!collapsed))
-              }}><Icon name="panel" /></button>
+            <button class="icon-btn desktop-only sidebar-toggle" aria-controls="chat-sidebar" aria-expanded={!sidebarCollapsed}
+              aria-label={sidebarToggleLabel} title={sidebarToggleLabel} onClick={() => {
+                const next = !sidebarCollapsed
+                setSidebarCollapsed(next)
+                localStorage.setItem(sidebarCollapsedKey, String(next))
+              }}><Icon name={sidebarCollapsed ? 'menu' : 'sidebar'} /></button>
             <div class="chat-header__title-wrap">
               <div class="chat-header__title-row"><h1 class="chat-header__title">{chat?.title ?? 'Cockpit Lite'}</h1>
                 {chat?.activeGoal && <button class="goal-chip" onClick={() => setPanel('goal')}>Цель активна</button>}</div>
@@ -776,7 +779,14 @@ function App() {
               const day = date(entry.createdAt)
               return <Fragment key={entry.id}>
                 {(!index || date(page.messages[index - 1].createdAt) !== day) && <div class="day-divider"><span>{day}</span></div>}
-                <Message entry={entry} {...actions} />
+                <Message entry={entry} {...actions} expanded={expandedMessages.has(entry.id)} toggleExpanded={() => {
+                  setExpandedMessages(current => {
+                    const next = new Set(current)
+                    if (next.has(entry.id)) next.delete(entry.id)
+                    else next.add(entry.id)
+                    return next
+                  })
+                }} />
               </Fragment>
             })}
             {delta && <article class="msg msg--assistant msg--streaming"><div class="msg__bubble"><div class="msg__text"><p>{delta}</p></div></div></article>}

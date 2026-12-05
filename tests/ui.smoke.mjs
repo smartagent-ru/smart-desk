@@ -77,7 +77,8 @@ file = ${JSON.stringify(quotaFile)}
     const { messages } = await fetch(address + `/api/chats/${first.id}/messages`).then(response => response.json())
     return messages.some(message => message.role === 'assistant')
   })
-  await post(`/api/chats/${first.id}/messages`, { text: 'Строка для прокрутки.\n'.repeat(40), clientMessageId: 'smoke-scroll' })
+  const longText = 'Строка для прокрутки.\n'.repeat(40).trimEnd()
+  await post(`/api/chats/${first.id}/messages`, { text: longText, clientMessageId: 'smoke-scroll' })
   for (const word of ['Первый', 'Второй']) {
     await post(`/api/chats/${first.id}/messages`, { text: `wave-question ${word}`, clientMessageId: `question-${word}` })
   }
@@ -101,6 +102,28 @@ file = ${JSON.stringify(quotaFile)}
         const feed = page.getByRole('region', { name: 'Лента сообщений' })
         const initialMessage = feed.locator('.msg__text').getByText('Начальная проверка', { exact: true })
         await initialMessage.waitFor()
+        const longMessage = feed.locator('article.msg--user').filter({ hasText: 'Строка для прокрутки.' })
+        const body = longMessage.locator('.msg__body')
+        const expand = longMessage.getByRole('button', { name: 'Развернуть', exact: true })
+        const collapse = longMessage.getByRole('button', { name: 'Свернуть', exact: true })
+        const assertCollapsed = async () => {
+          await expand.waitFor()
+          assert.equal(await expand.getAttribute('aria-expanded'), 'false')
+          assert.ok(await body.evaluate(element => element.clientHeight === 320 &&
+            element.scrollHeight > 360 && getComputedStyle(element).maskImage.startsWith('linear-gradient')))
+        }
+        await assertCollapsed()
+        assert.ok((await expand.boundingBox()).height >= 44)
+        assert.equal(await initialMessage.locator('xpath=ancestor::article').getByRole('button', { name: 'Развернуть', exact: true }).count(), 0)
+        await expand.click()
+        await collapse.waitFor()
+        assert.equal(await collapse.getAttribute('aria-expanded'), 'true')
+        assert.ok(await body.evaluate(element => element.clientHeight > 360 && element.clientHeight === element.scrollHeight))
+        assert.equal(await body.locator('p').textContent(), longText)
+        const composer = page.getByRole('textbox', { name: 'Текст сообщения' })
+        await composer.fill('Проверка перерисовки')
+        await collapse.waitFor()
+        await composer.fill('')
         await feed.evaluate(element => element.scrollTo({ top: 0, behavior: 'instant' }))
         const jump = page.getByRole('button', { name: '↓ Вниз к новым' })
         await jump.waitFor()
@@ -111,7 +134,8 @@ file = ${JSON.stringify(quotaFile)}
         assert.ok(jumpBox.width <= feedBox.width - 32)
         await jump.click()
         await jump.waitFor({ state: 'hidden' })
-        const composer = page.getByRole('textbox', { name: 'Текст сообщения' })
+        await collapse.click()
+        await assertCollapsed()
         async function editor() {
           await page.getByRole('button', { name: 'Развернуть редактор' }).click()
           const full = page.getByRole('dialog', { name: 'Редактор сообщения' })
@@ -160,7 +184,23 @@ file = ${JSON.stringify(quotaFile)}
           assert.equal((await sidebar.boundingBox()).width, before + 60)
           await page.getByRole('button', { name: 'Свернуть список чатов' }).click()
           await sidebar.waitFor({ state: 'hidden' })
-          await page.getByRole('button', { name: 'Развернуть список чатов' }).click()
+          await page.reload()
+          await page.getByRole('heading', { name: 'Проверка релиза' }).waitFor()
+          const showSidebar = page.getByRole('button', { name: 'Показать список чатов' })
+          await showSidebar.waitFor()
+          await sidebar.waitFor({ state: 'hidden' })
+          assert.equal(await showSidebar.getAttribute('aria-expanded'), 'false')
+          assert.equal((await feed.boundingBox()).width, width)
+          assert.equal(await feed.evaluate(element => getComputedStyle(element.querySelector('.feed__inner')).maxWidth), 'none')
+          if (width === 800) {
+            await page.setViewportSize({ width: 720, height })
+            assert.equal((await feed.boundingBox()).width, 720)
+            await showSidebar.click()
+            await sidebar.waitFor()
+            await page.getByRole('button', { name: 'Свернуть список чатов' }).click()
+            await page.setViewportSize({ width, height })
+          }
+          await showSidebar.click()
           await sidebar.waitFor()
           await page.reload()
           await page.getByRole('heading', { name: 'Проверка релиза' }).waitFor()
@@ -310,6 +350,7 @@ file = ${JSON.stringify(quotaFile)}
         else await page.getByRole('button', { name: 'Тёмная', exact: true }).click()
         if (width === 390) await page.getByRole('button', { name: 'Переключить тему' }).click()
         await page.locator('html[data-theme=dark]').waitFor()
+        await assertCollapsed()
         await editor()
         if (width === 1440) {
           await page.getByTitle('Модель, усилие и аккаунт').click()
@@ -346,6 +387,7 @@ file = ${JSON.stringify(quotaFile)}
         }
         assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth &&
           document.querySelector('.app-shell').scrollWidth <= innerWidth), true)
+        assert.equal(await feed.evaluate(element => element.scrollWidth <= element.clientWidth), true)
         if (process.env.COCKPIT_SMOKE_SCREENSHOTS) await page.screenshot({ path: join('var', `smoke-${width}.png`) })
         assert.deepEqual(consoleErrors, [])
       } finally { await page.close() }
