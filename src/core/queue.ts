@@ -26,7 +26,7 @@ type End = { outcome: Exclude<TurnOutcome, 'pending'>; text: string; safeToRetry
 type ChatWorker = { running?: Promise<void>; session?: DriverSession; active?: Active; generation: number;
   sleep: Sleep; closing?: Promise<void>; opening?: Promise<DriverSession>; stream?: Promise<void>
   control?: Promise<unknown>; restarting?: Promise<void>; controls: number; segment?: Segment; background: boolean; dependent: Set<string>
-  approvals: Map<string, Approval>; delta: string; flush?: NodeJS.Timeout }
+  approvals: Map<string, Approval>; delegates: Map<string, string>; delta: string; flush?: NodeJS.Timeout }
 
 export class Queue {
   private readonly workers = new Map<string, ChatWorker>()
@@ -48,8 +48,10 @@ export class Queue {
   }
 
   bridgePrefs(chat: NonNullable<ReturnType<typeof chatById>>) {
-    const bridgeAvailable = Boolean(this.bridgeRoute(chat.id))
-    return { bridgeAvailable, bridgeEnabled: bridgeAvailable && chat.bridge_enabled !== 0 }
+    const nativeId = this.bridgeRoute(chat.id)?.nativeId
+    const bridgeAvailable = nativeId !== undefined
+    const bridgeEnabled = bridgeAvailable && chat.bridge_enabled !== 0
+    return { bridgeAvailable, bridgeEnabled, bridgeNativeId: bridgeEnabled ? nativeId : undefined }
   }
 
   private get(ticket: string) {
@@ -299,6 +301,7 @@ export class Queue {
   }
 
   state(chatId: string) { return this.workers.get(chatId)?.sleep.state ?? 'asleep' }
+  liveDelegates(chatId: string) { return this.workers.get(chatId)?.delegates }
   approvals(chatId: string) { return [...(this.workers.get(chatId)?.approvals.values() ?? [])] }
   account(profileId: string) { return this.accounts.get(profileId) ?? null }
 
@@ -376,7 +379,7 @@ export class Queue {
   private worker(chatId: string) {
     let worker = this.workers.get(chatId)
     if (!worker) {
-      worker = { generation: 0, delta: '', controls: 0, background: false, dependent: new Set(), approvals: new Map(),
+      worker = { generation: 0, delta: '', controls: 0, background: false, dependent: new Set(), approvals: new Map(), delegates: new Map(),
         sleep: new Sleep(this.config.idleMs, state => this.ephemera(chatId, 'sleep', state)) }
       this.workers.set(chatId, worker)
     }
@@ -640,10 +643,12 @@ export class Queue {
       const d = event.delegate
       if (d.status !== 'running') worker.dependent.delete(d.id)
       else if (event.dependent) worker.dependent.add(d.id)
-      this.db.prepare(`INSERT INTO delegates VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(chat_id,id) DO UPDATE SET
+      const saved = this.db.prepare(`INSERT INTO delegates VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(chat_id,id) DO UPDATE SET
         title=excluded.title,status=excluded.status,finished_at=excluded.finished_at,detail=excluded.detail
         WHERE delegates.status='running'`)
         .run(chatId, d.id, d.title, d.status, d.messageId ?? active?.row.message_id ?? null, d.startedAt, d.finishedAt, d.detail)
+      if (saved.changes && d.status === 'running') worker.delegates.set(d.id, d.title)
+      else worker.delegates.delete(d.id)
       this.ephemera(chatId, 'delegate', { id: d.id })
       this.watch(chatId, worker)
       return
@@ -704,6 +709,7 @@ export class Queue {
       worker.segment = undefined
       worker.background = false
       worker.dependent.clear()
+      worker.delegates.clear()
       if (worker.approvals.size) {
         worker.approvals.clear()
         this.ephemera(chatId, 'approval', [])

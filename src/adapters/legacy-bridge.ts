@@ -1,9 +1,25 @@
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import type { ImportSource } from '../core/config.js'
+import type { LiveStatus } from '../shared/protocol.js'
 import type { Db } from '../storage/db.js'
 
 const exec = promisify(execFile)
+
+export async function readLegacyStatuses([command, ...args]: string[], signal: AbortSignal) {
+  const { stdout } = await exec(command, args, { timeout: 4000, signal, shell: false })
+  const snapshot = JSON.parse(stdout)
+  if (!snapshot || typeof snapshot !== 'object' || Array.isArray(snapshot)) throw new Error('Expected legacy status snapshot')
+  const statuses = new Map<string, LiveStatus>()
+  for (const [id, value] of Object.entries(snapshot)) {
+    if (!value || typeof value !== 'object') continue
+    const { state, label, delegates } = value as Partial<LiveStatus>
+    if ((state === 'running' || state === 'delegate' || state === 'idle' || state === 'stopped') && typeof label === 'string') {
+      statuses.set(id, { state, label, ...(Number.isSafeInteger(delegates) && { delegates }) })
+    }
+  }
+  return statuses
+}
 
 export function bridgeRoute(db: Db, source: ImportSource) {
   if (!source.bridgeSendCommand) return

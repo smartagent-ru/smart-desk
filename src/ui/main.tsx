@@ -4,7 +4,7 @@ import type { Approval, AttachmentInfo, ChatSummary, Delegate, Draft, Folder, Go
 import { api, ApiError, imageUrl, type Page, type Profile } from './api'
 import { chatTime, date, duration, fileLabel, Icon, isImageId, Message, ProgressBar, time } from './components'
 import { Drafts, emptyDraft } from './drafts'
-import { AccountQuotas, BulkModels, ChatControls, FolderControls, Modal, ScheduleControls, WaitingQueue } from './wave-controls'
+import { AccountQuotas, AnchoredPopover, BulkModels, ChatControls, FolderControls, Modal, ScheduleControls, WaitingQueue } from './wave-controls'
 import { Login, roleLabels, UserManager } from './accounts'
 import { autoSeen } from './seen'
 import './styles.css'
@@ -31,6 +31,14 @@ const processLabels: Partial<Record<ProcessState, string>> = { asleep: '☾ Сп
 function statusLabel(chat: ChatSummary) {
   return processLabels[chat.processState] ?? (chat.approvals.length ? '⚠ Ожидает разрешения' : chat.progress
     ? `▶ Работает${chat.progress.stepCount ? ` · ${chat.progress.stepCount}` : ''}` : '✓ Готов')
+}
+const isLive = (status: ChatSummary['liveStatus']) => status?.state === 'running' || status?.state === 'delegate'
+
+function LiveBadge({ status }: { status: NonNullable<ChatSummary['liveStatus']> }) {
+  return <span class={`live-badge live-badge--${status.state}`} title={status.label}>
+    {status.state === 'delegate' && <span aria-hidden="true">⚙</span>}
+    <span class="live-badge__label">{status.label}</span>
+  </span>
 }
 
 function merge(first: HistoryMessage[], second: HistoryMessage[]) {
@@ -74,6 +82,7 @@ function Workspace({ account, signOut, refreshAccount }: {
   const drag = useRef<{ x: number; width: number }>()
   const [waveDialog, setWaveDialog] = useState<'bulk' | 'folders' | 'editor' | 'settings' | null>(null)
   const [chatMenu, setChatMenu] = useState<HTMLElement | null>(null)
+  const [sidebarMenu, setSidebarMenu] = useState<HTMLElement | null>(null)
   const [scheduleMenu, setScheduleMenu] = useState<HTMLElement | null>(null)
   const [scheduled, setScheduled] = useState<{ chatId: string; items: ScheduledMessage[] }>()
   const scheduledRequest = useRef(0)
@@ -198,6 +207,10 @@ function Workspace({ account, signOut, refreshAccount }: {
   function toggleChatMenu(anchor: HTMLElement) {
     setChatMenu(current => current === anchor ? null : anchor)
     void refreshFolders().catch(report)
+  }
+  function closeSidebarMenu() {
+    setSidebarMenu(null)
+    sidebarMenu?.focus({ preventScroll: true })
   }
   const listTimer = useRef<number>()
   function scheduleList() {
@@ -338,7 +351,7 @@ function Workspace({ account, signOut, refreshAccount }: {
   }, [filePreview?.url])
   useLayoutEffect(() => {
     function close(event: KeyboardEvent) {
-      if (event.key !== 'Escape' || document.querySelector('.wave-dialog[open]')) return
+      if (event.key !== 'Escape' || event.defaultPrevented || document.querySelector('.wave-dialog[open], .anchored-popover:popover-open')) return
       if (image) setImage(null)
       else if (dialog) setDialog(null)
       else if (context) setContext(false)
@@ -354,10 +367,8 @@ function Workspace({ account, signOut, refreshAccount }: {
     if (frame.type === 'progress') {
       const value = frame.payload as Progress | null
       patchChat(frame.chatId, { progress: value })
-      if (!value) {
-        if (active) setDelta('')
-        scheduleList()
-      }
+      if (!value && active) setDelta('')
+      scheduleList()
     } else if (frame.type === 'usage') patchChat(frame.chatId, { usage: frame.payload as Usage })
     else if (frame.type === 'ready') {
       const { model } = frame.payload as { model: string | null }
@@ -365,6 +376,7 @@ function Workspace({ account, signOut, refreshAccount }: {
     } else if (frame.type === 'sleep') {
       const processState = frame.payload as ProcessState
       patchChat(frame.chatId, { processState, sleeping: processState === 'asleep' })
+      scheduleList()
     } else if (frame.type === 'approval') {
       patchChat(frame.chatId, { approvals: frame.payload as Approval[] })
     } else if (frame.type === 'account') {
@@ -405,8 +417,9 @@ function Workspace({ account, signOut, refreshAccount }: {
       const value = frame.payload as Goal | null
       patchChat(frame.chatId, { activeGoal: value?.status === 'active' })
       if (active) { setGoal(value); setGoalText(value?.text ?? '') }
-    } else if (frame.type === 'delegate' && active) {
-      void api.delegates(frame.chatId).then(runs => { if (selected.current === frame.chatId) setDelegates(runs) }).catch(report)
+    } else if (frame.type === 'delegate') {
+      scheduleList()
+      if (active) void api.delegates(frame.chatId).then(runs => { if (selected.current === frame.chatId) setDelegates(runs) }).catch(report)
     } else if (frame.type === 'chat' || frame.type === 'chat_deleted' || frame.type === 'history') {
       scheduleList()
       if (active && frame.type === 'history') void loadLatest(frame.chatId, undefined, true).catch(report)
@@ -686,7 +699,7 @@ function Workspace({ account, signOut, refreshAccount }: {
   const query = search.toLowerCase()
   const shown = chats.filter(chat => (
     !query || `${chat.title} ${chat.preview}`.toLowerCase().includes(query)
-  ) && (filter === 'all' || (filter === 'running' && chat.progress) || (filter === 'unread' && chat.unread) ||
+  ) && (filter === 'all' || (filter === 'running' && (Boolean(chat.progress) || isLive(chat.liveStatus))) || (filter === 'unread' && chat.unread) ||
     (filter === 'asleep' && chat.sleeping)))
   const groups = [
     ...folders.map(folder => ({ key: `folder:${folder.id}`, folder: folder.id, name: folder.name,
@@ -765,6 +778,31 @@ function Workspace({ account, signOut, refreshAccount }: {
           </div>
           <div class="sidebar__header-actions">
             {canWrite && <button class="icon-btn" aria-label="Новый чат" title="Новый чат" onClick={() => setDialog('new')}><Icon name="plus" /></button>}
+            <button class="icon-btn" aria-label="Меню" title="Меню" aria-haspopup="dialog" aria-expanded={Boolean(sidebarMenu)}
+              onClick={event => {
+                const anchor = event.currentTarget
+                setSidebarMenu(current => current === anchor ? null : anchor)
+              }}><Icon name="more" /></button>
+            {sidebarMenu && <AnchoredPopover anchor={sidebarMenu} title="Меню" className="sidebar-menu-popover"
+              close={() => setSidebarMenu(null)}>
+              <div class="sidebar-account__identity"><strong title={account.displayName}>{account.displayName}</strong>
+                <span class="account-role">{roleLabels[account.role]}</span></div>
+              <div class="chat-actions-list">
+                {account.isAdmin && <button onClick={() => { closeSidebarMenu(); setUserManager(true) }}>Пользователи</button>}
+                {canWrite && <button onClick={() => {
+                  closeSidebarMenu()
+                  setWaveDialog('bulk')
+                  void api.profiles().then(setProfiles).catch(report)
+                }}>Массовая смена модели</button>}
+                <div class="theme-switch" role="group" aria-label="Тема оформления">
+                  {themes.map(([value, label]) => <button key={value} class={`theme-switch__btn${value === theme ? ' is-active' : ''}`}
+                    aria-pressed={value === theme} onClick={() => setTheme(value)}>{label}</button>)}
+                </div>
+                <button disabled={leaving} onClick={() => { void leaveAccount() }}>
+                  {account.viaProxy ? 'Войти' : 'Выйти'}</button>
+                <button disabled={leaving} onClick={() => { void leaveAccount() }}>Сменить аккаунт</button>
+              </div>
+            </AnchoredPopover>}
             <button class="icon-btn mobile-only" aria-label="Закрыть чаты" title="Закрыть чаты" onClick={closeDrawer}><Icon name="close" /></button>
           </div>
         </div>
@@ -800,9 +838,11 @@ function Workspace({ account, signOut, refreshAccount }: {
                 {group.entries.map(entry => {
                   const draggable = canWrite && entry.owner && !group.archive
                   const marker = dropTarget?.row === entry.id ? dropTarget.after ? ' is-drop-after' : ' is-drop-before' : ''
-                  const status = statusLabel(entry) + (entry.activeGoal ? ' · Цель активна' : '')
-                  const symbol = entry.sleeping ? '☾' : processLabels[entry.processState] ? '◷' :
-                    entry.approvals.length ? '⚠' : entry.progress ? '●' : '○'
+                  const status = (entry.approvals.length ? '⚠ Ожидает разрешения' : entry.liveStatus?.label ?? statusLabel(entry))
+                    + (entry.activeGoal ? ' · Цель активна' : '')
+                  const symbol = entry.approvals.length ? '⚠' : entry.liveStatus
+                    ? (entry.liveStatus.state === 'stopped' ? '☾' : '○')
+                    : entry.sleeping ? '☾' : processLabels[entry.processState] ? '◷' : entry.progress ? '●' : '○'
                   return <div key={entry.id} role="listitem" class={`chat-row${marker}`}
                     onDragOver={draggable ? event => acceptDrag(event, group.folder, entry.id) : undefined}
                     onDrop={draggable ? event => dropChat(event, group.folder, entry.id) : undefined}>
@@ -824,8 +864,8 @@ function Workspace({ account, signOut, refreshAccount }: {
                         {entry.question_count > 0 && <span class="question-badge" aria-label={`Нужен ваш ответ: ${entry.question_count}`}>❓ {entry.question_count}</span>}
                       </span>
                       <span class="chat-item__bottom">
-                        <span class={`chat-item__status${symbol === '●' ? ' is-running' : ''}`} role="img"
-                          aria-label={status} title={status}>{symbol}</span>
+                        {entry.liveStatus && isLive(entry.liveStatus) ? <LiveBadge status={entry.liveStatus} />
+                          : <span class="chat-item__status" role="img" aria-label={status} title={status}>{symbol}</span>}
                         <span class="chat-item__preview">{entry.preview || 'История пока пуста'}</span>
                       </span>
                     </button>
@@ -835,26 +875,6 @@ function Workspace({ account, signOut, refreshAccount }: {
             </section>
           })}
           {!shown.length && <div class="chat-list-empty">{loading ? 'Загрузка…' : 'Чаты не найдены'}</div>}
-        </div>
-        <div class="sidebar__footer">
-          {canWrite && <button class="text-btn bulk-trigger" onClick={() => {
-            setWaveDialog('bulk')
-            void api.profiles().then(setProfiles).catch(report)
-          }}>Массовая смена модели</button>}
-          <div class="theme-switch" role="group" aria-label="Тема оформления">
-          {themes.map(([value, label]) => <button key={value} class={`theme-switch__btn${value === theme ? ' is-active' : ''}`}
-            aria-pressed={value === theme} onClick={() => setTheme(value)}>{label}</button>)}
-          </div>
-          <div class="sidebar-account">
-            <div class="sidebar-account__identity"><strong title={account.displayName}>{account.displayName}</strong>
-              <span class="account-role">{roleLabels[account.role]}</span></div>
-            <div class="sidebar-account__actions">
-              {account.isAdmin && <button class="text-btn" onClick={() => setUserManager(true)}>Пользователи</button>}
-              <button class="text-btn" disabled={leaving} onClick={() => { void leaveAccount() }}>
-                {account.viaProxy ? 'Войти' : 'Выйти'}</button>
-              <button class="text-btn" disabled={leaving} onClick={() => { void leaveAccount() }}>Сменить аккаунт</button>
-            </div>
-          </div>
         </div>
       </aside>
 
@@ -890,6 +910,7 @@ function Workspace({ account, signOut, refreshAccount }: {
                 {chat?.activeGoal && <button class="goal-chip" onClick={() => setPanel('goal')}>Цель активна</button>}</div>
               {chat && <div class="chat-header__subtitle">
                 {chat.bridgeEnabled && <span class="bridge-badge">⇄ Мост</span>}
+                {chat.liveStatus && isLive(chat.liveStatus) && <LiveBadge status={chat.liveStatus} />}
                 <span>{drivers[chat.driver]} · {chat.profileLabel}</span>
               </div>}
             </div>
@@ -912,8 +933,6 @@ function Workspace({ account, signOut, refreshAccount }: {
               onClick={() => panel ? closePanel() : setPanel('delegates')}><Icon name="panel" />
               {activeDelegates > 0 && <span class="btn-badge">{activeDelegates}</span>}
             </button>}
-            <button class="icon-btn mobile-only" aria-label="Переключить тему" title="Переключить тему"
-              onClick={() => setTheme(themes[(themes.findIndex(([value]) => value === theme) + 1) % themes.length][0])}><Icon name="sun" /></button>
           </div>
         </header>
         {canWrite && bridgeFailure?.sessionId === id && <div class="status-banners">
@@ -1024,14 +1043,7 @@ function Workspace({ account, signOut, refreshAccount }: {
             <textarea ref={input} class="composer__textarea" rows={1} placeholder="Написать сообщение агенту…"
               aria-label="Текст сообщения" value={draft.text} maxLength={100000}
               {...composerEvents} />
-            <button class="icon-btn schedule-trigger" aria-label="Отложенная отправка" aria-haspopup="dialog"
-              aria-expanded={Boolean(scheduleMenu)} title="Отложенная отправка" onClick={event => {
-                const anchor = event.currentTarget
-                setScheduleMenu(current => current === anchor ? null : anchor)
-              }}>
-              <Icon name="clock" />{scheduledItems.length > 0 && <span class="btn-badge">{scheduledItems.length}</span>}
-            </button>
-            <button class="icon-btn" aria-label="Развернуть редактор" title="Развернуть редактор"
+            <button class="icon-btn composer__expand" aria-label="Развернуть редактор" title="Развернуть редактор"
               onClick={() => setWaveDialog('editor')}>⤢</button>
           </div>}
           <div class="composer__toolbar">
@@ -1114,6 +1126,7 @@ function Workspace({ account, signOut, refreshAccount }: {
     {chatMenu && chat && <ChatControls key={id} anchor={chatMenu} chat={chat} folders={folders}
       close={() => setChatMenu(null)} changed={refreshList} copy={copy} copyLink={() => copyLink()}
       compact={() => api.send(id, { clientMessageId: crypto.randomUUID(), text: '/compact', attachments: [] })}
+      openSchedule={() => { setScheduleMenu(chatMenu); setChatMenu(null) }}
       restarted={() => toast('Процесс будет запущен заново при обработке очереди')} report={report} />}
     {scheduleMenu && chat && <ScheduleControls key={id} anchor={scheduleMenu} close={() => setScheduleMenu(null)}
       items={scheduledItems} schedule={scheduleDraft} disabled={sendDisabled} report={report}

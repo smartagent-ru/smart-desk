@@ -201,12 +201,16 @@ test('agy never replays ambiguous or accepted failed work and resumes the next q
 test('stop matches the current ticket, respected without autoreplay', async t => {
   const { create, call, send, messages, inputs } = await setup(t)
   const chat = await create()
+  const liveStatus = async () => (await call({ url: '/api/chats' })).json().find(entry => entry.id === chat).liveStatus
+  assert.equal((await liveStatus()).state, 'stopped')
   const { ticket } = (await send(chat, 'stop-me', 'stop')).json()
   await until(async () => (await messages(chat)).some(row => row.receipt?.status === 'delivered'))
+  assert.equal((await liveStatus()).state, 'running')
   const url = `/api/chats/${chat}/stop`
   assert.equal((await call({ method: 'POST', url, payload: { ticket: 'stale' } })).statusCode, 409)
   assert.equal((await call({ method: 'POST', url, payload: { ticket } })).json().stopped, true)
   await until(async () => (await messages(chat)).some(row => row.receipt?.outcome === 'interrupted'))
+  await until(async () => (await liveStatus()).state !== 'running')
   assert.equal((await inputs()).length, 1)
 })
 

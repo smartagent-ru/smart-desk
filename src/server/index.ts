@@ -18,11 +18,12 @@ import { Scheduler } from '../core/scheduler.js'
 import { Quotas } from '../core/quotas.js'
 import { Queue } from '../core/queue.js'
 import { LegacyPoller } from '../adapters/legacy-poller.js'
+import { readLegacyStatuses } from '../adapters/legacy-bridge.js'
 import { enqueueMail, resolveSession } from '../adapters/chat-send.js'
 import { visibleMessageText } from '../storage/senders.js'
 import { Users, sessionSeconds, usernamePattern, userRoleProfile } from '../storage/users.js'
 import { absoluteFilePath, fileLinkPath, userRoles, type AllowedChats, type ChatSummary, type Folder, type Goal, type Sender, type UserAccount,
-  type UserPatch, type UserRole } from '../shared/protocol.js'
+  type LiveStatus, type UserPatch, type UserRole } from '../shared/protocol.js'
 
 type Auth = { account: UserAccount; viaProxy: boolean }
 declare module 'fastify' {
@@ -137,6 +138,35 @@ export async function createServer(config: Config, driver?: Driver) {
   }))
   const legacy = new LegacyPoller(config, db, hub, files)
   const queue = new Queue(db, hub, files, drivers, config, legacy)
+  let legacyStatuses = new Map<string, LiveStatus>()
+  const statusAbort = new AbortController()
+  const bridgeChatIds = new Set(config.sources.filter(source => source.bridgeSendCommand).map(source => source.chatId))
+  let statusPoll: Promise<void> | undefined
+  function pollLegacyStatus() {
+    if (statusPoll || !config.legacyStatusCommand) return
+    statusPoll = readLegacyStatuses(config.legacyStatusCommand, statusAbort.signal).then(next => {
+      if (statusAbort.signal.aborted) return
+      const previous = legacyStatuses
+      legacyStatuses = next
+      const changed = [...new Set([...previous.keys(), ...next.keys()])].filter(id => {
+        const before = previous.get(id)
+        const after = next.get(id)
+        return before?.state !== after?.state || before?.label !== after?.label || before?.delegates !== after?.delegates
+      })
+      if (!changed.length) return
+      const changedIds = new Set(changed)
+      transaction(db, () => {
+        for (const id of bridgeChatIds) {
+          const chat = chatById(db, id)
+          const nativeId = chat && queue.bridgePrefs(chat).bridgeNativeId
+          if (nativeId && changedIds.has(nativeId)) hub.append(id, 'chat', {})
+        }
+      })
+      hub.notify()
+    }).catch(error => {
+      if (!statusAbort.signal.aborted) console.error('Legacy status polling failed:', error instanceof Error ? error.name : 'unknown')
+    }).finally(() => { statusPoll = undefined })
+  }
   const scheduler = new Scheduler(db, queue, hub, files)
   const quotas = new Quotas(config, drivers.codex)
   const app = Fastify({ logger: false, bodyLimit: 256 * 1024 })
@@ -234,12 +264,20 @@ export async function createServer(config: Config, driver?: Driver) {
     const machine = db.prepare('SELECT model FROM session_segments WHERE chat_id=? AND writable=1 ORDER BY id DESC LIMIT 1').get(chat.id)
     const progress = queue.progress(chat.id)
     const processState = queue.state(chat.id)
+    const { bridgeAvailable, bridgeEnabled, bridgeNativeId } = queue.bridgePrefs(chat)
+    const delegates = queue.liveDelegates(chat.id)
+    const bridgeStatus = bridgeNativeId === undefined ? undefined : legacyStatuses.get(bridgeNativeId)
+    const liveStatus: LiveStatus = bridgeStatus ?? (progress ? { state: 'running', label: progress.action || 'Работает' }
+      : delegates?.size ? { state: 'delegate', delegates: delegates.size,
+        label: delegates.size === 1 ? `Делегат: ${delegates.values().next().value}` : `Делегаты: ${delegates.size}` }
+      : processState === 'asleep' ? { state: 'stopped', label: 'Остановился' }
+      : { state: 'idle', label: 'Ожидает' })
     return { id: chat.id, title: chat.title, profileId: chat.profile_id, profileLabel: profile?.label ?? chat.profile_id,
       model: chat.selected_model ?? profile?.model ?? null, actualModel: typeof machine?.model === 'string' ? machine.model : null, effort: chat.effort ?? profile?.effort ?? null, updatedAt: chat.updated_at,
       preview: visibleMessageText(String(latest?.text ?? '')).slice(0, 240), progress, usage: usage ?? null,
       activeGoal: getGoal(chat.id)?.status === 'active', pinned: Boolean(chat.pinned_at || prefs?.pinned),
       folder: chat.owner === user ? chat.folder : null, sortOrder: chat.sort_order, owner: chat.owner === user, canManage: account.role !== 'viewer' && (chat.owner === user || account.role === 'admin'), archived: Boolean(chat.archived),
-      ...queue.bridgePrefs(chat), routerLocked: Boolean(chat.router_locked), pinned_at: chat.pinned_at, unread: counts.unread_count > 0, ...counts,
+      bridgeAvailable, bridgeEnabled, liveStatus, routerLocked: Boolean(chat.router_locked), pinned_at: chat.pinned_at, unread: counts.unread_count > 0, ...counts,
       sleeping: processState === 'asleep', processState, driver: profile?.driver ?? 'agy', approvals: queue.approvals(chat.id),
       canPauseGoal: chatCapabilities(chat)?.goalPause ?? !chatCapabilities(chat)?.nativeGoal,
       images: chatCapabilities(chat)?.images ?? false }
@@ -759,12 +797,17 @@ export async function createServer(config: Config, driver?: Driver) {
     return reply.type(asset.mime).header('Cache-Control', 'public, max-age=31536000, immutable').send(asset.stream)
   })
   app.addHook('preClose', async () => { hub.close() })
+  const statusTimer = config.legacyStatusCommand
+    ? setInterval(pollLegacyStatus, Math.max(3000, config.legacyPollIntervalMs)).unref() : undefined
   app.addHook('onClose', async () => {
     scheduler.close()
-    await Promise.all([queue.close(), legacy.close(), quotas.close()])
+    clearInterval(statusTimer)
+    statusAbort.abort()
+    await Promise.all([queue.close(), legacy.close(), quotas.close(), statusPoll])
     db.close()
   })
   legacy.start()
+  pollLegacyStatus()
   queue.recover()
   scheduler.start()
   return { app, db, queue, scheduler }

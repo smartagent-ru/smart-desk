@@ -63,7 +63,8 @@ cwd = "."
 # efforts = ["low", "medium", "high"]
 
 # [legacy]
-# poll_interval_ms = 2000  # Zero disables recurring polls.
+# poll_interval_ms = 2000  # Zero disables recurring transcript polls.
+# status_command = ["cockpit-lite-legacy-status"]  # Optional JSON snapshot keyed by native session ID.
 
 # [[legacy.sources]]
 # id = "example-transcript"

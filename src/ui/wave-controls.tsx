@@ -22,8 +22,8 @@ export function Modal({ title, close, children, full = false, sheet = false, cla
   </dialog>
 }
 
-function AnchoredPopover({ anchor, above = false, title, close, children }: {
-  anchor: HTMLElement; above?: boolean; title: string; close: () => void; children: ComponentChildren
+export function AnchoredPopover({ anchor, title, close, children, className = '' }: {
+  anchor: HTMLElement; title: string; close: () => void; children: ComponentChildren; className?: string
 }) {
   const box = useRef<HTMLDivElement>(null)
   function dismiss() {
@@ -34,18 +34,17 @@ function AnchoredPopover({ anchor, above = false, title, close, children }: {
     const element = box.current!
     function position() {
       const rect = anchor.getBoundingClientRect()
-      const width = Math.min(344, innerWidth - 24)
+      const width = element.offsetWidth
       element.style.left = `${Math.max(12, Math.min(rect.right - width, innerWidth - width - 12))}px`
-      element.style.top = above ? 'auto' : `${rect.bottom + 6}px`
-      element.style.bottom = above ? `${innerHeight - rect.top + 6}px` : 'auto'
-      element.style.maxHeight = `${Math.max(100, (above ? rect.top : innerHeight - rect.bottom) - 18)}px`
+      element.style.top = `${rect.bottom + 6}px`
+      element.style.maxHeight = `${Math.max(100, innerHeight - rect.bottom - 18)}px`
     }
     function toggled(event: Event) {
       if ((event as ToggleEvent).newState === 'closed') close()
     }
-    position()
     element.addEventListener('toggle', toggled)
     element.showPopover()
+    position()
     window.addEventListener('resize', position)
     visualViewport?.addEventListener('resize', position)
     return () => {
@@ -55,15 +54,15 @@ function AnchoredPopover({ anchor, above = false, title, close, children }: {
       element.hidePopover()
     }
   }, [anchor])
-  return <div ref={box} popover="auto" class="popover anchored-popover" role="dialog" aria-label={title}
+  return <div ref={box} popover="auto" class={`popover anchored-popover ${className}`} role="dialog" aria-label={title}
     onKeyDown={event => {
-      if (event.key === 'Escape') { event.preventDefault(); dismiss() }
+      if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); dismiss() }
     }}>{children}</div>
 }
 
-export function ChatControls({ anchor, chat, folders, close, changed, copy, copyLink, compact, restarted, report }: {
+export function ChatControls({ anchor, chat, folders, close, changed, copy, copyLink, compact, openSchedule, restarted, report }: {
   anchor: HTMLElement; chat: ChatSummary; folders: Folder[]; close: () => void; changed: () => Promise<unknown>;
-  copy: (value: string) => void; copyLink: () => void; compact: () => Promise<unknown>; restarted: () => void;
+  copy: (value: string) => void; copyLink: () => void; compact: () => Promise<unknown>; openSchedule: () => void; restarted: () => void;
   report: (error: unknown) => void
 }) {
   const [title, setTitle] = useState(chat.title)
@@ -120,6 +119,7 @@ export function ChatControls({ anchor, chat, folders, close, changed, copy, copy
       <button onClick={() => { copy(chat.id); dismiss() }}>Скопировать ID</button>
       <button onClick={() => { copyLink(); dismiss() }}>Копировать ссылку на чат</button>
       <button disabled={busy} onClick={() => change(compact)}>Сжать контекст (/compact)</button>
+      <button onClick={openSchedule}>Отложенная отправка</button>
       {chat.canManage && <>
         <button disabled={busy} onClick={() => change(() => api.restart(chat.id), () => { restarted(); dismiss() })}>
           Перезапустить процесс чата
@@ -156,7 +156,7 @@ export function ScheduleControls({ anchor, close, items, schedule, cancel, disab
     if (!minutes) { date.setDate(date.getDate() + 1); date.setHours(9, 0, 0, 0) }
     setValue(localDateTime(date))
   }
-  return <AnchoredPopover anchor={anchor} above title="Отложенная отправка" close={close}>
+  return <AnchoredPopover anchor={anchor} title="Отложенная отправка" close={close}>
     <div class="popover__header"><strong>Отложенная отправка</strong>
       <button class="icon-btn" aria-label="Закрыть расписание" title="Закрыть расписание" onClick={close}><Icon name="close" /></button>
     </div>

@@ -57,10 +57,12 @@ export type Delegate = { id: string; title: string; status: 'running' | 'done' |
 export type Progress = { ticket: string; startedAt: number; action: string; stepCount: number; activeToolCount: number }
 export type Usage = { used: number; limit: number | null; updatedAt: number }
 export type ProcessState = 'warm' | 'closing' | 'asleep' | 'starting'
+export type LiveStatus = { state: 'running' | 'delegate' | 'idle' | 'stopped'; label: string; delegates?: number }
 export type Approval = { requestId: string; action: string }
 export type QuotaWindow = { label?: string; usedPercent: number; remainingPercent?: number; windowMinutes?: number; resetsAt?: string }
 export type Account = { type: string; login?: string; plan?: string; status?: string; updatedAt: number; quotaAt?: number; quota?: QuotaWindow[] }
 export type ChatSummary = {
+  liveStatus?: LiveStatus
   routerLocked: boolean
   bridgeAvailable: boolean; bridgeEnabled: boolean
   id: string; title: string; profileId: string; profileLabel: string; model: string | null

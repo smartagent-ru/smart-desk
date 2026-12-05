@@ -95,6 +95,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env) {
   }
   const legacy = object(raw.legacy)
   const pollInterval = integer(legacy.poll_interval_ms ?? 0, 0, 2_147_483_647)
+  const legacyStatusCommand = strings(legacy.status_command)
   const mode = string(env.COCKPIT_AUTH_MODE ?? auth.mode, 'local')
   if (mode !== 'local' && mode !== 'proxy') throw new Error('auth.mode must be local or proxy')
   const host = string(env.COCKPIT_HOST ?? server.host, '127.0.0.1')
@@ -197,7 +198,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env) {
       claude: binary(env.COCKPIT_CLAUDE_BIN ?? cli.claude, 'claude')
     },
     profiles, acl, sources, quotaSources,
-    legacyPollIntervalMs: pollInterval ? Math.max(1000, pollInterval) : 0
+    legacyPollIntervalMs: pollInterval ? Math.max(1000, pollInterval) : 0,
+    legacyStatusCommand: legacyStatusCommand.length ? legacyStatusCommand : undefined
   }
 }
 export type Config = ReturnType<typeof loadConfig>
