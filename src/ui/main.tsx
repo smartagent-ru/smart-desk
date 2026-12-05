@@ -113,6 +113,7 @@ function App() {
   const draft = id ? book.get(id) : emptyDraft
   const chat = chats.find(chat => chat.id === id)
   const progress = chat?.progress ?? null
+  const activeQueue = queue?.chatId === id ? queue.value : undefined
 
   function usePage(next: Page) {
     pageRef.current = next
@@ -794,7 +795,7 @@ function App() {
           onClick={() => { void jumpBottom().catch(report) }}>↓ Вниз к новым</button>}
         </div>
 
-        {chat && queue?.chatId === id && <WaitingQueue key={id} id={id} value={queue.value}
+        {chat && activeQueue && <WaitingQueue key={id} id={id} value={activeQueue}
           refresh={() => refreshQueue(id)} report={report} />}
         {progress && <ProgressBar value={progress} now={now} stop={() => { void api.stop(id, progress.ticket).catch(report) }} />}
         <footer class="composer-wrap"><div class="composer">

@@ -43,7 +43,11 @@ const markdown = new Marked({
           let path = url.pathname
           try { path = decodeURIComponent(path) } catch { /* keep the original encoding */ }
           const name = path.split('/').filter(Boolean).at(-1) ?? path
-          return `<span class="file-reference"><a href="${escape(url.href)}" title="${escape(path)}"><strong>${escape(name)}</strong><small>${escape(path)}</small></a><button type="button" class="msg-action-btn" data-copy-path="${escape(path)}">Копировать путь</button></span>`
+          const fullPath = escape(path)
+          return `<span class="file-reference"><a href="${escape(url.href)}" title="${fullPath}">${escape(name)}</a>` +
+            `<button type="button" class="msg-action-btn" data-copy-path="${fullPath}" aria-label="Копировать путь" title="Копировать путь">` +
+            '<svg viewBox="0 0 20 20" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linejoin="round" aria-hidden="true">' +
+            '<rect x="7" y="7" width="10" height="10" rx="2"/><path d="M7 13H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h6a2 2 0 0 1 2 2v2"/></svg></button></span>'
         }
         if (url.protocol === 'https:' || url.protocol === 'http:') {
           return `<a href="${escape(url.href)}" target="_blank" rel="noopener noreferrer">${title}</a>`

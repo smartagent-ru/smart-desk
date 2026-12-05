@@ -2481,7 +2481,13 @@ textarea:focus-visible,
 .main-area { container-type: inline-size; }
 .feed-window { flex: 1 1 auto; min-height: 0; display: flex; position: relative; }
 .feed-window > .feed { min-width: 0; }
-.jump-bottom { position: absolute; right: var(--sp-4); bottom: var(--sp-3); box-shadow: var(--shadow-md); }
+.jump-bottom {
+  position: absolute;
+  right: 16px;
+  bottom: var(--sp-3);
+  max-width: calc(100% - 32px);
+  box-shadow: var(--shadow-md);
+}
 .composer__input-row { display: flex; align-items: flex-start; gap: var(--sp-1); }
 .composer__textarea { flex: 1 1 auto; min-width: 0; }
 .composer__toolbar { flex-wrap: wrap; }
@@ -2557,7 +2563,7 @@ textarea:focus-visible,
 .wave-editor textarea { flex: 1; min-height: 0; resize: none; font-size: 16px; }
 .wave-editor__actions { justify-content: flex-end; }
 
-.file-card, .agent-steps, .file-reference {
+.file-card, .agent-steps {
   margin-top: var(--sp-2);
   padding: var(--sp-2) var(--sp-3);
   border: 1px solid var(--border);
@@ -2569,8 +2575,29 @@ textarea:focus-visible,
 .file-card { display: flex; align-items: center; gap: var(--sp-2); width: fit-content; max-width: 100%; }
 .agent-steps summary { cursor: pointer; color: var(--text-secondary); }
 .agent-steps ol { padding-left: var(--sp-6); }
-.file-reference { display: inline-flex; align-items: center; flex-wrap: wrap; gap: var(--sp-2); max-width: 100%; }
-.file-reference small { display: block; color: var(--text-secondary); }
+.file-reference {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+  padding: 1px 6px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-sm);
+  background: var(--bg-subtle);
+  font-size: 0.88em;
+  vertical-align: baseline;
+}
+.file-reference a {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.file-reference .msg-action-btn {
+  display: inline-flex;
+  flex: none;
+  padding: 2px;
+}
+.file-reference .msg-action-btn:hover { background: var(--bg-surface); }
 @media (min-width: 720px) {
   .app-shell.is-sidebar-collapsed { --sidebar-w: 0px !important; }
   .is-sidebar-collapsed > .sidebar { display: none; }

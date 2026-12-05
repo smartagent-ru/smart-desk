@@ -291,6 +291,8 @@ export function WaitingQueue({ id, value, refresh, report }: {
     catch (error) { report(error) }
     finally { setBusy(false) }
   }
+  if (value.items.length === 0 && !value.paused) return null
+
   return <section class="waiting-queue" aria-label="Очередь сообщений">
     <div class="wave-list-row">
       <strong>Очередь ({value.items.length}){value.paused && ' · На паузе'}</strong>

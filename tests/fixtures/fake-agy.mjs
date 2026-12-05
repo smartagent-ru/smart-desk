@@ -64,7 +64,7 @@ for await (const line of createInterface({ input: process.stdin })) {
     answer = 'Изображение прочитано: ' + bytes.length + ' байт'
   }
   if (content.startsWith('wave-question')) {
-    answer = '❓ Нужен ваш ответ: ' + content.split(' ')[1] + '\n\n[file](file:///workspace/notes.md)\n\n```text\nfixture output\n```'
+    answer = '❓ Нужен ваш ответ: ' + content.split(' ')[1] + '\n\nСм. [файл](file:///workspace/notes.md) с заметками.\n\n```text\nfixture output\n```'
   }
   const document = content.split('\n').find(text => /[a-f0-9]{64}\.txt$/.test(text))
   if (document) answer = 'Документ прочитан: ' + readFileSync(document, 'utf8')
