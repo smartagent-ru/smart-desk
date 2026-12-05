@@ -11,7 +11,6 @@ import './styles.css'
 type Theme = 'auto' | 'light' | 'dark'
 type Tab = 'delegates' | 'goal' | 'session'
 type Filter = 'all' | 'running' | 'unread' | 'asleep'
-type View = { page: Page; scroll: number }
 type DropTarget = { folder: string | null; row?: string; after?: boolean }
 const documents = '.txt,.md,.json,.log,.csv,.pdf,.yaml,.yml,.xml'
 const images = 'image/png,image/jpeg,image/gif,image/webp'
@@ -45,7 +44,7 @@ function App() {
   const [id, setId] = useState('')
   const selected = useRef(id)
   const [page, setPage] = useState<Page>(emptyPage)
-  const historyCache = useRef(new Map<string, View>())
+  const historyCache = useRef(new Map<string, Page>())
   const pageRef = useRef(page)
   const [loading, setLoading] = useState(true)
   const [offline, setOffline] = useState(false)
@@ -91,6 +90,7 @@ function App() {
   const [theme, setTheme] = useState<Theme>('auto')
   const [user, setUser] = useState('')
   const [displayName, setDisplayName] = useState<string>()
+  const [bridgeFailure, setBridgeFailure] = useState<Receipt>()
   const [notice, setNotice] = useState('')
   const [goal, setGoal] = useState<Goal | null>(null)
   const [goalText, setGoalText] = useState('')
@@ -136,7 +136,17 @@ function App() {
     setPage(next)
   }
   function adjustScroll(action: (element: HTMLElement) => void) {
-    requestAnimationFrame(() => { if (feed.current) action(feed.current) })
+    const chatId = selected.current
+    requestAnimationFrame(() => {
+      if (feed.current && selected.current === chatId) action(feed.current)
+    })
+  }
+  function scrollBottom(reached?: () => void) {
+    adjustScroll(element => {
+      element.scrollTo({ top: element.scrollHeight, behavior: 'instant' })
+      setAwayFromBottom(false)
+      reached?.()
+    })
   }
   function nearEnd() {
     const element = feed.current
@@ -146,7 +156,7 @@ function App() {
     if (pageRef.current.nextCursor) return
     const follow = nearEnd()
     usePage({ ...pageRef.current, messages: merge(pageRef.current.messages, [message]) })
-    if (follow) adjustScroll(element => { element.scrollTop = element.scrollHeight })
+    if (follow) scrollBottom()
   }
   const listRequest = useRef(0)
   async function refreshList() {
@@ -201,7 +211,7 @@ function App() {
       if (linkedChat() || location.hash) history.replaceState(null, '', url)
     }
     if (rememberPrevious && selected.current !== chatId && selected.current) {
-      historyCache.current.set(selected.current, { page: pageRef.current, scroll: feed.current?.scrollTop ?? 0 })
+      if (!pageRef.current.nextCursor) historyCache.current.set(selected.current, pageRef.current)
       if (historyCache.current.size > 12) historyCache.current.delete(historyCache.current.keys().next().value!)
       void book.save(selected.current).catch(report)
     }
@@ -222,7 +232,7 @@ function App() {
     setGoalText(activeGoal?.text ?? '')
     setDelegates(runs)
   }
-  async function loadLatest(chatId: string, signal?: AbortSignal, preserve = false) {
+  async function loadLatest(chatId: string, signal?: AbortSignal, preserve = false, opening = false) {
     const latest = await api.messages(chatId, {}, signal)
     if (selected.current !== chatId || signal?.aborted) return
     if (preserve && pageRef.current.nextCursor) return
@@ -234,7 +244,12 @@ function App() {
         usePage({ messages: merge(current.messages, latest.messages), cursor: current.cursor, nextCursor: null })
       } else usePage(latest)
     } else usePage(latest)
-    if (follow) adjustScroll(element => { element.scrollTop = element.scrollHeight })
+    if (follow) scrollBottom(() => {
+      if (opening && !signal?.aborted && document.visibilityState === 'visible' &&
+        !pageRef.current.nextCursor && nearEnd() && !(linkedChat() === chatId && location.hash.startsWith('#msg-'))) {
+        void markSeen(chatId).catch(report)
+      }
+    })
   }
 
   async function markSeen(chatId: string) {
@@ -274,10 +289,10 @@ function App() {
     const controller = new AbortController()
     historyRequest.current = controller
     const cached = historyCache.current.get(id)
-    usePage(cached?.page ?? emptyPage)
-    setLoading(!cached)
-    if (cached) adjustScroll(element => { element.scrollTop = cached.scroll })
-    void loadLatest(id, controller.signal, Boolean(cached)).then(() => {
+    usePage(cached ?? emptyPage)
+    setLoading(true)
+    if (cached) scrollBottom()
+    void loadLatest(id, controller.signal, false, true).then(() => {
       if (!controller.signal.aborted && linkedChat() === id && location.hash.startsWith('#msg-')) {
         return jump(decodeURIComponent(location.hash.slice(5)))
       }
@@ -350,7 +365,7 @@ function App() {
     } else if (frame.type === 'delta' && active && !pageRef.current.nextCursor) {
       const follow = nearEnd()
       setDelta(text => text + (frame.payload as { text: string }).text)
-      if (follow) adjustScroll(element => { element.scrollTop = element.scrollHeight })
+      if (follow) scrollBottom()
     } else if (frame.type === 'message') {
       const message = frame.payload as HistoryMessage
       if (active) {
@@ -372,8 +387,13 @@ function App() {
     } else if (frame.type === 'receipt' && active) {
       const receipt = frame.payload as Receipt
       void refreshQueue(frame.chatId).catch(report)
-      usePage({ ...pageRef.current, messages: pageRef.current.messages.map(message =>
-        message.id === receipt.messageId ? { ...message, receipt } : message) })
+      if (receipt.bridged) {
+        if (receipt.status === 'delivered') toast('Доставлено через мост')
+        if (receipt.status === 'uncertain') setBridgeFailure(receipt)
+      } else {
+        usePage({ ...pageRef.current, messages: pageRef.current.messages.map(message =>
+          message.id === receipt.messageId ? { ...message, receipt } : message) })
+      }
     } else if (frame.type === 'draft') book.receive(frame.chatId, frame.payload as Draft)
     else if (frame.type === 'goal') {
       const value = frame.payload as Goal | null
@@ -508,7 +528,7 @@ function App() {
     if (selected.current !== chatId) return
     jumpAnchor.current = undefined
     navigationRequest.current++
-    adjustScroll(element => { element.scrollTo({ top: element.scrollHeight, behavior: 'instant' }); setAwayFromBottom(false) })
+    scrollBottom()
   }
   function resizeSidebar(width: number) {
     const value = clampWidth(width)
@@ -599,7 +619,7 @@ function App() {
         if (waveDialog === 'editor') setWaveDialog(null)
         void refreshQueue(chatId).catch(report)
       }
-      if (selected.current === chatId && !pageRef.current.messages.some(message => message.id === receipt.messageId)) {
+      if (!receipt.bridged && selected.current === chatId && !pageRef.current.messages.some(message => message.id === receipt.messageId)) {
         append({ id: receipt.messageId, role: 'user', senderKind: 'human', senderLabel: account.displayName || identity,
           text: saved.text, attachments: saved.attachments,
           quote: saved.quote, receipt, attachmentInfo: saved.attachments.map(file => attachmentInfo[file]).filter(Boolean), createdAt: Date.now() })
@@ -639,6 +659,7 @@ function App() {
     const confirm = Boolean(receipt.retryRequiresConfirmation)
     if (confirm && !window.confirm('Движок мог получить это сообщение. Повторить тот же билет?')) return
     const result = await api.retry(receipt.sessionId, receipt.ticket, confirm)
+    if (result.bridged) setBridgeFailure(current => current?.ticket === result.ticket ? undefined : current)
     if (selected.current === receipt.sessionId) usePage({ ...pageRef.current, messages: pageRef.current.messages.map(message =>
       message.id === result.messageId ? { ...message, receipt: result } : message) })
   }
@@ -834,7 +855,10 @@ function App() {
             <div class="chat-header__title-wrap">
               <div class="chat-header__title-row"><h1 class="chat-header__title">{chat?.title ?? 'Cockpit Lite'}</h1>
                 {chat?.activeGoal && <button class="goal-chip" onClick={() => setPanel('goal')}>Цель активна</button>}</div>
-              {chat && <div class="chat-header__subtitle">{drivers[chat.driver]} · {chat.profileLabel}</div>}
+              {chat && <div class="chat-header__subtitle">
+                {chat.bridgeEnabled && <span class="bridge-badge">⇄ Мост</span>}
+                <span>{drivers[chat.driver]} · {chat.profileLabel}</span>
+              </div>}
             </div>
           </div>
           <div class="chat-header__actions">
@@ -859,6 +883,11 @@ function App() {
               onClick={() => setTheme(themes[(themes.findIndex(([value]) => value === theme) + 1) % themes.length][0])}><Icon name="sun" /></button>
           </div>
         </header>
+        {bridgeFailure?.sessionId === id && <div class="status-banners">
+          <div class="banner banner--offline" role="status">Не удалось подтвердить доставку через мост
+            <button class="text-btn" onClick={() => { void retry(bridgeFailure).catch(report) }}>Повторить</button>
+          </div>
+        </div>}
         {offline && <div class="status-banners"><div class="banner banner--offline" role="status">◷ Восстанавливаем соединение</div></div>}
 
         {chat && (page.messages.length > 0 || chat.question_count > 0 || unreadCount > 0) && <div class="feed-tools">
@@ -1091,28 +1120,31 @@ function App() {
     </div>}
 
     {dialog && <Modal title={dialog === 'new' ? 'Новый чат' : 'Модель, усилие и аккаунт'}
-      close={() => setDialog(null)} sheet className="model-dialog">
-        {chat && dialog === 'model' && <p class="model-dialog__sub model-selection">
-          Выбрано · {chat.model ?? 'Модель по умолчанию'}<br />
-          {chat.actualModel ? `Подтверждено ${chat.driver === 'openai-compat' ? 'API' : 'CLI'} · ${chat.actualModel}`
-            : 'Ожидается подтверждение модели'}
-        </p>}
-        {dialog === 'model' && chat && efforts.length > 0 && <div class="model-dialog__effort">
-          <span class="field-label">Усилие (effort)</span>
-          <div class="segmented" role="group" aria-label="Уровень усилия">
-            {efforts.map(effort => <button key={effort} aria-pressed={chat.effort === effort} disabled={!chat.owner}
-              class={`segmented__btn${chat.effort === effort ? ' is-active' : ''}`} onClick={() => {
-                void api.profile(id, chat.profileId, { effort }).then(value => patchChat(id, value)).catch(report)
-              }}>{effort}</button>)}
+      close={() => setDialog(null)} sheet className={dialog === 'model' ? 'model-dialog model-picker' : 'model-dialog'}>
+        {dialog === 'model' && <div class="model-dialog__controls">
+          {chat && <p class="model-dialog__sub model-selection">
+            <strong>{chat.model ?? chat.actualModel ?? 'Модель по умолчанию'}</strong>
+            <span>{chat.profileLabel}{chat.actualModel && chat.actualModel !== chat.model ? ` · В движке ${chat.actualModel}` : ''}</span>
+          </p>}
+          {chat && efforts.length > 0 && <div class="model-dialog__effort">
+            <span class="field-label">Усилие (effort)</span>
+            <div class="segmented" role="group" aria-label="Уровень усилия">
+              {['low', 'medium', 'high', 'xhigh', 'max'].map(effort => <button key={effort} aria-pressed={chat.effort === effort}
+                disabled={!chat.owner || !efforts.includes(effort)}
+                class={`segmented__btn${chat.effort === effort ? ' is-active' : ''}`} onClick={() => {
+                  void api.profile(id, chat.profileId, { effort }).then(value => patchChat(id, value)).catch(report)
+                }}>{effort}</button>)}
+            </div>
+          </div>}
+          <div class="model-dialog__filters" role="group" aria-label="Движок модели">
+            {[['all', 'Все'], ...Object.entries(drivers).filter(([driver]) => driver !== 'openai-compat' ||
+              availableDrivers.some(([available]) => available === driver))].map(([driver, label]) =>
+              <button key={driver} class={`segmented__btn${modelDriver === driver ? ' is-active' : ''}`}
+                aria-pressed={modelDriver === driver} onClick={() => {
+                  setModelDriver(driver)
+                  if (modelList.current) modelList.current.scrollTop = 0
+                }}>{label}<span>{driver === 'all' ? profiles.length : profiles.filter(profile => profile.driver === driver).length}</span></button>)}
           </div>
-        </div>}
-        {dialog === 'model' && <div class="model-dialog__filters" role="group" aria-label="Движок модели">
-          {[['all', 'Все'], ...availableDrivers].map(([driver, label]) =>
-            <button key={driver} class={`segmented__btn${modelDriver === driver ? ' is-active' : ''}`}
-              aria-pressed={modelDriver === driver} onClick={() => {
-                setModelDriver(driver)
-                if (modelList.current) modelList.current.scrollTop = 0
-              }}>{label}</button>)}
         </div>}
         <div class="model-dialog__groups" ref={modelList}>
           {dialog === 'new' ? <form class="stage1-form" onSubmit={event => {
@@ -1132,17 +1164,26 @@ function App() {
           </form> : <>
             <label class="carry-context"><input type="checkbox" checked={carryContext}
               onChange={event => setCarryContext(event.currentTarget.checked)} />Перенести подтверждённый текст в новый сеанс</label>
+            {modelDriver !== 'all' && !availableDrivers.some(([driver]) => driver === modelDriver) &&
+              <p class="quota-empty">Нет профилей у этого провайдера</p>}
             {availableDrivers.filter(([driver]) => modelDriver === 'all' || driver === modelDriver).map(([driver, label]) => {
               const accounts = profiles.filter(profile => profile.driver === driver)
               return <section key={driver} class="driver-group">
                 {modelDriver === 'all' && <h3 class="field-label">{label}</h3>}
-                {accounts.map(profile => <div key={profile.id} class="profile-group">
-                  <div class="profile-group__header">
-                    <div class="profile-group__name">{[profile.label, profile.account?.type, profile.account?.plan]
-                      .filter(Boolean).join(' · ')}</div>
-                    <AccountQuotas account={profile.account} />
+                {accounts.map(profile => <div key={profile.id} class="account-panel">
+                  <div class="account-panel__header">
+                    <div class="account-panel__identity">
+                      <strong>{profile.label}</strong>
+                      {profile.account?.login && <span>{profile.account.login}</span>}
+                    </div>
+                    <div class="account-panel__meta">
+                      {profile.account?.plan && <span class="account-panel__plan">{profile.account.plan}</span>}
+                      {profile.account?.status && <span class={`account-panel__status${/^(active|активен|ok)$/i.test(profile.account.status) ? ' is-active' : ''}`}
+                        title={profile.account.status} aria-label={profile.account.status} role="img" />}
+                    </div>
                   </div>
-                  <div class="profile-group__models">{profile.models.map(model => {
+                  <AccountQuotas account={profile.account} />
+                  <div class="account-panel__models">{profile.models.map(model => {
                     const chosen = profile.id === chat?.profileId && model.id === chat.model
                     return <button key={model.id ?? ''} class={`account-card${chosen ? ' is-selected' : ''}`}
                       aria-pressed={chosen} disabled={!chat?.owner} onClick={() => {
@@ -1150,7 +1191,8 @@ function App() {
                           patchChat(id, value); setDialog(null)
                         }).catch(report)
                       }}>
-                      <span class="account-card__model">{model.id ?? 'Модель по умолчанию'}</span>
+                      <span class="account-card__model">{model.id ?? 'По умолчанию'}</span>
+                      {chosen && <span class="account-card__check" aria-hidden="true">✓</span>}
                     </button>
                   })}</div>
                 </div>)}

@@ -28,6 +28,7 @@ export type ImportSource = {
   chatId: string
   profileId: string
   format: 'normalized' | 'claude' | 'codex' | 'agy'
+  bridgeSendCommand?: string[]
   nativeId?: string
   aliases: string[]
   attachmentRoot?: string
@@ -39,7 +40,7 @@ export type ImportSource = {
   resumeDriver?: DriverName
 }
 
-export type QuotaSource = { profileId?: string; file?: string; command?: string[]; cwd: string }
+export type QuotaSource = { format?: 'accounts-snapshot'; profileId?: string; file?: string; command?: string[]; cwd: string }
 
 const isString = (value: unknown): value is string => typeof value === 'string' && value.length > 0
 function object(value: unknown): Record<string, unknown> {
@@ -93,6 +94,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env) {
     return name.includes(sep) ? resolve(name) : name
   }
   const legacy = object(raw.legacy)
+  const pollInterval = integer(legacy.poll_interval_ms ?? 0, 0, 2_147_483_647)
   const mode = string(env.COCKPIT_AUTH_MODE ?? auth.mode, 'local')
   if (mode !== 'local' && mode !== 'proxy') throw new Error('auth.mode must be local or proxy')
   const host = string(env.COCKPIT_HOST ?? server.host, '127.0.0.1')
@@ -143,10 +145,12 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env) {
       const source = object(entry)
       const profileId = optional(source.profile)
       const file = optional(source.file)
+      const format = source.format
+      if (format !== undefined && format !== 'accounts-snapshot') throw new Error('Unknown quota source format')
       const command = strings(source.command)
       if (Boolean(file) === Boolean(command.length)) throw new Error('Set exactly one quota file or command')
       if (profileId && !profiles[profileId]) throw new Error('Unknown quota profile')
-      return { profileId, file: file && resolve(file), command: command.length ? command : undefined,
+      return { profileId, format, file: file && resolve(file), command: command.length ? command : undefined,
         cwd: resolve(string(source.cwd, profileId ? profiles[profileId].cwd : '.')) }
     })
   if (legacy.sources !== undefined && !Array.isArray(legacy.sources)) throw new Error('Expected legacy.sources array')
@@ -165,7 +169,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env) {
     for (const flag of [source.pinned, source.router_locked, source.resume]) {
       if (flag !== undefined && typeof flag !== 'boolean') throw new Error('Expected a boolean legacy preference')
     }
-    return { id: string(source.id), file: resolve(string(source.file)), title: string(source.title),
+    const bridgeSendCommand = strings(source.bridge_send_command)
+    return { bridgeSendCommand: bridgeSendCommand.length ? bridgeSendCommand : undefined, id: string(source.id), file: resolve(string(source.file)), title: string(source.title),
       owner: string(source.owner, string(auth.local_user, 'local')), chatId: string(source.chat_id),
       nativeId: optional(source.native_id), aliases: strings(source.aliases), profileId, format,
       attachmentRoot: attachmentRoot && resolve(attachmentRoot), cwd: cwd && resolve(cwd),
@@ -190,7 +195,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env) {
       codex: binary(env.COCKPIT_CODEX_BIN ?? cli.codex, 'codex'),
       claude: binary(env.COCKPIT_CLAUDE_BIN ?? cli.claude, 'claude')
     },
-    profiles, acl, sources, quotaSources
+    profiles, acl, sources, quotaSources,
+    legacyPollIntervalMs: pollInterval ? Math.max(1000, pollInterval) : 0
   }
 }
 export type Config = ReturnType<typeof loadConfig>

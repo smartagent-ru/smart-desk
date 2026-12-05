@@ -51,6 +51,7 @@ export const api = {
     request<ChatSummary>(chat(id) + '/profile', 'PUT', { profileId, ...options }),
   prefs: (id: string, prefs: { seen?: boolean; pinned?: boolean }) =>
     request<ChatSummary>(chat(id) + '/preferences', 'PUT', prefs),
+  bridge: (id: string, bridgeEnabled: boolean) => request<ChatSummary>(chat(id) + '/prefs', 'PATCH', { bridgeEnabled }),
   messages: (id: string, options: Record<string, string> = {}, signal?: AbortSignal) =>
     request<Page>(chat(id) + '/messages?' + new URLSearchParams(options), 'GET', undefined, signal),
   send: (id: string, input: { clientMessageId: string; text: string; attachments: string[];

@@ -145,7 +145,11 @@ const migrations: (string | ((db: DatabaseSync) => void))[] = [`
     const sender = classifySender('user', String(row.text), row.author as string | null)
     save.run(sender.senderKind, sender.senderLabel ?? null, sender.senderSource ?? null, row.row_id)
   }
-}]
+}, `
+  ALTER TABLE chats ADD COLUMN bridge_enabled INTEGER;
+  ALTER TABLE queue_items ADD COLUMN bridge_source TEXT;
+  ALTER TABLE messages ADD COLUMN bridge_staging INTEGER NOT NULL DEFAULT 0;
+`]
 
 export function transaction<T>(db: DatabaseSync, run: () => T): T {
   db.exec('BEGIN IMMEDIATE')

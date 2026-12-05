@@ -9,6 +9,7 @@ export type Receipt = {
   clientMessageId: string
   receiptKind: 'sqlite' | 'dispatch' | 'native' | 'uncertain' | 'cancelled'
   messageId: string
+  bridged?: boolean
   retryRequiresConfirmation?: boolean
 }
 export type Quote = { messageId: string; text: string }
@@ -36,9 +37,11 @@ export type Progress = { ticket: string; startedAt: number; action: string; step
 export type Usage = { used: number; limit: number | null; updatedAt: number }
 export type ProcessState = 'warm' | 'closing' | 'asleep' | 'starting'
 export type Approval = { requestId: string; action: string }
-export type Account = { type: string; plan?: string; updatedAt: number; quotaAt?: number; quota?: { windowMinutes?: number; usedPercent: number }[] }
+export type QuotaWindow = { label?: string; usedPercent: number; remainingPercent?: number; windowMinutes?: number; resetsAt?: string }
+export type Account = { type: string; login?: string; plan?: string; status?: string; updatedAt: number; quotaAt?: number; quota?: QuotaWindow[] }
 export type ChatSummary = {
   routerLocked: boolean
+  bridgeAvailable: boolean; bridgeEnabled: boolean
   id: string; title: string; profileId: string; profileLabel: string; model: string | null
   effort: string | null; actualModel: string | null; updatedAt: number; preview: string; progress: Progress | null; usage: Usage | null
   activeGoal: boolean; unread: boolean; pinned: boolean; sleeping: boolean; processState: ProcessState; driver: string; approvals: Approval[]

@@ -140,14 +140,14 @@ export async function importJsonl(db: Db, source: ImportSource, hub?: Hub, files
       hub?.append(source.chatId, 'history', {})
       return { id: Number(result.lastInsertRowid), replayOffset: null }
     })
-    const resumed = () => source.resumeDriver && db.prepare(`SELECT 1 FROM session_segments
+    const resumed = () => !source.bridgeSendCommand && source.resumeDriver && db.prepare(`SELECT 1 FROM session_segments
       WHERE chat_id=? AND source_id IS NULL AND native_id=? AND driver=? LIMIT 1`)
       .get(source.chatId, source.nativeId!, source.resumeDriver)
     if (resumed() && replayOffset == null) return { inserted: 0, skipped: 0, offset }
     const size = replayOffset == null ? info.size : Math.min(info.size, Number(replayOffset))
     const hasWritable = () => db.prepare(`SELECT 1 FROM session_segments
       WHERE chat_id=? AND source_id IS NULL AND writable=1 LIMIT 1`).get(source.chatId)
-    let initialReadSeq = offset ? saved?.initial_read_seq as number | null : hasWritable() ? null : 0
+    let initialReadSeq = saved ? saved.initial_read_seq as number | null : hasWritable() ? null : 0
     let lastTimestamp = offset ? saved?.last_timestamp as number | null : null
     const fallbackTime = Math.trunc(info.mtimeMs)
     let inserted = 0
@@ -255,10 +255,17 @@ export async function importJsonl(db: Db, source: ImportSource, hub?: Hub, files
         if (replayOffset != null && readAt >= size) {
           db.prepare('UPDATE session_segments SET source_replay_offset=NULL WHERE id=?').run(segment)
         }
-        if (lastInserted) hub?.append(source.chatId, 'history', {})
+        if (lastInserted) {
+          hub?.append(source.chatId, 'history', {})
+          if (!usage) hub?.append(source.chatId, 'chat', {})
+        }
       })
       hub?.notify()
       await setImmediate()
+    }
+    if (!saved && !size) {
+      db.prepare(`INSERT INTO import_cursors(source_id,inode,offset,fingerprint) VALUES (?,?,0,?)`)
+        .run(source.id, inode, createHash('sha256').digest('hex'))
     }
     hub?.notify()
     return { inserted, skipped, offset }

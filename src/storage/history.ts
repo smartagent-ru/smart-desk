@@ -4,10 +4,10 @@ import type { AttachmentInfo, Draft, HistoryMessage, JumpMode, Quote, QueueStatu
 import { classifySender, visibleMessageText } from './senders.js'
 import { HttpError } from '../core/errors.js'
 
-export type Chat = { id: string; title: string; owner: string; profile_id: string; updated_at: number; effort: string | null; selected_model: string | null; folder: string | null; sort_order: number; pinned_at: number | null; archived: number; deleted_at: number | null; queue_paused: number; router_locked: number; cwd: string | null }
+export type Chat = { id: string; title: string; owner: string; profile_id: string; updated_at: number; effort: string | null; selected_model: string | null; folder: string | null; sort_order: number; pinned_at: number | null; archived: number; deleted_at: number | null; queue_paused: number; router_locked: number; cwd: string | null; bridge_enabled: number | null }
 export type QueueRow = {
   ticket: string; chat_id: string; author: string; client_id: string; message_id: string; input_hash: string
-  status: QueueStatus; outcome: TurnOutcome; native_id: string | null; attempt: number; started_at: number | null
+  bridge_source: string | null; status: QueueStatus; outcome: TurnOutcome; native_id: string | null; attempt: number; started_at: number | null
   finished_at: number | null; retry_safe: number; urgent: number
 }
 export type MessageRow = {
@@ -19,7 +19,7 @@ export function receipt(row: QueueRow): Receipt {
   const kinds = { queued: 'sqlite', dispatching: 'dispatch', delivered: 'native', uncertain: 'uncertain', cancelled: 'cancelled' } as const
   return { outcome: row.outcome, status: row.status, ticket: row.ticket, nativeId: row.native_id,
     sessionId: row.chat_id, clientMessageId: row.client_id, receiptKind: kinds[row.status],
-    messageId: row.message_id, retryRequiresConfirmation: row.status === 'uncertain' && !row.retry_safe }
+    messageId: row.message_id, ...(row.bridge_source && { bridged: true }), retryRequiresConfirmation: row.status === 'uncertain' && !row.retry_safe }
 }
 export function chatById(db: Db, id: string) {
   return db.prepare('SELECT * FROM chats WHERE id=?').get(id) as Chat | undefined
@@ -32,7 +32,7 @@ export function createChat(db: Db, chat: { id?: string; title: string; owner: st
 }
 export function updateChatFromHistory(db: Db, chatId: string) {
   db.prepare(`UPDATE chats SET updated_at=coalesce((
-    SELECT max(created_at) FROM messages WHERE chat_id=?
+    SELECT max(created_at) FROM messages WHERE chat_id=? AND bridge_staging=0
   ), updated_at) WHERE id=?`).run(chatId, chatId)
 }
 
@@ -69,17 +69,17 @@ export function messageById(db: Db, id: string) {
 export function history(db: Db, chatId: string, limit: number, before?: string, anchor?: string, after?: string) {
   if ([before, anchor, after].filter(Boolean).length > 1) throw new HttpError(400, 'Choose one history cursor')
   const locate = (id: string) => {
-    const key = db.prepare('SELECT created_at,row_id FROM messages WHERE chat_id=? AND id=?').get(chatId, id)
+    const key = db.prepare('SELECT created_at,row_id FROM messages WHERE chat_id=? AND bridge_staging=0 AND id=?').get(chatId, id)
     if (!key) throw new HttpError(404, 'Message not found')
     return [Number(key.created_at), Number(key.row_id)] as const
   }
   const older = (count: number, id?: string) => (id
-    ? db.prepare(`SELECT * FROM messages WHERE chat_id=? AND (created_at,row_id)<(?,?)
+    ? db.prepare(`SELECT * FROM messages WHERE chat_id=? AND bridge_staging=0 AND (created_at,row_id)<(?,?)
       ORDER BY created_at DESC,row_id DESC LIMIT ?`).all(chatId, ...locate(id), count)
-    : db.prepare('SELECT * FROM messages WHERE chat_id=? ORDER BY created_at DESC,row_id DESC LIMIT ?').all(chatId, count)
+    : db.prepare('SELECT * FROM messages WHERE chat_id=? AND bridge_staging=0 ORDER BY created_at DESC,row_id DESC LIMIT ?').all(chatId, count)
   ) as MessageRow[]
   const newer = (count: number, id: string, include = false) => db.prepare(`
-    SELECT * FROM messages WHERE chat_id=? AND (created_at,row_id) ${include ? '>=' : '>'} (?,?)
+    SELECT * FROM messages WHERE chat_id=? AND bridge_staging=0 AND (created_at,row_id) ${include ? '>=' : '>'} (?,?)
     ORDER BY created_at,row_id LIMIT ?
   `).all(chatId, ...locate(id), count) as MessageRow[]
   const half = Math.floor(limit / 2)
@@ -91,7 +91,7 @@ export function history(db: Db, chatId: string, limit: number, before?: string, 
 }
 
 export function quoteFor(db: Db, chatId: string, id: string): Quote {
-  const row = db.prepare('SELECT text,role FROM messages WHERE id=? AND chat_id=?').get(id, chatId)
+  const row = db.prepare('SELECT text,role FROM messages WHERE id=? AND chat_id=? AND bridge_staging=0').get(id, chatId)
   if (!row) throw new HttpError(404, 'Quoted message not found')
   return { messageId: id, text: (row.role === 'user' ? visibleMessageText(String(row.text)) : String(row.text)).slice(0, 320) || 'Вложение' }
 }
@@ -113,21 +113,21 @@ export function storeDraft(db: Db, user: string, chatId: string, draft: Draft) {
 
 export function messageCounts(db: Db, chatId: string, lastReadSeq: number) {
   return db.prepare(`SELECT
-    (SELECT count(*) FROM messages WHERE chat_id=? AND role='assistant' AND row_id>?) AS unread_count,
-    (SELECT count(*) FROM messages WHERE chat_id=? AND needs_answer=1) AS question_count`)
+    (SELECT count(*) FROM messages WHERE chat_id=? AND bridge_staging=0 AND role='assistant' AND row_id>?) AS unread_count,
+    (SELECT count(*) FROM messages WHERE chat_id=? AND bridge_staging=0 AND needs_answer=1) AS question_count`)
     .get(chatId, lastReadSeq, chatId) as { unread_count: number; question_count: number }
 }
 
 export function jumpMessage(db: Db, chatId: string, mode: JumpMode, direction: 'up' | 'down', from?: string, before?: number) {
   const anchor = from !== undefined
-    ? db.prepare('SELECT created_at,row_id FROM messages WHERE chat_id=? AND id=?').get(chatId, from)
-    : before !== undefined && db.prepare('SELECT created_at,row_id FROM messages WHERE chat_id=? AND row_id=?').get(chatId, before)
+    ? db.prepare('SELECT created_at,row_id FROM messages WHERE chat_id=? AND bridge_staging=0 AND id=?').get(chatId, from)
+    : before !== undefined && db.prepare('SELECT created_at,row_id FROM messages WHERE chat_id=? AND bridge_staging=0 AND row_id=?').get(chatId, before)
   if ((from !== undefined || before !== undefined) && !anchor) throw new HttpError(404, 'Message not found')
   const order = direction === 'up' ? 'DESC' : 'ASC'
   const comparison = direction === 'up' ? '<' : '>'
   const filter = mode === 'questions' ? 'needs_answer=1' : "role='user' AND (sender_kind='human' OR sender_kind IS NULL)"
   const rows = db.prepare(`SELECT id, sender_kind, CASE WHEN sender_kind IS NULL THEN text END AS text
-    FROM messages WHERE chat_id=? AND ${filter} ${anchor ? `AND (created_at,row_id)${comparison}(?,?)` : ''}
+    FROM messages WHERE chat_id=? AND bridge_staging=0 AND ${filter} ${anchor ? `AND (created_at,row_id)${comparison}(?,?)` : ''}
     ORDER BY created_at ${order},row_id ${order} ${mode === 'questions' ? 'LIMIT 1' : ''}`)
     .iterate(chatId, ...(anchor ? [anchor.created_at, anchor.row_id] : []))
   for (const row of rows) {

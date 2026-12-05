@@ -116,6 +116,32 @@ file = ${JSON.stringify(quotaFile)}
         const feed = page.getByRole('region', { name: 'Лента сообщений' })
         const initialMessage = feed.locator('.msg__text').getByText('Начальная проверка', { exact: true })
         await initialMessage.waitFor()
+        await page.waitForFunction(() => {
+          const feed = document.querySelector('.feed')
+          return feed.scrollHeight - feed.clientHeight - feed.scrollTop <= 2
+        })
+        await page.getByRole('button', { name: '↓ Вниз к новым' }).waitFor({ state: 'hidden' })
+        await until(async () => {
+          const chats = await fetch(address + '/api/chats').then(response => response.json())
+          return !chats.find(chat => chat.id === first.id).unread
+        })
+        const model = page.getByRole('dialog', { name: 'Модель, усилие и аккаунт' })
+        const openModel = () => page.getByTitle('Модель, усилие и аккаунт').click()
+        async function verifyModelLayout() {
+          await openModel()
+          await model.getByText('Осталось 88%').waitFor()
+          await model.getByRole('progressbar', { name: 'Неделя' }).first().waitFor()
+          assert.equal(await model.evaluate(dialog => {
+            const rect = dialog.getBoundingClientRect()
+            const groups = dialog.querySelector('.model-dialog__groups')
+            const bars = [...dialog.querySelectorAll('.quota-window__fill')]
+            return rect.left >= 0 && rect.right <= innerWidth && rect.top >= 0 && rect.bottom <= innerHeight &&
+              dialog.scrollWidth <= dialog.clientWidth && groups.scrollWidth <= groups.clientWidth &&
+              bars.some(bar => parseFloat(bar.style.width) === 88 && getComputedStyle(bar).backgroundColor !== 'rgba(0, 0, 0, 0)')
+          }), true)
+          await model.getByRole('button', { name: 'Закрыть', exact: true }).click()
+        }
+        await verifyModelLayout()
         if (width === 390) {
           await until(async () => {
             const chats = await fetch(address + '/api/chats').then(response => response.json())
@@ -466,16 +492,16 @@ file = ${JSON.stringify(quotaFile)}
         await page.locator('html[data-theme=dark]').waitFor()
         await assertCollapsed()
         await editor()
+        await verifyModelLayout()
         if (width === 1440) {
-          await page.getByTitle('Модель, усилие и аккаунт').click()
-          const model = page.getByRole('dialog', { name: 'Модель, усилие и аккаунт' })
-          await model.getByText('5 часов · 12% израсходовано').waitFor()
-          await model.getByText('Неделя · 35% израсходовано').waitFor()
-          await model.getByText('5 часов · 28% израсходовано').waitFor()
-          await model.getByText('Неделя · 62% израсходовано').waitFor()
+          await openModel()
+          await model.getByText('Осталось 88%').waitFor()
+          await model.getByText('Осталось 65%').waitFor()
+          await model.getByText('Осталось 72%').waitFor()
+          await model.getByText('Осталось 38%').waitFor()
           const drivers = model.getByRole('group', { name: 'Движок модели' })
           await drivers.getByRole('button', { name: 'Codex' }).click()
-          await model.getByText('5 часов · 12% израсходовано').waitFor({ state: 'hidden' })
+          await model.getByText('Осталось 88%').waitFor({ state: 'hidden' })
           await model.getByRole('button', { name: /^fixture-codex/ }).click()
           await model.waitFor({ state: 'hidden' })
           await page.getByText('Codex · Синтетический профиль', { exact: true }).waitFor()

@@ -1,3 +1,4 @@
+import { bridgeRoute, sendLegacy } from '../adapters/legacy-bridge.js'
 import { createHash, randomUUID } from 'node:crypto'
 import type { ApprovalDecision, Driver, DriverEvent, DriverSession, GoalAction } from '../drivers/types.js'
 import type { Account, Approval, Goal, Progress, Quote, Receipt, QueueView, Sender, ToolStep, TurnOutcome } from '../shared/protocol.js'
@@ -33,7 +34,21 @@ export class Queue {
   private readonly freshProcesses = new Set<string>()
   private readonly accounts = new Map<string, Account | null>()
   constructor(private readonly db: Db, private readonly hub: Hub, private readonly files: Attachments,
-    private readonly drivers: Record<DriverName, Driver>, private readonly config: Config) {}
+    private readonly drivers: Record<DriverName, Driver>, private readonly config: Config,
+    private readonly refreshLegacy?: (sourceId: string) => void) {}
+
+  private bridgeRoute(chatId: string) {
+    for (const source of this.config.sources) {
+      if (source.chatId !== chatId) continue
+      const route = bridgeRoute(this.db, source)
+      if (route) return route
+    }
+  }
+
+  bridgePrefs(chat: NonNullable<ReturnType<typeof chatById>>) {
+    const bridgeAvailable = Boolean(this.bridgeRoute(chat.id))
+    return { bridgeAvailable, bridgeEnabled: bridgeAvailable && chat.bridge_enabled !== 0 }
+  }
 
   private get(ticket: string) {
     return this.db.prepare('SELECT * FROM queue_items WHERE ticket=?').get(ticket) as QueueRow
@@ -76,19 +91,24 @@ export class Queue {
       for (const id of attachments) {
         if (!this.files.owns(user, id)) throw new HttpError(404, 'Attachment not found')
       }
+      const chat = chatById(this.db, chatId)
+      const route = chat && chat.bridge_enabled !== 0 ? this.bridgeRoute(chatId) : undefined
       const ticket = randomUUID()
       const messageId = randomUUID()
       const now = Date.now()
-      this.db.prepare(`INSERT INTO messages(id,chat_id,author,role,text,quote_id,quote_text,created_at,sender_kind,sender_label,sender_source)
-        VALUES (?,?,?,'user',?,?,?,?,?,?,?)`).run(messageId, chatId, user, text, quote?.messageId ?? null, quote?.text ?? null, now,
-          attribution.senderKind, attribution.senderLabel ?? null, attribution.senderSource ?? null)
+      this.db.prepare(`INSERT INTO messages(id,chat_id,author,role,text,quote_id,quote_text,created_at,sender_kind,sender_label,sender_source,bridge_staging)
+        VALUES (?,?,?,'user',?,?,?,?,?,?,?,?)`).run(messageId, chatId, user, text, quote?.messageId ?? null, quote?.text ?? null, now,
+          attribution.senderKind, attribution.senderLabel ?? null, attribution.senderSource ?? null, Number(Boolean(route)))
       const link = this.db.prepare('INSERT INTO message_attachments VALUES (?,?,?)')
       attachments.forEach((id, index) => link.run(messageId, id, index))
-      this.db.prepare(`INSERT INTO queue_items(ticket,chat_id,author,client_id,message_id,input_hash,metadata,status,urgent)
-        VALUES (?,?,?,?,?,?,?,'queued',?)`).run(ticket, chatId, user, clientMessageId, messageId, hash,
-          metadata ? JSON.stringify(metadata) : null, Number(urgent))
-      this.db.prepare('UPDATE chats SET updated_at=? WHERE id=?').run(now, chatId)
-      this.hub.append(chatId, 'message', messageById(this.db, messageId))
+      this.db.prepare(`INSERT INTO queue_items(ticket,chat_id,author,client_id,message_id,input_hash,metadata,status,urgent,bridge_source)
+        VALUES (?,?,?,?,?,?,?,'queued',?,?)`).run(ticket, chatId, user, clientMessageId, messageId, hash,
+          metadata ? JSON.stringify(metadata) : null, Number(urgent), route?.source.id ?? null)
+      if (route) this.publish(this.get(ticket))
+      else {
+        this.db.prepare('UPDATE chats SET updated_at=? WHERE id=?').run(now, chatId)
+        this.hub.append(chatId, 'message', messageById(this.db, messageId))
+      }
       if (draftRevision !== undefined && readDraft(this.db, user, chatId).revision === draftRevision) {
         const draft = storeDraft(this.db, user, chatId, { revision: draftRevision, text: '', quote: null, attachments: [] })
         this.hub.append(chatId, 'draft', draft, user)
@@ -133,7 +153,8 @@ export class Queue {
       } else {
         if (!text.trim() && !attachmentIds(this.db, row.message_id).length) throw new HttpError(400, 'Message or attachment required')
         this.db.prepare('UPDATE messages SET text=? WHERE id=?').run(text, row.message_id)
-        this.hub.append(chatId, 'message_updated', messageById(this.db, row.message_id))
+        if (row.bridge_source) this.hub.append(chatId, 'queue', {})
+        else this.hub.append(chatId, 'message_updated', messageById(this.db, row.message_id))
       }
       return receipt(this.get(ticket))
     })
@@ -414,7 +435,7 @@ export class Queue {
     }
     return transaction(this.db, () => {
       if (current) this.db.prepare('UPDATE session_segments SET writable=0 WHERE id=?').run(current.id)
-      const imported = current ? undefined : this.db.prepare(`SELECT native_id FROM session_segments
+      const imported = current || this.bridgeRoute(chatId) ? undefined : this.db.prepare(`SELECT native_id FROM session_segments
         WHERE chat_id=? AND source_resume=1 AND profile_id=? AND driver=? AND (selected_model IS NULL OR selected_model=?)
         AND NOT EXISTS (SELECT 1 FROM session_segments WHERE chat_id=? AND source_id IS NULL)
         ORDER BY id DESC LIMIT 1`).get(chatId, chat.profile_id, profile?.driver ?? 'agy', model, chatId)
@@ -467,6 +488,32 @@ export class Queue {
     })
   }
 
+  private async dispatchBridge(row: QueueRow) {
+    const source = this.config.sources.find(source => source.id === row.bridge_source && source.chatId === row.chat_id)
+    const route = source && bridgeRoute(this.db, source)
+    let accepted = false
+    let retrySafe = !route
+    this.hub.notify()
+    if (route) {
+      const input = this.db.prepare('SELECT text FROM messages WHERE id=?').get(row.message_id)!
+      try {
+        await sendLegacy(route, String(input.text), this.shutdown.signal)
+        accepted = true
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code
+        retrySafe = code === 'ENOENT' || code === 'EACCES'
+      }
+    }
+    transaction(this.db, () => {
+      this.db.prepare('UPDATE queue_items SET status=?,native_id=?,outcome=?,finished_at=?,retry_safe=? WHERE ticket=?')
+        .run(accepted ? 'delivered' : 'uncertain', accepted ? route!.nativeId : null,
+          accepted ? 'pending' : 'failed', Date.now(), Number(retrySafe), row.ticket)
+      this.publish(this.get(row.ticket))
+    })
+    this.hub.notify()
+    if (accepted) this.refreshLegacy?.(route!.source.id)
+  }
+
   private async run(chatId: string, worker: ChatWorker) {
     await worker.closing
     while (!this.stopping) {
@@ -476,6 +523,10 @@ export class Queue {
       if (this.stopping) break
       const row = this.claim(chatId)
       if (!row) break
+      if (row.bridge_source) {
+        await this.dispatchBridge(row)
+        continue
+      }
       const progress = { ticket: row.ticket, startedAt: row.started_at!, action: 'Запускаем агент',
         stepCount: 0, activeToolCount: 0 }
       const segment = this.segment(chatId)

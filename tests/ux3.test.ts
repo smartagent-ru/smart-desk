@@ -87,7 +87,10 @@ test('sender migration upgrades old rows once and preserves their original text 
   const version = Number(old.prepare('PRAGMA user_version').get()?.user_version)
   old.exec(`ALTER TABLE messages DROP COLUMN sender_kind;
     ALTER TABLE messages DROP COLUMN sender_label;
-    PRAGMA user_version=${version - 1}`)
+    ALTER TABLE messages DROP COLUMN bridge_staging;
+    ALTER TABLE chats DROP COLUMN bridge_enabled;
+    ALTER TABLE queue_items DROP COLUMN bridge_source;
+    PRAGMA user_version=${version - 2}`)
   const original = '\u200c\u200cКод письма: пример'
   const insert = old.prepare('INSERT INTO messages(id,chat_id,role,text,created_at) VALUES (?,?,?,?,?)')
   insert.run('human', chat.id, 'user', original, 1)

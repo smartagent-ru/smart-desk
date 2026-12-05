@@ -1,3 +1,4 @@
+import { quotaLabel } from '../core/quotas.js'
 import { execFile } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { EventEmitter, once } from 'node:events'
@@ -149,6 +150,7 @@ class Connection {
     const type = value?.type ?? value?.authMode
     const previous = this.account?.type === type ? this.account : null
     this.account = typeof type === 'string' ? { ...previous, type,
+      login: typeof value?.email === 'string' ? value.email : previous?.login,
       plan: typeof value?.planType === 'string' ? value.planType : previous?.plan, updatedAt: Date.now() } : null
     this.publishAccount()
   }
@@ -158,7 +160,11 @@ class Connection {
     for (const [index, window] of [value.primary, value.secondary].entries()) {
       if (!Number.isFinite(window?.usedPercent)) continue
       const windowMinutes = window.windowDurationMins ?? (index === 0 ? 300 : 10_080)
-      windows.set(windowMinutes, { usedPercent: Math.max(0, Math.min(100, window.usedPercent)), windowMinutes })
+      const usedPercent = Math.max(0, Math.min(100, window.usedPercent))
+      const resetsAt = typeof window.resetsAt === 'number' && window.resetsAt > 0 && window.resetsAt <= 8.64e12
+        ? new Date(window.resetsAt * 1000).toISOString() : undefined
+      windows.set(windowMinutes, { usedPercent, remainingPercent: Math.max(0, Math.round(100 - usedPercent)),
+        label: quotaLabel(windowMinutes), windowMinutes, resetsAt })
     }
     if (!windows.size) return
     this.account = { ...this.account, quota: [...windows.values()], quotaAt: Date.now() }

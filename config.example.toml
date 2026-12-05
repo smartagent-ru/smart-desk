@@ -64,6 +64,9 @@ cwd = "."
 # images = false
 # efforts = ["low", "medium", "high"]
 
+# [legacy]
+# poll_interval_ms = 2000  # Zero disables recurring polls.
+
 # [[legacy.sources]]
 # id = "example-transcript"
 # chat_id = "example-chat"
@@ -80,6 +83,8 @@ cwd = "."
 # router_locked = true
 # folder = "Проекты"
 # resume = true  # Native transcripts only, using the same CLI profile.
+# native_id = "example-native-session"
+# bridge_send_command = ["chat-send", "{native_id}", "{text}"]  # Optional. Text is appended if omitted.
 
 # A shared file or command returns {"accounts":{"default":{"fiveHour":25,"weekly":40,"updatedAt":"2026-01-01T10:00:00Z"}}}.
 # Alternatively use [[quotas.sources]] and set profile to read one flat account object.
@@ -91,3 +96,7 @@ cwd = "."
 # [[quotas.sources]]
 # profile = "default"
 # file = "./var/agy-quota.json"
+
+# [[quotas.sources]]
+# file = "./var/accounts-snapshot.json"
+# format = "accounts-snapshot"

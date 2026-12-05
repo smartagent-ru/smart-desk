@@ -6,7 +6,6 @@ import { constants } from 'node:fs'
 import { open, realpath, stat } from 'node:fs/promises'
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { setTimeout as sleep } from 'node:timers/promises'
 import { openDb, transaction } from '../storage/db.js'
 import { Attachments, maxAttachmentBytes } from '../storage/attachments.js'
 import { chatById, createChat, history, messageCounts, jumpMessage, quoteFor, readDraft, storeDraft, type Chat } from '../storage/history.js'
@@ -18,7 +17,7 @@ import { Hub } from '../core/hub.js'
 import { Scheduler } from '../core/scheduler.js'
 import { Quotas } from '../core/quotas.js'
 import { Queue } from '../core/queue.js'
-import { importJsonl } from '../adapters/legacy-jsonl.js'
+import { LegacyPoller } from '../adapters/legacy-poller.js'
 import { enqueueMail, resolveSession } from '../adapters/chat-send.js'
 import { visibleMessageText } from '../storage/senders.js'
 import type { ChatSummary, Folder, Goal, Sender } from '../shared/protocol.js'
@@ -99,7 +98,8 @@ export async function createServer(config: Config, driver?: Driver) {
     try { capabilities.set(profile.id, await drivers.codex.probe(profile)) }
     catch { /* doctor reports CLI contract diagnostics */ }
   }))
-  const queue = new Queue(db, hub, files, drivers, config)
+  const legacy = new LegacyPoller(config, db, hub, files)
+  const queue = new Queue(db, hub, files, drivers, config, id => legacy.afterSend(id))
   const scheduler = new Scheduler(db, queue, hub, files)
   const quotas = new Quotas(config, drivers.codex)
   const app = Fastify({ logger: false, bodyLimit: 256 * 1024 })
@@ -154,7 +154,7 @@ export async function createServer(config: Config, driver?: Driver) {
   }
   function summary(chat: Chat, user: string): ChatSummary {
     const profile = config.profiles[chat.profile_id]
-    const latest = db.prepare(`SELECT text,role,created_at FROM messages WHERE chat_id=?
+    const latest = db.prepare(`SELECT text,role,created_at FROM messages WHERE chat_id=? AND bridge_staging=0
       ORDER BY created_at DESC,row_id DESC LIMIT 1`).get(chat.id)
     const prefs = db.prepare('SELECT last_read_seq,pinned FROM user_chats WHERE user_id=? AND chat_id=?').get(user, chat.id)
     const counts = messageCounts(db, chat.id, Number(prefs?.last_read_seq ?? 0))
@@ -168,7 +168,7 @@ export async function createServer(config: Config, driver?: Driver) {
       preview: visibleMessageText(String(latest?.text ?? '')).slice(0, 240), progress, usage: usage ?? null,
       activeGoal: getGoal(chat.id)?.status === 'active', pinned: Boolean(chat.pinned_at || prefs?.pinned),
       folder: chat.owner === user ? chat.folder : null, sortOrder: chat.sort_order, owner: chat.owner === user, archived: Boolean(chat.archived),
-      routerLocked: Boolean(chat.router_locked), pinned_at: chat.pinned_at, unread: counts.unread_count > 0, ...counts,
+      ...queue.bridgePrefs(chat), routerLocked: Boolean(chat.router_locked), pinned_at: chat.pinned_at, unread: counts.unread_count > 0, ...counts,
       sleeping: processState === 'asleep', processState, driver: profile?.driver ?? 'agy', approvals: queue.approvals(chat.id),
       canPauseGoal: chatCapabilities(chat)?.goalPause ?? !chatCapabilities(chat)?.nativeGoal,
       images: chatCapabilities(chat)?.images ?? false }
@@ -182,7 +182,7 @@ export async function createServer(config: Config, driver?: Driver) {
   app.get('/api/profiles', async request => {
     const user = identity(request)
     const profiles = profilesFor(user)
-    quotas.refresh(profiles)
+    await quotas.refresh(profiles)
     return profiles.map(profile => {
       const { id, label, driver, model, effort } = profile
       const base = capabilities.get(id)
@@ -190,7 +190,7 @@ export async function createServer(config: Config, driver?: Driver) {
         .filter((model): model is string => Boolean(model))
       const catalog = [...new Set([...(profile.models.length ? profile.models.map(entry => entry.id) : [model ?? null]), ...imported])]
       return { id, label, driver, model: model ?? null, effort: effort ?? null,
-        account: quotas.account(id, queue.account(id), (request.query as { quotas?: string }).quotas === '1'),
+        account: quotas.account(id, queue.account(id), true),
         models: catalog.map(id => ({ id, capabilities: modelCapabilities(profile, id, base) })) }
     })
   })
@@ -356,12 +356,23 @@ export async function createServer(config: Config, driver?: Driver) {
     await queue.restart(chat.id)
     return { restarted: true }
   })
+  app.patch('/api/chats/:id/prefs', async request => {
+    const { chat, user } = ownChat(request)
+    const value = body(request).bridgeEnabled
+    const enabled = value === 0 || value === 1 ? value : Number(flag(value))
+    transaction(db, () => {
+      db.prepare('UPDATE chats SET bridge_enabled=? WHERE id=?').run(enabled, chat.id)
+      hub.append(chat.id, 'chat', {})
+    })
+    hub.notify()
+    return summary(chatById(db, chat.id)!, user)
+  })
   app.put('/api/chats/:id/preferences', async request => {
     const { chat, user } = requireChat(request)
     const data = body(request)
     transaction(db, () => {
       const old = db.prepare('SELECT pinned,seen_at,last_read_seq FROM user_chats WHERE user_id=? AND chat_id=?').get(user, chat.id)
-      const latest = data.seen === true && db.prepare('SELECT max(row_id) AS seq FROM messages WHERE chat_id=?').get(chat.id)
+      const latest = data.seen === true && db.prepare('SELECT max(row_id) AS seq FROM messages WHERE chat_id=? AND bridge_staging=0').get(chat.id)
       const seen = latest ? Date.now() : Number(old?.seen_at ?? 0)
       const seq = latest ? Number(latest.seq ?? 0) : Number(old?.last_read_seq ?? 0)
       const pinned = typeof data.pinned === 'boolean' ? Number(data.pinned) : Number(old?.pinned ?? 0)
@@ -593,37 +604,13 @@ export async function createServer(config: Config, driver?: Driver) {
     const asset = await staticFile(join('assets', (request.params as { '*': string })['*']))
     return reply.type(asset.mime).header('Cache-Control', 'public, max-age=31536000, immutable').send(asset.stream)
   })
-  let closing = false
-  let importTask: Promise<void> = Promise.resolve()
-  const importSignal = new AbortController()
-  if (config.sources.length) importTask = (async () => {
-    while (!closing) {
-      for (const source of config.sources) {
-        if (closing) break
-        try {
-          const readers = new Set([source.owner])
-          for (const [user, grants] of Object.entries(config.acl)) {
-            if (grants.includes(source.chatId)) readers.add(user)
-          }
-          const result = await importJsonl(db, source, hub, files, {
-            profile: config.profiles[source.profileId], readers: [...readers]
-          })
-          if (result.skipped) console.info('Skipped unsupported or malformed legacy rows:', result.skipped)
-        } catch (error) {
-          console.error('Legacy import failed:', (error as NodeJS.ErrnoException).code ?? 'invalid source')
-        }
-      }
-      await sleep(2000, undefined, { signal: importSignal.signal, ref: false }).catch(() => {})
-    }
-  })()
   app.addHook('preClose', async () => { hub.close() })
   app.addHook('onClose', async () => {
-    closing = true
-    importSignal.abort()
     scheduler.close()
-    await Promise.all([queue.close(), importTask, quotas.close()])
+    await Promise.all([queue.close(), legacy.close(), quotas.close()])
     db.close()
   })
+  legacy.start()
   queue.recover()
   scheduler.start()
   return { app, db, queue, scheduler }

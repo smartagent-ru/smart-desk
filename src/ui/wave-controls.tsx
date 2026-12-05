@@ -108,6 +108,10 @@ export function ChatControls({ anchor, chat, folders, close, changed, copy, copy
         <button disabled={busy} onClick={() => change(() => api.updateChat(chat.id, { pinned: !chat.pinned }), () => {})}>
           <span aria-hidden="true">📎</span>{chat.pinned ? 'Открепить чат' : 'Закрепить чат'}
         </button>
+        {chat.bridgeAvailable && <button disabled={busy} aria-pressed={chat.bridgeEnabled}
+          onClick={() => change(() => api.bridge(chat.id, !chat.bridgeEnabled))}>
+          <span aria-hidden="true">⇄</span>Мост со старым Пультом ({chat.bridgeEnabled ? 'вкл' : 'выкл'})
+        </button>}
         <button disabled={busy} aria-pressed={chat.routerLocked} onClick={() => change(() =>
           api.updateChat(chat.id, { routerLocked: !chat.routerLocked }), () => {})}>
           <Icon name="lock" />{chat.routerLocked ? 'Снять замок маршрута' : 'Поставить замок маршрута'}
@@ -247,17 +251,31 @@ export function BulkModels({ chats, profiles, close, done, report }: {
 }
 
 export function AccountQuotas({ account }: { account: Account | null }) {
-  if (!account?.quota?.length) return null
-  const updated = account.quotaAt && new Date(account.quotaAt).toLocaleString('ru', {
-    timeZone: 'Europe/Moscow', dateStyle: 'short', timeStyle: 'short'
-  })
-  return <div class="account-quotas">
-    {account.quota.map(({ windowMinutes, usedPercent }, index) => {
-      const label = windowMinutes === 300 ? '5 часов' : windowMinutes === 10_080 ? 'Неделя'
-        : windowMinutes ? `${windowMinutes} мин` : 'Квота'
-      return <span key={index} class="account-quotas__badge" title={updated ? `Обновлено ${updated} МСК` : undefined}>
-        {`${label} · ${Math.round(usedPercent)}% израсходовано`}
-      </span>
+  if (!account?.quota?.length) return <p class="quota-empty">Нет данных о лимитах</p>
+  const updated = account.quotaAt ? new Date(account.quotaAt).toLocaleString('ru', {
+    dateStyle: 'short', timeStyle: 'short'
+  }) : undefined
+  return <div class="quota-grid" title={updated ? `Замер ${updated}` : undefined}>
+    {account.quota.map(({ label, windowMinutes, remainingPercent, usedPercent, resetsAt }) => {
+      const remaining = Math.max(0, Math.min(100, remainingPercent ?? Math.round(100 - usedPercent)))
+      const name = label ?? (windowMinutes === 300 ? '5ч' : windowMinutes === 10_080 ? 'Неделя' : 'Квота')
+      const reset = resetsAt && new Date(resetsAt)
+      const now = new Date()
+      const resetLabel = reset && (reset.toDateString() === now.toDateString()
+        ? reset.toLocaleTimeString('ru', { hour: '2-digit', minute: '2-digit' })
+        : reset.toLocaleDateString('ru', { day: '2-digit', month: '2-digit' }))
+      const tone = remaining > 40 ? 'ok' : remaining >= 15 ? 'warn' : 'danger'
+      return <div key={name} class={`quota-window quota-window--${tone}`}>
+        <div class="quota-window__line"><strong>{name}</strong><span>Осталось {remaining}%</span></div>
+        <div class="quota-window__track" role="progressbar" aria-label={name}
+          aria-valuenow={remaining} aria-valuemin={0} aria-valuemax={100}>
+          <div class="quota-window__fill" style={{ width: `${remaining}%` }} />
+        </div>
+        <div class="quota-window__line quota-window__detail">
+          {resetLabel && <time dateTime={resetsAt}>сброс {resetLabel}</time>}
+          {remaining === 0 && <span>Лимит исчерпан</span>}
+        </div>
+      </div>
     })}
   </div>
 }
