@@ -230,15 +230,15 @@ export function Message({ entry, jump, reply, retry, showImage, copy, copyLink, 
         <summary>Шаги агента ({entry.toolSteps!.length})</summary>
         <ol>{entry.toolSteps!.map((step, index) => <li key={index}>{step.label}</li>)}</ol>
       </details>}
+      {(entry.receipt || read) && <div class="msg__status-inline">
+        {entry.receipt && <ReceiptView receipt={entry.receipt} retry={retry} />}
+        {read && <span class="msg__read">✓ Прочитано</span>}
+      </div>}
     </div>
     <div class="msg__footer">
-      {entry.receipt && <ReceiptView receipt={entry.receipt} retry={retry} />}
-      {read && <span class="msg__read">✓ Прочитано</span>}
-      <div class="msg-actions">
-        {reply && <button class="msg-action-btn" onClick={() => reply(entry)}>Ответить</button>}
-        {entry.text && <button class="msg-action-btn" onClick={() => copy(entry.text)}>Копировать</button>}
-        <button class="msg-action-btn" onClick={() => copyLink(entry.id)}>Копировать ссылку</button>
-      </div>
+      {reply && <button class="msg-action-btn" onClick={() => reply(entry)}>Ответить</button>}
+      {entry.text && <button class="msg-action-btn" onClick={() => copy(entry.text)}>Копировать</button>}
+      <button class="msg-action-btn" aria-label="Копировать ссылку" onClick={() => copyLink(entry.id)}>Ссылка</button>
     </div>
   </article>
 }

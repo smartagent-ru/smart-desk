@@ -212,6 +212,32 @@ bridge_send_command = ${JSON.stringify([process.execPath, bridgeScript, bridgeTr
         const feed = page.getByRole('region', { name: 'Лента сообщений' })
         const initialMessage = feed.locator('.msg__text').getByText('Начальная проверка', { exact: true })
         await initialMessage.waitFor()
+        const initialArticle = initialMessage.locator('xpath=ancestor::article')
+        await initialArticle.locator('.msg__bubble > .msg__status-inline').getByText('Доставлено', { exact: true }).waitFor()
+        assert.equal(await initialArticle.locator('.msg__footer .receipt').count(), 0)
+        const toolbar = page.locator('.composer__toolbar')
+        const modelPill = toolbar.getByTitle('Сменить модель', { exact: true })
+        await modelPill.waitFor()
+        assert.equal(await page.locator('.model-pill').count(), 1)
+        assert.equal(await header.locator('.model-pill').count(), 0)
+        assert.equal(await toolbar.getByRole('button', { name: 'Настройки композера' }).count(), 0)
+        const toolbarLayout = await toolbar.evaluate(element => {
+          const row = element.getBoundingClientRect()
+          const controls = [...element.querySelectorAll('button')].map(button => button.getBoundingClientRect())
+            .filter(box => box.width > 0)
+          const label = element.querySelector('.model-pill__text')
+          return {
+            nowrap: getComputedStyle(element).flexWrap === 'nowrap',
+            fits: element.scrollWidth <= element.clientWidth &&
+              controls.every((box, index) => box.left >= row.left && box.right <= row.right &&
+                (!index || box.left >= controls[index - 1].right) &&
+                Math.abs(box.top + box.height / 2 - controls[0].top - controls[0].height / 2) <= 1),
+            ellipsis: getComputedStyle(label).textOverflow === 'ellipsis',
+            truncated: label.scrollWidth > label.clientWidth && label.clientWidth > 0
+          }
+        })
+        assert.ok(toolbarLayout.nowrap && toolbarLayout.fits && toolbarLayout.ellipsis, JSON.stringify(toolbarLayout))
+        if (width === 390) assert.ok(toolbarLayout.truncated, JSON.stringify(toolbarLayout))
         await page.waitForFunction(() => {
           const feed = document.querySelector('.feed')
           return feed.scrollHeight - feed.clientHeight - feed.scrollTop <= 2
@@ -331,7 +357,7 @@ bridge_send_command = ${JSON.stringify([process.execPath, bridgeScript, bridgeTr
           await page.bringToFront()
         }
         const model = page.getByRole('dialog', { name: 'Модель, усилие и аккаунт' })
-        const openModel = () => page.getByTitle('Модель, усилие и аккаунт').click()
+        const openModel = () => modelPill.click()
         async function verifyModelLayout() {
           await openModel()
           await model.getByTitle('5ч · Осталось 88%', { exact: true }).waitFor()
@@ -580,11 +606,14 @@ bridge_send_command = ${JSON.stringify([process.execPath, bridgeScript, bridgeTr
           await page.getByRole('button', { name: 'Отправить сообщение' }).click()
           const directProgress = page.locator('.live-progress')
           await directProgress.getByRole('button', { name: 'Остановить текущий ход' }).waitFor()
+          const slowStatus = feed.locator('.msg--user').filter({ hasText: 'slow smoke' })
+            .locator('.msg__bubble > .msg__status-inline')
+          await slowStatus.getByText('Получено движком', { exact: true }).waitFor()
           await directProgress.getByRole('status').getByText('Выполняет команду: npm run build').waitFor()
           await directProgress.getByText('Ход 2 ·').waitFor()
           await directProgress.getByRole('progressbar', { name: 'Прогноз выполнения хода' }).waitFor()
           await feed.locator('article:not(.msg--streaming)').getByText(/^Изображение прочитано/).waitFor()
-          await feed.getByText('Доставлено', { exact: true }).last().waitFor()
+          await slowStatus.getByText('Доставлено', { exact: true }).waitFor()
           await page.getByRole('button', { name: 'Открыть изображение' }).last().click()
           const lightbox = page.getByRole('dialog', { name: 'Просмотр изображения' })
           await lightbox.waitFor()
@@ -779,7 +808,7 @@ bridge_send_command = ${JSON.stringify([process.execPath, bridgeScript, bridgeTr
           await model.getByRole('button', { name: /^fixture-codex/ }).click()
           await model.waitFor({ state: 'hidden' })
           await header.getByTitle('Проверка релиза · Codex · Синтетический профиль', { exact: true }).waitFor()
-          await page.getByTitle('Модель, усилие и аккаунт').click()
+          await openModel()
           await model.getByRole('button', { name: 'xhigh', exact: true }).click()
           await model.getByRole('button', { name: 'xhigh', exact: true, pressed: true }).waitFor()
           const [current] = await proxyFetch(address + '/api/chats').then(response => response.json())
@@ -1000,8 +1029,10 @@ bridge_send_command = ${JSON.stringify([process.execPath, bridgeScript, bridgeTr
             Math.abs(divider.getBoundingClientRect().top - viewport.top - 12) <= 2 &&
             first.getBoundingClientRect().top < viewport.bottom
         }, messageId(4))
-        assert.equal(await previouslyRead.getByText(label, { exact: true }).count(), 1)
-        assert.equal(await firstUnread.getByText(label, { exact: true }).count(), 0)
+        assert.equal(await previouslyRead.locator('.msg__bubble > .msg__status-inline')
+          .getByText(label, { exact: true }).count(), 1)
+        assert.equal(await previouslyRead.locator('.msg__footer').getByText(label, { exact: true }).count(), 0)
+        assert.equal(await firstUnread.locator('.msg__status-inline').count(), 0)
         await page.waitForTimeout(350)
         assert.equal((await readSummary()).unread_count, 64)
         await feed.evaluate(element => element.scrollTo({ top: element.scrollHeight, behavior: 'instant' }))

@@ -122,13 +122,13 @@ function Workspace({ account, signOut, refreshAccount }: {
     return saved ? clampWidth(saved) : null
   })
   const drag = useRef<{ x: number; width: number }>()
-  const [waveDialog, setWaveDialog] = useState<'bulk' | 'folders' | 'editor' | 'settings' | null>(null)
+  const [waveDialog, setWaveDialog] = useState<'bulk' | 'folders' | 'editor' | null>(null)
   const [chatMenu, setChatMenu] = useState<HTMLElement | null>(null)
   const [sidebarMenu, setSidebarMenu] = useState<HTMLElement | null>(null)
   const [scheduleMenu, setScheduleMenu] = useState<HTMLElement | null>(null)
   const [scheduled, setScheduled] = useState<{ chatId: string; items: ScheduledMessage[] }>()
   const scheduledRequest = useRef(0)
-  const [enterSends, setEnterSends] = useState(() => localStorage.getItem('cockpit.enterSends') === 'true')
+  const [enterSends] = useState(() => localStorage.getItem('cockpit.enterSends') === 'true')
   const [urgent, setUrgent] = useState(false)
   const [queue, setQueue] = useState<{ chatId: string; value: QueueView }>()
   const queueRequest = useRef(0)
@@ -1136,13 +1136,6 @@ function Workspace({ account, signOut, refreshAccount }: {
             {unreadCount > 0 && <button class="text-btn" onClick={() => { void markSeen(id).catch(report) }}>Прочитано ({unreadCount})</button>}
           </div>}
           <div class="chat-header__actions">
-            {canWrite && chat && <button class="pill-btn model-pill" aria-haspopup="dialog" aria-expanded={dialog === 'model'}
-              title="Модель, усилие и аккаунт" onClick={() => {
-                setCarryContext(false); setModelDriver('all'); setDialog('model')
-              }}>
-              <span class="model-pill__dot" /><span class="model-pill__text">{chat.model ?? chat.actualModel ?? drivers[chat.driver]}
-                {chat.effort && ` · ${chat.effort}`}</span><Icon name="down" size={14} />
-            </button>}
             {canWrite && chat && <button class="icon-btn chat-menu-trigger" aria-label="Управление чатом"
               aria-haspopup="dialog" aria-expanded={Boolean(chatMenu)} title={chat.routerLocked ? 'Управление чатом · маршрут закреплён' : 'Управление чатом'}
               onClick={event => toggleChatMenu(event.currentTarget)}>
@@ -1290,8 +1283,15 @@ function Workspace({ account, signOut, refreshAccount }: {
               </button>
             </div>
             {chat && <div class="composer__toolbar-right">
-              <button class="icon-btn" aria-label="Настройки композера" title="Настройки композера"
-                onClick={() => setWaveDialog('settings')}>⚙</button>
+              <button class="model-pill" aria-haspopup="dialog" aria-expanded={dialog === 'model'}
+                title="Сменить модель" onClick={() => {
+                  setCarryContext(false)
+                  setModelDriver('all')
+                  setDialog('model')
+                }}>
+                <span class="model-pill__dot" /><span class="model-pill__text">{chat.model ?? chat.actualModel ?? drivers[chat.driver]}
+                  {chat.effort && ` · ${chat.effort}`}</span><Icon name="down" size={14} />
+              </button>
               {urgentButton}
               <button class="send-btn" aria-label="Отправить сообщение" title={sendTitle} disabled={sendDisabled}
                 onClick={() => { void send().catch(report) }}><Icon name="send" /></button>
@@ -1358,14 +1358,6 @@ function Workspace({ account, signOut, refreshAccount }: {
       }} />}
     {waveDialog === 'folders' && <FolderControls folders={folders} close={() => setWaveDialog(null)} report={report}
       reload={() => Promise.all([refreshFolders(), refreshList()])} />}
-    {waveDialog === 'settings' && <Modal title="Настройки композера" close={() => setWaveDialog(null)}>
-      <div class="wave-dialog__body"><label class="carry-context"><input type="checkbox" checked={enterSends}
-        onChange={event => {
-          const checked = event.currentTarget.checked
-          setEnterSends(checked)
-          localStorage.setItem('cockpit.enterSends', String(checked))
-        }} />Отправлять по Enter</label></div>
-    </Modal>}
     {waveDialog === 'editor' && chat && <Modal title="Редактор сообщения" full close={() => setWaveDialog(null)}>
       <div class="wave-editor">
         <textarea autoFocus aria-label="Текст в полноэкранном редакторе" value={draft.text} maxLength={100000}
