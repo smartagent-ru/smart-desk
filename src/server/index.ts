@@ -2,13 +2,14 @@ import { randomUUID } from 'node:crypto'
 import Fastify, { type FastifyRequest } from 'fastify'
 import websocket from '@fastify/websocket'
 import { createReadStream } from 'node:fs'
-import { stat } from 'node:fs/promises'
-import { dirname, extname, join, relative, resolve } from 'node:path'
+import { constants } from 'node:fs'
+import { open, realpath, stat } from 'node:fs/promises'
+import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { openDb, transaction } from '../storage/db.js'
 import { Attachments, maxAttachmentBytes } from '../storage/attachments.js'
-import { chatById, createChat, history, messageCounts, nextQuestion, quoteFor, readDraft, storeDraft, type Chat } from '../storage/history.js'
+import { chatById, createChat, history, messageCounts, jumpMessage, quoteFor, readDraft, storeDraft, type Chat } from '../storage/history.js'
 import { createDrivers, modelCapabilities } from '../drivers/registry.js'
 import type { Driver } from '../drivers/types.js'
 import { HttpError } from '../core/errors.js'
@@ -19,7 +20,8 @@ import { Quotas } from '../core/quotas.js'
 import { Queue } from '../core/queue.js'
 import { importJsonl } from '../adapters/legacy-jsonl.js'
 import { enqueueMail, resolveSession } from '../adapters/chat-send.js'
-import type { ChatSummary, Folder, Goal } from '../shared/protocol.js'
+import { visibleMessageText } from '../storage/senders.js'
+import type { ChatSummary, Folder, Goal, Sender } from '../shared/protocol.js'
 
 type Params = { id: string; ticket: string; schedId: string }
 type Query = { cursor?: string; after?: string; anchor?: string; limit?: string; sinceSeq?: string; refresh?: string }
@@ -55,6 +57,37 @@ function attachments(value: unknown): string[] {
 }
 function param(request: FastifyRequest) { return request.params as Params }
 function query(request: FastifyRequest) { return request.query as Query }
+
+function suppliedSender(request: FastifyRequest, data: Record<string, unknown>): Sender | undefined {
+  const script = request.headers['x-cockpit-script']
+  const chat = request.headers['x-cockpit-sender']
+  const kind = data.senderKind ?? (script ? 'script' : chat ? 'chat' : undefined)
+  if (kind !== 'script' && kind !== 'chat') return
+  const label = data.senderLabel ?? (kind === 'chat' ? chat : script && !String(script).startsWith('/') ? script : undefined)
+  const source = data.senderSource ?? (kind === 'script' && typeof script === 'string' && script.startsWith('/') ? script : undefined)
+  const senderSource = typeof source === 'string' && source.trim() ? source.trim() : undefined
+  const senderLabel = typeof label === 'string' && label.trim() ? label.trim()
+    : kind === 'chat' ? 'Другой чат' : senderSource ? `Скрипт · ${basename(senderSource)}` : 'Скрипт'
+  return { senderKind: kind, senderLabel, senderSource }
+}
+const pathInside = (root: string, path: string) => {
+  const delta = relative(root, path)
+  return delta !== '..' && !delta.startsWith('..' + sep) && !isAbsolute(delta)
+}
+const plainFileTypes = new Set(['.log', '.md', '.txt', '.json', '.ts', '.js', '.py', '.sh', '.toml', '.yml', '.yaml'])
+const previewFileTypes: Record<string, string> = {
+  '.pdf': 'application/pdf', '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif',
+  '.webp': 'image/webp', '.svg': 'image/svg+xml', '.avif': 'image/avif', '.bmp': 'image/bmp', '.ico': 'image/x-icon',
+  '.tif': 'image/tiff', '.tiff': 'image/tiff'
+}
+const fileRealpath = async (path: string) => {
+  try { return await realpath(path) }
+  catch (error) {
+    const code = (error as NodeJS.ErrnoException).code
+    if (['EACCES', 'EPERM', 'ENOENT', 'ENOTDIR', 'ELOOP'].includes(code ?? '')) return undefined
+    throw error
+  }
+}
 
 export async function createServer(config: Config, driver?: Driver) {
   const db = openDb(config.dataDir)
@@ -132,7 +165,7 @@ export async function createServer(config: Config, driver?: Driver) {
     const processState = queue.state(chat.id)
     return { id: chat.id, title: chat.title, profileId: chat.profile_id, profileLabel: profile?.label ?? chat.profile_id,
       model: chat.selected_model ?? profile?.model ?? null, actualModel: typeof machine?.model === 'string' ? machine.model : null, effort: chat.effort ?? profile?.effort ?? null, updatedAt: chat.updated_at,
-      preview: String(latest?.text ?? '').slice(0, 240), progress, usage: usage ?? null,
+      preview: visibleMessageText(String(latest?.text ?? '')).slice(0, 240), progress, usage: usage ?? null,
       activeGoal: getGoal(chat.id)?.status === 'active', pinned: Boolean(chat.pinned_at || prefs?.pinned),
       folder: chat.owner === user ? chat.folder : null, sortOrder: chat.sort_order, owner: chat.owner === user, archived: Boolean(chat.archived),
       routerLocked: Boolean(chat.router_locked), pinned_at: chat.pinned_at, unread: counts.unread_count > 0, ...counts,
@@ -142,7 +175,7 @@ export async function createServer(config: Config, driver?: Driver) {
   }
   app.get('/api/health', async request => {
     const user = identity(request)
-    return { status: 'ok', stage: 2, ...(user ? { user } : {}) }
+    return { status: 'ok', stage: 2, ...(user ? { user, displayName: config.displayNames[user] } : {}) }
   })
   const profilesFor = (user: string) => Object.values(config.profiles)
     .filter(profile => !profile.users || profile.users.includes(user))
@@ -344,7 +377,15 @@ export async function createServer(config: Config, driver?: Driver) {
     const { chat } = requireChat(request)
     const { direction, from } = request.query as { direction?: string; from?: string }
     if (direction !== 'up' && direction !== 'down') throw new HttpError(400, 'Invalid direction')
-    return nextQuestion(db, chat.id, direction, from === undefined ? undefined : string(from, 200))
+    return jumpMessage(db, chat.id, 'questions', direction, from === undefined ? undefined : string(from, 200))
+  })
+  app.get('/api/chats/:id/jump', async request => {
+    const { chat } = requireChat(request)
+    const { mode, direction, from, before } = request.query as Record<string, unknown>
+    if (mode !== 'mine' && mode !== 'questions') throw new HttpError(400, 'Invalid jump mode')
+    if (direction !== 'up' && direction !== 'down') throw new HttpError(400, 'Invalid direction')
+    return jumpMessage(db, chat.id, mode, direction, from === undefined ? undefined : string(from, 200),
+      before === undefined ? undefined : integer(Number(string(before, 20))))
   })
   app.get('/api/chats/:id/queue', async request => {
     const { chat, user } = requireChat(request)
@@ -394,6 +435,7 @@ export async function createServer(config: Config, driver?: Driver) {
     const quoteId = data.quote && typeof data.quote === 'object' ? (data.quote as { messageId?: unknown }).messageId : data.quoteId
     const receipt = queue.enqueue(chat.id, user, { text: string(data.text ?? '', 100_000, true),
       clientMessageId: string(data.clientMessageId, 200), attachments: attachments(data.attachments),
+      attribution: suppliedSender(request, data) ?? { senderKind: 'human', senderLabel: config.displayNames[user] ?? user },
       quote: quoteId ? quoteFor(db, chat.id, string(quoteId, 200)) : null,
       urgent: data.urgent === undefined ? false : flag(data.urgent),
       draftRevision: data.draftRevision === undefined ? undefined : integer(data.draftRevision) })
@@ -430,6 +472,41 @@ export async function createServer(config: Config, driver?: Driver) {
     })
     hub.notify()
     return result
+  })
+  app.get('/api/files', async (request, reply) => {
+    const { path, download } = request.query as { path?: string; download?: string }
+    if (!identity(request)) throw new HttpError(401, 'Trusted identity required')
+    if (typeof path !== 'string' || !isAbsolute(path) || path.includes('\0')) throw new HttpError(403, 'Absolute file path required')
+    const canonical = await fileRealpath(path)
+    if (!canonical) throw new HttpError(404, 'File not found')
+    const roots = await Promise.all(config.allowedFileRoots.map(fileRealpath))
+    const permitted = (file: string) => roots.some(root => root && pathInside(root, file))
+    if (!permitted(canonical)) throw new HttpError(403, 'File outside allowed roots')
+    const handle = await open(canonical, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW).catch(error => {
+      if (['EACCES', 'EPERM', 'ENOENT', 'ENOTDIR', 'ELOOP', 'ENXIO'].includes(error.code)) throw new HttpError(404, 'File not found')
+      throw error
+    })
+    try {
+      // Check the actual opened file in case a parent directory changed after realpath.
+      const opened = await fileRealpath(`/proc/self/fd/${handle.fd}`)
+      if (!opened || !permitted(opened)) throw new HttpError(403, 'File outside allowed roots')
+      const info = await handle.stat()
+      if (!info.isFile()) throw new HttpError(404, 'File not found')
+      const extension = extname(opened).toLowerCase()
+      const type = plainFileTypes.has(extension) ? 'text/plain; charset=utf-8' : previewFileTypes[extension] ?? 'application/octet-stream'
+      if (download === '1') {
+        const name = basename(path)
+        const ascii = name.replace(/[^ -~]|["\\]/g, '_')
+        const encoded = encodeURIComponent(name).replace(/['()*]/g, char => `%${char.charCodeAt(0).toString(16)}`)
+        void reply.header('Content-Disposition', `attachment; filename="${ascii}"; filename*=UTF-8''${encoded}`)
+      }
+      if (type === 'image/svg+xml') void reply.header('Content-Security-Policy', "sandbox; default-src 'none'; style-src 'unsafe-inline'")
+      return reply.type(type).header('Content-Length', info.size).header('Cache-Control', 'private, no-store')
+        .header('X-Content-Type-Options', 'nosniff').send(handle.createReadStream())
+    } catch (error) {
+      await handle.close()
+      throw error
+    }
   })
   app.post('/api/attachments', { bodyLimit: maxAttachmentBytes }, async (request, reply) => {
     if (!Buffer.isBuffer(request.body)) throw new HttpError(415, 'Send raw attachment bytes')
@@ -484,8 +561,9 @@ export async function createServer(config: Config, driver?: Driver) {
   app.post('/api/sessions/:id/queue', async (request, reply) => {
     const { chat, user } = requireChat(request, true)
     const key = request.headers['idempotency-key']
-    return reply.code(202).send(enqueueMail(queue, chat.id, user, body(request), typeof key === 'string' ? key : undefined,
-      value => string(value, 100_000)))
+    const data = body(request)
+    return reply.code(202).send(enqueueMail(queue, chat.id, user, data, typeof key === 'string' ? key : undefined,
+      value => string(value, 100_000), suppliedSender(request, data)))
   })
   app.get('/ws', { websocket: true }, (socket, request) => {
     const user = identity(request)

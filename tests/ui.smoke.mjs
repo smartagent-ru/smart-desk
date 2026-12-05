@@ -11,11 +11,15 @@ test('release RSS and responsive real REST/WS UI', { timeout: 90_000 }, async t 
   const { directory, clean } = await scratch()
   const config = join(directory, 'smoke.toml')
   const quotaFile = join(directory, 'quotas.json')
+  const note = join(directory, 'notes.md')
+  const noteUrl = '/api/files?' + new URLSearchParams({ path: note })
+  await writeFile(note, 'Synthetic preview')
   await writeFile(quotaFile, JSON.stringify({ fiveHour: 12, weekly: 35 }))
   const codexLog = JSON.stringify(join(directory, 'codex.ndjson'))
   await writeFile(config, `
 [profiles.default]
 driver = "agy"
+env = { FAKE_LINK_PATH = ${JSON.stringify(note)} }
 
 [profiles.codex]
 driver = "codex"
@@ -86,6 +90,16 @@ file = ${JSON.stringify(quotaFile)}
     const [chat] = await fetch(address + '/api/chats').then(response => response.json())
     return chat.question_count === 2
   })
+  const linkedUser = await post(`/api/chats/${first.id}/messages`, { text: `Проверка ссылок ${note} https://example.test/notes`,
+    clientMessageId: 'linked-user' })
+  await post(`/api/chats/${first.id}/messages`, { text: 'Синтетическое уведомление службы',
+    clientMessageId: 'linked-script', senderKind: 'script', senderLabel: 'Служба теста', senderSource: note })
+  await post(`/api/chats/${first.id}/messages`, { text: 'Синтетическое уведомление чата',
+    clientMessageId: 'linked-chat', senderKind: 'chat', senderLabel: 'Чат «Тест»' })
+  await until(async () => {
+    const { messages } = await fetch(address + `/api/chats/${first.id}/messages`).then(response => response.json())
+    return messages.filter(message => message.receipt?.outcome === 'completed').length === 7
+  })
   browser = await chromium.launch({ executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE || undefined,
     env: { PATH: process.env.PATH, HOME: directory, TMPDIR: directory, LANG: process.env.LANG },
     headless: true })
@@ -102,6 +116,12 @@ file = ${JSON.stringify(quotaFile)}
         const feed = page.getByRole('region', { name: 'Лента сообщений' })
         const initialMessage = feed.locator('.msg__text').getByText('Начальная проверка', { exact: true })
         await initialMessage.waitFor()
+        if (width === 390) {
+          await until(async () => {
+            const chats = await fetch(address + '/api/chats').then(response => response.json())
+            return chats.find(chat => chat.id === first.id)?.unread_count === 0
+          })
+        }
         const longMessage = feed.locator('article.msg--user').filter({ hasText: 'Строка для прокрутки.' })
         const body = longMessage.locator('.msg__body')
         const expand = longMessage.getByRole('button', { name: 'Развернуть', exact: true })
@@ -299,19 +319,40 @@ file = ${JSON.stringify(quotaFile)}
         if (width === 800) {
           const latestQuestion = feed.locator('article').filter({ hasText: '❓ Нужен ваш ответ: Второй' })
           const olderQuestion = feed.locator('article').filter({ hasText: '❓ Нужен ваш ответ: Первый' })
+          await feed.locator('.msg--script .msg__author').getByText('🤖 Служба теста').waitFor()
+          await feed.locator('.msg--chat .msg__author').getByText('✉️ Чат «Тест»').waitFor()
+          await feed.evaluate(element => element.scrollTo({ top: element.scrollHeight, behavior: 'instant' }))
+          await page.getByRole('button', { name: 'Предыдущее моё сообщение' }).click()
+          await feed.locator('article.msg--user.is-highlighted').last().waitFor()
+          const human = feed.locator(`#msg-${linkedUser.messageId}`)
+          assert.equal(await human.getByRole('link', { name: note, exact: true }).getAttribute('href'), noteUrl)
+          assert.equal(await human.getByRole('link', { name: 'https://example.test/notes' }).getAttribute('href'), 'https://example.test/notes')
+          await feed.evaluate(element => element.scrollTo({ top: element.scrollHeight, behavior: 'instant' }))
+          const mode = page.getByRole('button', { name: 'Вопросы агента: 2' })
+          assert.equal(await mode.getAttribute('aria-pressed'), 'false')
+          await mode.click()
+          assert.equal(await mode.getAttribute('aria-pressed'), 'true')
           await page.getByRole('button', { name: 'Предыдущий вопрос' }).click()
           await latestQuestion.locator('xpath=self::*[contains(@class,"is-highlighted")]').waitFor()
           await page.getByRole('button', { name: 'Предыдущий вопрос' }).click()
           await olderQuestion.locator('xpath=self::*[contains(@class,"is-highlighted")]').waitFor()
           await page.getByRole('button', { name: 'Следующий вопрос' }).click()
-          const fileChip = latestQuestion.locator('p > .file-reference')
+          const fileChip = latestQuestion.locator('p > .file-reference').filter({ has: page.getByRole('link', { name: 'notes.md', exact: true }) })
           const fileLink = fileChip.getByRole('link', { name: 'notes.md', exact: true })
-          assert.equal(await fileLink.getAttribute('href'), 'file:///workspace/notes.md')
-          assert.equal(await fileLink.getAttribute('title'), '/workspace/notes.md')
+          assert.equal(await fileLink.getAttribute('href'), noteUrl)
+          assert.equal(await fileLink.getAttribute('target'), '_blank')
+          assert.equal(await latestQuestion.getByRole('link', { name: note, exact: true }).getAttribute('href'), noteUrl)
+          const download = page.waitForEvent('download')
+          await fileChip.getByRole('link', { name: 'Скачать файл' }).click()
+          assert.equal((await download).suggestedFilename(), 'notes.md')
+          const [preview] = await Promise.all([page.waitForEvent('popup'), fileLink.click()])
+          await preview.locator('pre').getByText('Synthetic preview').waitFor()
+          await preview.close()
+          assert.equal(await fileLink.getAttribute('title'), note)
           assert.equal(await fileChip.evaluate(element => getComputedStyle(element).display), 'inline-flex')
-          assert.equal(await fileChip.evaluate(element => element.parentElement.textContent), 'См. notes.md с заметками.')
+          assert.equal(await fileChip.evaluate(element => element.parentElement.textContent), 'См. notes.md⬇ с заметками.')
           await fileChip.getByRole('button', { name: 'Копировать путь' }).click()
-          assert.equal(await page.evaluate(() => navigator.clipboard.readText()), '/workspace/notes.md')
+          assert.equal(await page.evaluate(() => navigator.clipboard.readText()), note)
           const steps = latestQuestion.locator('details')
           assert.equal(await steps.getAttribute('open'), null)
           await steps.locator('summary').click()
@@ -322,12 +363,18 @@ file = ${JSON.stringify(quotaFile)}
           const link = await page.evaluate(() => navigator.clipboard.readText())
           assert.equal(new URL(link).searchParams.get('chat'), first.id)
           assert.equal(new URL(link).hash, '#' + await latestQuestion.getAttribute('id'))
+          await mode.click()
+          assert.equal(await mode.getAttribute('aria-pressed'), 'false')
           await page.goto(link)
           await latestQuestion.locator('xpath=self::*[contains(@class,"is-highlighted")]').waitFor()
           await feed.evaluate(element => element.scrollTo({ top: 0, behavior: 'instant' }))
+          await post(`/api/chats/${first.id}/messages`, { text: 'Проверка прочтения', clientMessageId: 'seen-smoke' })
+          const markRead = page.getByRole('button', { name: /Прочитано/ })
+          await markRead.waitFor()
+          await page.waitForTimeout(400)
+          assert.ok(await markRead.isVisible(), 'Older history should stay unread')
           await page.getByRole('button', { name: '↓ Вниз к новым' }).click()
-          await page.getByRole('button', { name: /Прочитано/ }).click()
-          await page.getByRole('button', { name: /Прочитано/ }).waitFor({ state: 'hidden' })
+          await markRead.waitFor({ state: 'hidden' })
 
           await page.getByRole('button', { name: 'Управление папками' }).click()
           const folders = page.getByRole('dialog', { name: 'Папки чатов' })

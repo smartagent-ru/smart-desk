@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs'
 import { resolve, sep } from 'node:path'
 import { parse } from 'smol-toml'
 
-export type Identity = { id: string }
+export type Identity = { id: string; displayName?: string }
 export const driverNames = ['agy', 'codex', 'claude', 'openai-compat'] as const
 export type DriverName = typeof driverNames[number]
 export const efforts = ['low', 'medium', 'high', 'xhigh', 'max'] as const
@@ -174,9 +174,13 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env) {
       resumeDriver: resume ? profiles[profileId].driver : undefined }
   })
   if (new Set(sources.map(source => source.id)).size !== sources.length) throw new Error('Duplicate import source ID')
+  const dataDir = resolve(string(env.COCKPIT_DATA_DIR ?? server.data_dir, './var'))
+  const displayNames = Object.create(null) as Record<string, string | undefined>
+  for (const [id, name] of Object.entries(object(auth.display_names))) displayNames[id] = string(name)
   return {
     host, port: integer(env.COCKPIT_PORT ?? server.port ?? 4310, 0, 65535),
-    dataDir: resolve(string(env.COCKPIT_DATA_DIR ?? server.data_dir, './var')),
+    dataDir, allowedFileRoots: strings(server.allowed_file_roots, [dataDir]).map(path => resolve(path)),
+    displayNames,
     idleMs: idleMinutes(env.COCKPIT_IDLE_MINUTES ?? server.idle_minutes ?? 5),
     mode, localUser: string(env.COCKPIT_LOCAL_USER ?? auth.local_user, 'local'),
     trustedProxies: strings(env.COCKPIT_TRUSTED_PROXIES?.split(',').map(s => s.trim()) ?? auth.trusted_proxies, loopback),

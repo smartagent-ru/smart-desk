@@ -2,6 +2,7 @@
 host = "127.0.0.1"
 port = 4310
 data_dir = "./var"
+# allowed_file_roots = ["./var", "./exports"]  # Defaults to data_dir.
 # Minutes before sleeping after the queue drains. Use 0 for immediate sleep.
 idle_minutes = 5
 # origin = "https://cockpit.example"
@@ -10,6 +11,7 @@ idle_minutes = 5
 mode = "local"
 local_user = "local"
 trusted_proxies = ["127.0.0.1", "::1"]
+# display_names = { local = "Local operator" }
 
 # In proxy mode the authenticated user owns the chats they create.
 # Other users get explicit access per canonical chat ID.

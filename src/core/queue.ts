@@ -1,10 +1,11 @@
 import { createHash, randomUUID } from 'node:crypto'
 import type { ApprovalDecision, Driver, DriverEvent, DriverSession, GoalAction } from '../drivers/types.js'
-import type { Account, Approval, Goal, Progress, Quote, Receipt, QueueView, ToolStep, TurnOutcome } from '../shared/protocol.js'
+import type { Account, Approval, Goal, Progress, Quote, Receipt, QueueView, Sender, ToolStep, TurnOutcome } from '../shared/protocol.js'
 import type { Attachments } from '../storage/attachments.js'
 import { transaction, type Db } from '../storage/db.js'
 import { attachmentIds, chatById, messageById, readDraft, receipt, storeChatUsage, storeDraft, type QueueRow } from '../storage/history.js'
 import { allowed, type Config, type DriverName } from './config.js'
+import { classifySender } from '../storage/senders.js'
 import { confirmedContext } from '../storage/context.js'
 import { Sleep } from './sleep.js'
 import { HttpError } from './errors.js'
@@ -13,6 +14,7 @@ import type { Hub } from './hub.js'
 export type Enqueue = {
   text: string; clientMessageId: string; attachments: string[]; quote: Quote | null; draftRevision?: number
   urgent?: boolean
+  attribution?: Sender
   metadata?: { sender?: string; replyAddress?: string }
 }
 type Segment = { id: number; native_id: string | null; driver: DriverName; profile_id: string
@@ -43,8 +45,11 @@ export class Queue {
   enqueue(chatId: string, user: string, input: Enqueue, scheduledId?: string): Receipt {
     const { clientMessageId, text, quote, attachments, draftRevision, metadata, urgent = false } = input
     // Keep idempotency keys issued before priority was added valid.
+    const senderLabel = this.config.displayNames[user] ?? user
+    const attribution = input.attribution ?? (scheduledId ? { senderKind: 'human', senderLabel } : classifySender('user', text, senderLabel))
     const fields = [text, quote, attachments, metadata]
-    const hash = createHash('sha256').update(JSON.stringify(urgent ? [...fields, true] : fields)).digest('hex')
+    const hashed = input.attribution && input.attribution.senderKind !== 'human' ? [...fields, input.attribution] : fields
+    const hash = createHash('sha256').update(JSON.stringify(urgent ? [...hashed, true] : hashed)).digest('hex')
     const result = transaction(this.db, () => {
       if (scheduledId) {
         const pending = this.db.prepare(`SELECT 1 FROM scheduled_messages
@@ -74,8 +79,9 @@ export class Queue {
       const ticket = randomUUID()
       const messageId = randomUUID()
       const now = Date.now()
-      this.db.prepare(`INSERT INTO messages(id,chat_id,author,role,text,quote_id,quote_text,created_at)
-        VALUES (?,?,?,'user',?,?,?,?)`).run(messageId, chatId, user, text, quote?.messageId ?? null, quote?.text ?? null, now)
+      this.db.prepare(`INSERT INTO messages(id,chat_id,author,role,text,quote_id,quote_text,created_at,sender_kind,sender_label,sender_source)
+        VALUES (?,?,?,'user',?,?,?,?,?,?,?)`).run(messageId, chatId, user, text, quote?.messageId ?? null, quote?.text ?? null, now,
+          attribution.senderKind, attribution.senderLabel ?? null, attribution.senderSource ?? null)
       const link = this.db.prepare('INSERT INTO message_attachments VALUES (?,?,?)')
       attachments.forEach((id, index) => link.run(messageId, id, index))
       this.db.prepare(`INSERT INTO queue_items(ticket,chat_id,author,client_id,message_id,input_hash,metadata,status,urgent)
@@ -622,8 +628,8 @@ export class Queue {
   private saveAnswer(chatId: string, segmentId: number, text: string, steps: ToolStep[] = []) {
     const id = randomUUID()
     const now = Date.now()
-    this.db.prepare(`INSERT INTO messages(id,chat_id,segment_id,role,text,created_at,tool_steps)
-      VALUES (?,?,?,'assistant',?,?,?)`).run(id, chatId, segmentId, text, now, JSON.stringify(steps))
+    this.db.prepare(`INSERT INTO messages(id,chat_id,segment_id,role,text,created_at,tool_steps,sender_kind,sender_label)
+      VALUES (?,?,?,'assistant',?,?,?,'agent','Агент')`).run(id, chatId, segmentId, text, now, JSON.stringify(steps))
     this.db.prepare('UPDATE chats SET updated_at=? WHERE id=?').run(now, chatId)
     this.hub.append(chatId, 'message', messageById(this.db, id))
   }

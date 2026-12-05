@@ -1,4 +1,4 @@
-import type { Account, AttachmentInfo, BulkResult, ChatSummary, Delegate, Draft, Folder, Goal, HistoryMessage, QueueView, Receipt, ScheduledMessage } from '../shared/protocol'
+import type { Account, AttachmentInfo, BulkResult, ChatSummary, Delegate, Draft, Folder, Goal, HistoryMessage, JumpMode, QueueView, Receipt, ScheduledMessage } from '../shared/protocol'
 
 export type Page = { messages: HistoryMessage[]; cursor: string | null; nextCursor: string | null }
 export type Profile = { id: string; label: string; model: string | null; effort: string | null; driver: string; account: Account | null
@@ -20,7 +20,7 @@ async function request<T>(path: string, method = 'GET', body?: unknown, signal?:
 const chat = (id: string) => `/api/chats/${encodeURIComponent(id)}`
 export const imageUrl = (id: string) => `/api/attachments/${encodeURIComponent(id)}`
 export const api = {
-  health: () => request<{ user: string }>('/api/health'),
+  health: () => request<{ user: string; displayName?: string }>('/api/health'),
   chats: () => request<ChatSummary[]>('/api/chats'),
   folders: () => request<Folder[]>('/api/folders'),
   reorderChats: (folderId: string | null, orderedIds: string[]) =>
@@ -30,8 +30,8 @@ export const api = {
   updateChat: (id: string, patch: { title?: string; folder?: string | null; pinned?: boolean; archived?: boolean; routerLocked?: boolean }) =>
     request<ChatSummary>(chat(id), 'PATCH', patch),
   deleteChat: (id: string) => request(chat(id), 'DELETE'),
-  question: (id: string, direction: 'up' | 'down', from?: string) =>
-    request<{ messageId: string | null }>(chat(id) + '/questions?' + new URLSearchParams({ direction, ...(from && { from }) })),
+  jump: (id: string, mode: JumpMode, direction: 'up' | 'down', from?: string) =>
+    request<{ messageId: string | null }>(chat(id) + '/jump?' + new URLSearchParams({ mode, direction, ...(from && { from }) })),
   queue: (id: string) => request<QueueView>(chat(id) + '/queue'),
   pauseQueue: (id: string, paused: boolean) => request<QueueView>(chat(id) + '/queue/pause', 'POST', { paused }),
   editQueued: (id: string, ticket: string, text: string) =>

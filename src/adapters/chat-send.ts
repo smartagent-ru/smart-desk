@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto'
+import type { Sender } from '../shared/protocol.js'
 import { HttpError } from '../core/errors.js'
 import type { Queue } from '../core/queue.js'
 import type { Db } from '../storage/db.js'
@@ -18,12 +19,12 @@ export function resolveSession(db: Db, id: string) {
 }
 
 export function enqueueMail(queue: Queue, chatId: string, user: string, body: Record<string, unknown>,
-  headerId: string | undefined, readText: (value: unknown) => string) {
+  headerId: string | undefined, readText: (value: unknown) => string, attribution?: Sender) {
   const id = body.clientMessageId ?? body.client_message_id ?? headerId ?? randomUUID()
   if (typeof id !== 'string' || !id.trim() || id.length > 200) throw new HttpError(400, 'Invalid clientMessageId')
   const field = (value: unknown) => typeof value === 'string' ? value.slice(0, 512) : undefined
   const sender = field(body.sender ?? body.from)
   const replyAddress = field(body.replyAddress ?? body.replyTo ?? body.reply_to)
   return queue.enqueue(chatId, user, { text: readText(body.text ?? body.message), clientMessageId: id,
-    quote: null, attachments: [], metadata: sender || replyAddress ? { sender, replyAddress } : undefined })
+    quote: null, attachments: [], attribution, metadata: sender || replyAddress ? { sender, replyAddress } : undefined })
 }

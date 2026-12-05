@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import type { Db } from './db.js'
-import type { AttachmentInfo, Draft, HistoryMessage, Quote, QueueStatus, Receipt, TurnOutcome } from '../shared/protocol.js'
+import type { AttachmentInfo, Draft, HistoryMessage, JumpMode, Quote, QueueStatus, Receipt, Sender, TurnOutcome } from '../shared/protocol.js'
+import { classifySender, visibleMessageText } from './senders.js'
 import { HttpError } from '../core/errors.js'
 
 export type Chat = { id: string; title: string; owner: string; profile_id: string; updated_at: number; effort: string | null; selected_model: string | null; folder: string | null; sort_order: number; pinned_at: number | null; archived: number; deleted_at: number | null; queue_paused: number; router_locked: number; cwd: string | null }
@@ -12,6 +13,7 @@ export type QueueRow = {
 export type MessageRow = {
   row_id: number; id: string; role: 'user' | 'assistant'; text: string; created_at: number
   quote_id: string | null; quote_text: string | null; tool_steps: string
+  author: string | null; sender_kind: Sender['senderKind'] | null; sender_label: string | null; sender_source: string | null
 }
 export function receipt(row: QueueRow): Receipt {
   const kinds = { queued: 'sqlite', dispatching: 'dispatch', delivered: 'native', uncertain: 'uncertain', cancelled: 'cancelled' } as const
@@ -52,7 +54,10 @@ export function message(db: Db, row: MessageRow): HistoryMessage {
   const item = db.prepare('SELECT * FROM queue_items WHERE message_id=?').get(row.id) as QueueRow | undefined
   const attachmentInfo = db.prepare(`SELECT a.id,a.mime,a.size,a.name FROM message_attachments ma
     JOIN attachments a ON a.id=ma.id WHERE ma.message_id=? ORDER BY ma.position`).all(row.id) as AttachmentInfo[]
-  return { id: row.id, role: row.role, text: row.text, createdAt: row.created_at,
+  const sender = row.sender_kind ? { senderKind: row.sender_kind, senderLabel: row.sender_label ?? undefined,
+    senderSource: row.sender_source ?? undefined } : classifySender(row.role, row.text, row.author)
+  return { id: row.id, role: row.role, text: row.role === 'user' ? visibleMessageText(row.text) : row.text,
+    createdAt: row.created_at, ...sender,
     quote: row.quote_id ? { messageId: row.quote_id, text: row.quote_text ?? '' } : null,
     attachments: attachmentInfo.map(file => file.id), attachmentInfo, toolSteps: JSON.parse(row.tool_steps), ...(item && { receipt: receipt(item) }) }
 }
@@ -88,7 +93,7 @@ export function history(db: Db, chatId: string, limit: number, before?: string, 
 export function quoteFor(db: Db, chatId: string, id: string): Quote {
   const row = db.prepare('SELECT text,role FROM messages WHERE id=? AND chat_id=?').get(id, chatId)
   if (!row) throw new HttpError(404, 'Quoted message not found')
-  return { messageId: id, text: String(row.text).slice(0, 320) || 'Вложение' }
+  return { messageId: id, text: (row.role === 'user' ? visibleMessageText(String(row.text)) : String(row.text)).slice(0, 320) || 'Вложение' }
 }
 
 export function readDraft(db: Db, user: string, chatId: string): Draft {
@@ -113,13 +118,22 @@ export function messageCounts(db: Db, chatId: string, lastReadSeq: number) {
     .get(chatId, lastReadSeq, chatId) as { unread_count: number; question_count: number }
 }
 
-export function nextQuestion(db: Db, chatId: string, direction: 'up' | 'down', from?: string) {
-  const anchor = from && db.prepare('SELECT created_at,row_id FROM messages WHERE chat_id=? AND id=?').get(chatId, from)
-  if (from && !anchor) throw new HttpError(404, 'Message not found')
+export function jumpMessage(db: Db, chatId: string, mode: JumpMode, direction: 'up' | 'down', from?: string, before?: number) {
+  const anchor = from !== undefined
+    ? db.prepare('SELECT created_at,row_id FROM messages WHERE chat_id=? AND id=?').get(chatId, from)
+    : before !== undefined && db.prepare('SELECT created_at,row_id FROM messages WHERE chat_id=? AND row_id=?').get(chatId, before)
+  if ((from !== undefined || before !== undefined) && !anchor) throw new HttpError(404, 'Message not found')
   const order = direction === 'up' ? 'DESC' : 'ASC'
   const comparison = direction === 'up' ? '<' : '>'
-  const row = db.prepare(`SELECT id FROM messages WHERE chat_id=? AND needs_answer=1 ${anchor ? `AND (created_at,row_id)${comparison}(?,?)` : ''}
-    ORDER BY created_at ${order},row_id ${order} LIMIT 1`)
-    .get(chatId, ...(anchor ? [anchor.created_at, anchor.row_id] : []))
-  return { messageId: row?.id ?? null }
+  const filter = mode === 'questions' ? 'needs_answer=1' : "role='user' AND (sender_kind='human' OR sender_kind IS NULL)"
+  const rows = db.prepare(`SELECT id, sender_kind, CASE WHEN sender_kind IS NULL THEN text END AS text
+    FROM messages WHERE chat_id=? AND ${filter} ${anchor ? `AND (created_at,row_id)${comparison}(?,?)` : ''}
+    ORDER BY created_at ${order},row_id ${order} ${mode === 'questions' ? 'LIMIT 1' : ''}`)
+    .iterate(chatId, ...(anchor ? [anchor.created_at, anchor.row_id] : []))
+  for (const row of rows) {
+    if (mode === 'questions' || row.sender_kind === 'human' || classifySender('user', String(row.text)).senderKind === 'human') {
+      return { messageId: String(row.id) }
+    }
+  }
+  return { messageId: null }
 }

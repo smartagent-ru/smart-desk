@@ -1,3 +1,4 @@
+import { classifySender } from '../storage/senders.js'
 import { createHash, randomUUID } from 'node:crypto'
 import { open, realpath } from 'node:fs/promises'
 import { isAbsolute, relative, resolve } from 'node:path'
@@ -223,9 +224,11 @@ export async function importJsonl(db: Db, source: ImportSource, hub?: Hub, files
         for (const { value, key, ids, at } of records) {
           const id = randomUUID()
           const body = value.text || '[Изображение]'
-          const row = db.prepare(`INSERT INTO messages(id,chat_id,segment_id,role,text,source_key,created_at)
-            VALUES (?,?,?,?,?,?,?) ON CONFLICT(chat_id,source_key) DO NOTHING`)
-            .run(id, source.chatId, segment, value.role, body, key, at)
+          const sender = classifySender(value.role, body)
+          const row = db.prepare(`INSERT INTO messages(id,chat_id,segment_id,role,text,source_key,created_at,sender_kind,sender_label,sender_source)
+            VALUES (?,?,?,?,?,?,?,?,?,?) ON CONFLICT(chat_id,source_key) DO NOTHING`)
+            .run(id, source.chatId, segment, value.role, body, key, at,
+              sender.senderKind, sender.senderLabel ?? null, sender.senderSource ?? null)
           if (!row.changes) continue
           ids.forEach((attachment, index) => db.prepare('INSERT INTO message_attachments VALUES (?,?,?)').run(id, attachment, index))
           inserted++

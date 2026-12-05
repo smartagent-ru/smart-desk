@@ -1,10 +1,11 @@
 import { Fragment, render, type JSX } from 'preact'
 import { useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks'
-import type { Approval, AttachmentInfo, ChatSummary, Delegate, Draft, Folder, Goal, HistoryMessage, LiveEvent, ProcessState, Progress, QueueView, Receipt, ScheduledMessage, Usage } from '../shared/protocol'
+import type { Approval, AttachmentInfo, ChatSummary, Delegate, Draft, Folder, Goal, HistoryMessage, JumpMode, LiveEvent, ProcessState, Progress, QueueView, Receipt, ScheduledMessage, Usage } from '../shared/protocol'
 import { api, ApiError, imageUrl, type Page, type Profile } from './api'
 import { chatTime, date, duration, fileLabel, Icon, isImageId, Message, ProgressBar, time } from './components'
 import { Drafts, emptyDraft } from './drafts'
 import { AccountQuotas, BulkModels, ChatControls, FolderControls, Modal, ScheduleControls, WaitingQueue } from './wave-controls'
+import { autoSeen } from './seen'
 import './styles.css'
 
 type Theme = 'auto' | 'light' | 'dark'
@@ -74,7 +75,10 @@ function App() {
   const [queue, setQueue] = useState<{ chatId: string; value: QueueView }>()
   const queueRequest = useRef(0)
   const [awayFromBottom, setAwayFromBottom] = useState(false)
-  const [questionAnchor, setQuestionAnchor] = useState<string>()
+  const [jumpMode, setJumpMode] = useState<JumpMode>('mine')
+  const jumpAnchor = useRef<string>()
+  const navigationRequest = useRef(0)
+  const markingSeen = useRef(new Set<string>())
   const [attachmentInfo, setAttachmentInfo] = useState<Record<string, AttachmentInfo>>({})
   const uploading = useRef(false)
   const [drawer, setDrawer] = useState(false)
@@ -86,6 +90,7 @@ function App() {
   const [image, setImage] = useState<string | null>(null)
   const [theme, setTheme] = useState<Theme>('auto')
   const [user, setUser] = useState('')
+  const [displayName, setDisplayName] = useState<string>()
   const [notice, setNotice] = useState('')
   const [goal, setGoal] = useState<Goal | null>(null)
   const [goalText, setGoalText] = useState('')
@@ -232,6 +237,24 @@ function App() {
     if (follow) adjustScroll(element => { element.scrollTop = element.scrollHeight })
   }
 
+  async function markSeen(chatId: string) {
+    if (markingSeen.current.has(chatId)) return
+    markingSeen.current.add(chatId)
+    try {
+      const { unread, unread_count } = await api.prefs(chatId, { seen: true })
+      listRequest.current++
+      patchChat(chatId, { unread, unread_count })
+      scheduleList()
+    } finally { markingSeen.current.delete(chatId) }
+  }
+
+  const unreadCount = chat?.unread_count ?? 0
+  useEffect(() => {
+    if (!id || !unreadCount || loading || offline || page.nextCursor) return
+    return autoSeen(document, () => selected.current === id && !pageRef.current.nextCursor && nearEnd(),
+      () => { void markSeen(id).catch(report) })
+  }, [id, unreadCount, loading, offline, page, awayFromBottom])
+
   useEffect(() => {
     document.documentElement.dataset.theme = theme
     if (user) localStorage.setItem(`cockpit.theme:${user}`, theme)
@@ -243,7 +266,9 @@ function App() {
     setDelta('')
     setUrgent(false)
     setAwayFromBottom(false)
-    setQuestionAnchor(undefined)
+    setJumpMode('mine')
+    jumpAnchor.current = undefined
+    navigationRequest.current++
     historyRequest.current?.abort()
     if (!id) { usePage(emptyPage); return }
     const controller = new AbortController()
@@ -401,10 +426,11 @@ function App() {
     void refreshFolders().catch(report)
     void refreshList().catch(report).finally(() => { if (!selected.current) setLoading(false) })
     void api.profiles().then(items => { setProfiles(items); setNewProfile(items[0]?.id ?? '') }).catch(report)
-    void api.health().then(({ user }) => {
+    void api.health().then(({ user, displayName }) => {
       const current = themes.find(([value]) => value === localStorage.getItem(`cockpit.theme:${user}`))
       if (current) setTheme(current[0])
       setUser(user)
+      setDisplayName(displayName)
     }).catch(report)
     return () => {
       closed = true
@@ -451,13 +477,27 @@ function App() {
     url.hash = messageId ? `msg-${encodeURIComponent(messageId)}` : ''
     copy(url.href)
   }
-  async function jumpQuestion(direction: 'up' | 'down') {
+  async function navigateMessages(direction: 'up' | 'down') {
     const chatId = selected.current
-    const { messageId } = await api.question(chatId, direction, questionAnchor)
-    if (selected.current !== chatId) return
-    if (!messageId) { toast(direction === 'up' ? 'Выше вопросов нет' : 'Ниже вопросов нет'); return }
+    const request = ++navigationRequest.current
+    let from = jumpAnchor.current
+    if (!from) {
+      const element = feed.current
+      if (element && (!nearEnd() || pageRef.current.nextCursor)) {
+        const viewport = element.getBoundingClientRect()
+        const middle = (viewport.top + viewport.bottom) / 2
+        from = Array.from(element.querySelectorAll<HTMLElement>('[data-msg-id]'))
+          .find(item => item.getBoundingClientRect().bottom >= middle)?.dataset.msgId
+      } else if (direction === 'down') from = pageRef.current.messages.at(-1)?.id
+    }
+    const { messageId } = await api.jump(chatId, jumpMode, direction, from)
+    if (selected.current !== chatId || navigationRequest.current !== request) return
+    if (!messageId) {
+      toast(`${direction === 'up' ? 'Выше' : 'Ниже'} ${jumpMode === 'questions' ? 'вопросов' : 'ваших сообщений'} нет`)
+      return
+    }
+    jumpAnchor.current = messageId
     await jump(messageId)
-    if (selected.current === chatId) setQuestionAnchor(messageId)
   }
   async function jumpBottom() {
     const chatId = selected.current
@@ -466,7 +506,8 @@ function App() {
       await loadLatest(chatId)
     }
     if (selected.current !== chatId) return
-    setQuestionAnchor(undefined)
+    jumpAnchor.current = undefined
+    navigationRequest.current++
     adjustScroll(element => { element.scrollTo({ top: element.scrollHeight, behavior: 'instant' }); setAwayFromBottom(false) })
   }
   function resizeSidebar(width: number) {
@@ -541,7 +582,8 @@ function App() {
         await book.save(chatId)
         return
       }
-      const identity = user || (await api.health()).user
+      const account = user ? { user, displayName } : await api.health()
+      const identity = account.user
       const slot = `cockpit.outbox:${identity}:${chatId}`
       const fingerprint = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(
         JSON.stringify([saved.text, saved.quote?.messageId, saved.attachments, ...(urgent ? [true] : [])])))
@@ -558,7 +600,8 @@ function App() {
         void refreshQueue(chatId).catch(report)
       }
       if (selected.current === chatId && !pageRef.current.messages.some(message => message.id === receipt.messageId)) {
-        append({ id: receipt.messageId, role: 'user', text: saved.text, attachments: saved.attachments,
+        append({ id: receipt.messageId, role: 'user', senderKind: 'human', senderLabel: account.displayName || identity,
+          text: saved.text, attachments: saved.attachments,
           quote: saved.quote, receipt, attachmentInfo: saved.attachments.map(file => attachmentInfo[file]).filter(Boolean), createdAt: Date.now() })
       }
       await book.sent(chatId, saved)
@@ -818,17 +861,23 @@ function App() {
         </header>
         {offline && <div class="status-banners"><div class="banner banner--offline" role="status">◷ Восстанавливаем соединение</div></div>}
 
-        {chat && (chat.question_count > 0 || chat.unread_count > 0) && <div class="feed-tools">
-          {chat.question_count > 0 && <div class="wave-actions" aria-label="Вопросы агента">
-            <span class="question-badge">❓ {chat.question_count}</span>
-            <button class="icon-btn" aria-label="Предыдущий вопрос" title="Предыдущий вопрос"
-              onClick={() => { void jumpQuestion('up').catch(report) }}>↑</button>
-            <button class="icon-btn" aria-label="Следующий вопрос" title="Следующий вопрос"
-              onClick={() => { void jumpQuestion('down').catch(report) }}>↓</button>
+        {chat && (page.messages.length > 0 || chat.question_count > 0 || unreadCount > 0) && <div class="feed-tools">
+          {(page.messages.length > 0 || chat.question_count > 0) && <div class="wave-actions" role="group" aria-label="Навигация по сообщениям">
+            {(['up', 'down'] as const).map(direction => {
+              const label = jumpMode === 'questions'
+                ? (direction === 'up' ? 'Предыдущий вопрос' : 'Следующий вопрос')
+                : (direction === 'up' ? 'Предыдущее моё сообщение' : 'Следующее моё сообщение')
+              return <button key={direction} class="icon-btn" aria-label={label} title={label}
+                onClick={() => { void navigateMessages(direction).catch(report) }}>{direction === 'up' ? '↑' : '↓'}</button>
+            })}
+            {chat.question_count > 0 && <button class="icon-btn question-toggle" aria-pressed={jumpMode === 'questions'}
+              aria-label={`Вопросы агента: ${chat.question_count}`} title="Навигация по вопросам агента"
+              onClick={() => {
+                navigationRequest.current++
+                setJumpMode(jumpMode === 'mine' ? 'questions' : 'mine')
+              }}>❓ {chat.question_count}</button>}
           </div>}
-          {chat.unread_count > 0 && <button class="text-btn" onClick={() => {
-            void api.prefs(id, { seen: true }).then(value => patchChat(id, { unread: value.unread, unread_count: value.unread_count })).catch(report)
-          }}>Прочитано ({chat.unread_count})</button>}
+          {unreadCount > 0 && <button class="text-btn" onClick={() => { void markSeen(id).catch(report) }}>Прочитано ({unreadCount})</button>}
         </div>}
 
         <div class="feed-window"><section ref={feed} class="feed" aria-label="Лента сообщений" onScroll={() => setAwayFromBottom(!nearEnd())} onTouchStart={event => {

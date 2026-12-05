@@ -66,7 +66,46 @@ export const duration = (ms: number) => {
 }
 const escape = (text: string) => text.replace(/[&<>"']/g, char =>
   ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[char] ?? char)
+const absolutePath = /(?<![\p{L}\p{N}_:/.-])\/(?:var|tmp|etc|opt|srv|home|root|usr)\/[^\s<>()"'\x60]+/u
+const plainLink = new RegExp(`https?://[^\\s<>()"'\\x60]+|${absolutePath.source}`, 'gu')
+const fileUrl = (path: string) => '/api/files?' + new URLSearchParams({ path })
+function fileReference(path: string, label: string) {
+  const url = escape(fileUrl(path))
+  const fullPath = escape(path)
+  return `<span class="file-reference"><a href="${url}" target="_blank" rel="noopener noreferrer" title="${fullPath}">${label}</a>` +
+    `<a class="msg-action-btn" href="${url}&amp;download=1" download aria-label="Скачать файл" title="Скачать файл"><span aria-hidden="true">⬇</span></a>` +
+    `<button type="button" class="msg-action-btn" data-copy-path="${fullPath}" aria-label="Копировать путь" title="Копировать путь">` +
+    '<svg viewBox="0 0 20 20" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linejoin="round" aria-hidden="true">' +
+    '<rect x="7" y="7" width="10" height="10" rx="2"/><path d="M7 13H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h6a2 2 0 0 1 2 2v2"/></svg></button></span>'
+}
+const webLink = (url: string, label: string) =>
+  `<a href="${escape(url)}" target="_blank" rel="noopener noreferrer">${label}</a>`
+
+function plainText(value: string) {
+  let html = ''
+  let offset = 0
+  for (const match of value.matchAll(plainLink)) {
+    const raw = match[0]
+    const web = raw.startsWith('http')
+    const link = web ? raw.replace(/[.,!?;:]+$/, '') : raw
+    html += escape(value.slice(offset, match.index))
+    html += web ? webLink(link, escape(link)) : fileReference(link, escape(link))
+    html += escape(raw.slice(link.length))
+    offset = match.index + raw.length
+  }
+  return '<p>' + html + escape(value.slice(offset)) + '</p>'
+}
 const markdown = new Marked({
+  extensions: [{
+    name: 'absolutePath', level: 'inline',
+    start(src) { return src.search(absolutePath) },
+    tokenizer(src) {
+      if (this.lexer.state.inLink) return
+      const match = absolutePath.exec(src)
+      if (match?.index === 0) return { type: 'absolutePath', raw: match[0] }
+    },
+    renderer(token) { return fileReference(token.raw, escape(token.raw)) }
+  }],
   renderer: {
     html(token) { return escape(token.raw) },
     image(token) { return escape(token.text) },
@@ -78,14 +117,10 @@ const markdown = new Marked({
           let path = url.pathname
           try { path = decodeURIComponent(path) } catch { /* keep the original encoding */ }
           const name = path.split('/').filter(Boolean).at(-1) ?? path
-          const fullPath = escape(path)
-          return `<span class="file-reference"><a href="${escape(url.href)}" title="${fullPath}">${escape(name)}</a>` +
-            `<button type="button" class="msg-action-btn" data-copy-path="${fullPath}" aria-label="Копировать путь" title="Копировать путь">` +
-            '<svg viewBox="0 0 20 20" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linejoin="round" aria-hidden="true">' +
-            '<rect x="7" y="7" width="10" height="10" rx="2"/><path d="M7 13H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h6a2 2 0 0 1 2 2v2"/></svg></button></span>'
+          return fileReference(path, escape(name))
         }
         if (url.protocol === 'https:' || url.protocol === 'http:') {
-          return `<a href="${escape(url.href)}" target="_blank" rel="noopener noreferrer">${title}</a>`
+          return webLink(url.href, title)
         }
       } catch { /* malformed or relative link */ }
       return title
@@ -95,13 +130,16 @@ const markdown = new Marked({
     }
   }
 })
-function RichText({ value, copy }: { value: string; copy: (value: string) => void }) {
+function LinkedText({ value, copy, rich = false, path = false }: {
+  value: string; copy: (value: string) => void; rich?: boolean; path?: boolean
+}) {
   return <div class="msg__text" onClick={event => {
     const button = (event.target as Element).closest('[data-copy-code]')
     if (button) copy(button.closest('.code-block')?.querySelector('code')?.textContent ?? '')
     const file = (event.target as Element).closest<HTMLElement>('[data-copy-path]')
     if (file?.dataset.copyPath) copy(file.dataset.copyPath)
-  }} dangerouslySetInnerHTML={{ __html: markdown.parse(value, { async: false }) }} />
+  }} dangerouslySetInnerHTML={{ __html: path ? fileReference(value, escape(value)) :
+    rich ? markdown.parse(value, { async: false }) : plainText(value) }} />
 }
 
 function MessageBody({ entry, copy, expanded, toggleExpanded }: {
@@ -127,8 +165,7 @@ function MessageBody({ entry, copy, expanded, toggleExpanded }: {
       }
     }}>
       <div class="msg__body-content" ref={content}>
-        {entry.role === 'assistant' ? <RichText value={entry.text} copy={copy} /> :
-          <div class="msg__text"><p>{entry.text}</p></div>}
+        <LinkedText value={entry.text} copy={copy} rich={entry.role === 'assistant'} />
       </div>
     </div>
     {long && <button type="button" class="text-btn msg__body-toggle" aria-controls={bodyId}
@@ -165,9 +202,17 @@ export function Message({ entry, jump, reply, retry, showImage, copy, copyLink, 
   retry: (entry: Receipt) => void; showImage: (id: string) => void; copy: (text: string) => void; copyLink: (id: string) => void
   expanded: boolean; toggleExpanded: () => void
 }) {
+  const kind = entry.senderKind
+  const label = {
+    human: entry.senderLabel || 'Вы', agent: 'Агент',
+    script: `🤖 ${entry.senderLabel || 'Скрипт'}`, chat: `✉️ ${entry.senderLabel || 'Другой чат'}`
+  }[kind]
   return <article id={`msg-${entry.id}`} data-msg-id={entry.id} tabIndex={-1}
-      class={`msg msg--${entry.role === 'user' ? 'user' : 'assistant'}`}>
-    <div class="msg__meta-top"><span class="msg__author">{entry.role === 'user' ? 'Пользователь' : 'Агент'}</span>
+      class={`msg msg--${kind === 'human' ? 'user' : kind === 'agent' ? 'assistant' : kind}`}>
+    <div class="msg__meta-top"><span class="msg__author">{label}</span>
+      {kind === 'script' && entry.senderSource && <div class="msg__sender-source">
+        <LinkedText value={entry.senderSource} copy={copy} path={entry.senderSource.startsWith('/')} />
+      </div>}
       <time dateTime={new Date(entry.createdAt).toISOString()}>{messageTime(entry.createdAt)}</time></div>
     <div class="msg__bubble">
       {entry.quote && <button class="msg-quote" onClick={() => jump(entry.quote!.messageId)} title="Перейти к оригиналу">

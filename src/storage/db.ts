@@ -1,6 +1,7 @@
 import { DatabaseSync } from 'node:sqlite'
 import { mkdirSync } from 'node:fs'
 import { join } from 'node:path'
+import { classifySender } from './senders.js'
 import { answerPrefix } from '../shared/protocol.js'
 
 const migrations: (string | ((db: DatabaseSync) => void))[] = [`
@@ -132,7 +133,19 @@ const migrations: (string | ((db: DatabaseSync) => void))[] = [`
 `, `
   CREATE INDEX messages_quote ON messages(quote_id) WHERE quote_id IS NOT NULL;
   CREATE INDEX scheduled_messages_quote ON scheduled_messages(quote_id) WHERE quote_id IS NOT NULL;
-`]
+`, db => {
+  const columns = db.prepare('PRAGMA table_info(messages)').all()
+  for (const column of ['sender_kind', 'sender_label', 'sender_source']) {
+    if (!columns.some(field => field.name === column)) db.exec(`ALTER TABLE messages ADD COLUMN ${column} TEXT`)
+  }
+  db.exec("UPDATE messages SET sender_kind='agent',sender_label='Агент' WHERE role='assistant' AND sender_kind IS NULL")
+  const save = db.prepare('UPDATE messages SET sender_kind=?,sender_label=?,sender_source=? WHERE row_id=?')
+  // Traverse stable row IDs and preserve the original transcript and import cursors.
+  for (const row of db.prepare("SELECT row_id,text,author FROM messages WHERE role='user' AND sender_kind IS NULL ORDER BY row_id").iterate()) {
+    const sender = classifySender('user', String(row.text), row.author as string | null)
+    save.run(sender.senderKind, sender.senderLabel ?? null, sender.senderSource ?? null, row.row_id)
+  }
+}]
 
 export function transaction<T>(db: DatabaseSync, run: () => T): T {
   db.exec('BEGIN IMMEDIATE')

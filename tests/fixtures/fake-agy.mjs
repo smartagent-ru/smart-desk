@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { pathToFileURL } from 'node:url'
 import { appendFileSync, readFileSync } from 'node:fs'
 import { createInterface } from 'node:readline'
 import { setTimeout as sleep } from 'node:timers/promises'
@@ -64,7 +65,10 @@ for await (const line of createInterface({ input: process.stdin })) {
     answer = 'Изображение прочитано: ' + bytes.length + ' байт'
   }
   if (content.startsWith('wave-question')) {
-    answer = '❓ Нужен ваш ответ: ' + content.split(' ')[1] + '\n\nСм. [файл](file:///workspace/notes.md) с заметками.\n\n```text\nfixture output\n```'
+    const file = process.env.FAKE_LINK_PATH
+    answer = '❓ Нужен ваш ответ: ' + content.split(' ')[1] +
+      '\n\nСм. [файл](' + (file ? pathToFileURL(file).href : 'file:///workspace/notes.md') + ') с заметками.' +
+      (file ? '\n\nПуть ' + file : '') + '\n\n```text\nfixture output\n```'
   }
   const document = content.split('\n').find(text => /[a-f0-9]{64}\.txt$/.test(text))
   if (document) answer = 'Документ прочитан: ' + readFileSync(document, 'utf8')

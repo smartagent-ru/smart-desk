@@ -1022,13 +1022,17 @@ textarea:focus-visible,
   align-items: flex-end;
 }
 
-.msg--assistant {
+.msg--assistant, .msg--script, .msg--chat {
   align-items: flex-start;
 }
 
 .msg__meta-top {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
   gap: var(--sp-2);
   font-size: 12px;
   color: var(--text-muted);
@@ -1061,6 +1065,23 @@ textarea:focus-visible,
 .msg--assistant .msg__bubble {
   background: var(--bg-subtle);
   border-bottom-left-radius: 6px;
+}
+
+.msg--script .msg__bubble {
+  background: var(--status-warn-bg);
+  border-inline-start: 3px solid var(--status-warn);
+  border-bottom-left-radius: 6px;
+}
+
+.msg--chat .msg__bubble {
+  background: color-mix(in srgb, #23a8b8 15%, var(--bg-surface));
+  border-bottom-left-radius: 6px;
+}
+
+.msg__sender-source {
+  min-width: 0;
+  max-width: 100%;
+  font-family: var(--font-mono);
 }
 
 .msg.is-highlighted .msg__bubble {
@@ -2441,6 +2462,8 @@ textarea:focus-visible,
 }
 .unread-badge { background: var(--accent); color: var(--accent-on); }
 .question-badge { background: var(--status-warn-bg); color: var(--status-warn); }
+.question-toggle { width: auto; padding-inline: var(--sp-2); white-space: nowrap; }
+.question-toggle[aria-pressed="true"] { background: var(--accent-soft); color: var(--accent); }
 
 .main-area { container-type: inline-size; }
 .feed-window { flex: 1 1 auto; min-height: 0; display: flex; position: relative; }
@@ -2552,6 +2575,7 @@ textarea:focus-visible,
   vertical-align: baseline;
 }
 .file-reference a {
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;

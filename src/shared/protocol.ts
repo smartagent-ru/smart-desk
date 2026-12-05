@@ -22,7 +22,9 @@ export type QueueView = { paused: boolean; items: {
 export type ScheduledMessage = { id: string; text: string; runAt: number; createdAt: number;
   status: 'pending' | 'sent' | 'cancelled'; ticket: string | null; attachments: string[] }
 export type BulkResult = { switched: number; skippedLocked: number; ids: string[] }
-export type HistoryMessage = {
+export type Sender = { senderKind: 'human' | 'script' | 'chat' | 'agent'; senderLabel?: string; senderSource?: string }
+export type JumpMode = 'mine' | 'questions'
+export type HistoryMessage = Sender & {
   id: string; role: 'user' | 'assistant'; text: string; createdAt: number
   quote: Quote | null; attachments: string[]; attachmentInfo?: AttachmentInfo[]; toolSteps?: ToolStep[]; receipt?: Receipt
 }
