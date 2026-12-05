@@ -905,28 +905,43 @@ function Workspace({ account, signOut, refreshAccount }: {
                 setSidebarCollapsed(next)
                 localStorage.setItem(sidebarCollapsedKey, String(next))
               }}><Icon name={sidebarCollapsed ? 'menu' : 'sidebar'} /></button>
-            <div class="chat-header__title-wrap">
-              <div class="chat-header__title-row"><h1 class="chat-header__title">{chat?.title ?? 'Cockpit Lite'}</h1>
-                {chat?.activeGoal && <button class="goal-chip" onClick={() => setPanel('goal')}>Цель активна</button>}</div>
-              {chat && <div class="chat-header__subtitle">
-                {chat.bridgeEnabled && <span class="bridge-badge">⇄ Мост</span>}
-                {chat.liveStatus && isLive(chat.liveStatus) && <LiveBadge status={chat.liveStatus} />}
-                <span>{drivers[chat.driver]} · {chat.profileLabel}</span>
-              </div>}
-            </div>
+            <h1 class="chat-header__title" title={chat && `${chat.title} · ${drivers[chat.driver]} · ${chat.profileLabel}`}>
+              {chat?.title ?? 'Cockpit Lite'}
+            </h1>
+            {chat?.bridgeEnabled && <span class="bridge-badge">⇄ Мост</span>}
+            {chat?.liveStatus && isLive(chat.liveStatus) && <LiveBadge status={chat.liveStatus} />}
+            {chat?.activeGoal && <button class="goal-chip" onClick={() => setPanel('goal')}>Цель активна</button>}
           </div>
+          {chat && (page.messages.length > 0 || chat.question_count > 0 || unreadCount > 0) && <div class="chat-header__navigation">
+            {(page.messages.length > 0 || chat.question_count > 0) && <div class="chat-header__jumps" role="group" aria-label="Навигация по сообщениям">
+              {(['up', 'down'] as const).map(direction => {
+                const label = jumpMode === 'questions'
+                  ? (direction === 'up' ? 'Предыдущий вопрос' : 'Следующий вопрос')
+                  : (direction === 'up' ? 'Предыдущее моё сообщение' : 'Следующее моё сообщение')
+                return <button key={direction} class="icon-btn" aria-label={label} title={label}
+                  onClick={() => { void navigateMessages(direction).catch(report) }}>{direction === 'up' ? '↑' : '↓'}</button>
+              })}
+              {chat.question_count > 0 && <button class="icon-btn question-toggle" aria-pressed={jumpMode === 'questions'}
+                aria-label={`Вопросы агента: ${chat.question_count}`} title="Навигация по вопросам агента"
+                onClick={() => {
+                  navigationRequest.current++
+                  setJumpMode(jumpMode === 'mine' ? 'questions' : 'mine')
+                }}>❓ {chat.question_count}</button>}
+            </div>}
+            {unreadCount > 0 && <button class="text-btn" onClick={() => { void markSeen(id).catch(report) }}>Прочитано ({unreadCount})</button>}
+          </div>}
           <div class="chat-header__actions">
-            {canWrite && chat && <button class="icon-btn chat-menu-trigger" aria-label="Управление чатом"
-              aria-haspopup="dialog" aria-expanded={Boolean(chatMenu)} title={chat.routerLocked ? 'Управление чатом · маршрут закреплён' : 'Управление чатом'}
-              onClick={event => toggleChatMenu(event.currentTarget)}>
-              <Icon name="more" />{chat.routerLocked && <span class="route-badge"><Icon name="lock" size={12} /></span>}
-            </button>}
             {canWrite && chat && <button class="pill-btn model-pill" aria-haspopup="dialog" aria-expanded={dialog === 'model'}
               title="Модель, усилие и аккаунт" onClick={() => {
                 setCarryContext(false); setModelDriver('all'); setDialog('model')
               }}>
               <span class="model-pill__dot" /><span class="model-pill__text">{chat.model ?? chat.actualModel ?? drivers[chat.driver]}
                 {chat.effort && ` · ${chat.effort}`}</span><Icon name="down" size={14} />
+            </button>}
+            {canWrite && chat && <button class="icon-btn chat-menu-trigger" aria-label="Управление чатом"
+              aria-haspopup="dialog" aria-expanded={Boolean(chatMenu)} title={chat.routerLocked ? 'Управление чатом · маршрут закреплён' : 'Управление чатом'}
+              onClick={event => toggleChatMenu(event.currentTarget)}>
+              <Icon name="more" />{chat.routerLocked && <span class="route-badge"><Icon name="lock" size={12} /></span>}
             </button>}
             {chat && <button ref={panelTrigger} class="icon-btn panel-toggle-btn" aria-expanded={Boolean(panel)}
               aria-label="Делегаты и детали чата" title="Делегаты, цель и сеанс"
@@ -941,25 +956,6 @@ function Workspace({ account, signOut, refreshAccount }: {
           </div>
         </div>}
         {offline && <div class="status-banners"><div class="banner banner--offline" role="status">◷ Восстанавливаем соединение</div></div>}
-
-        {chat && (page.messages.length > 0 || chat.question_count > 0 || unreadCount > 0) && <div class="feed-tools">
-          {(page.messages.length > 0 || chat.question_count > 0) && <div class="wave-actions" role="group" aria-label="Навигация по сообщениям">
-            {(['up', 'down'] as const).map(direction => {
-              const label = jumpMode === 'questions'
-                ? (direction === 'up' ? 'Предыдущий вопрос' : 'Следующий вопрос')
-                : (direction === 'up' ? 'Предыдущее моё сообщение' : 'Следующее моё сообщение')
-              return <button key={direction} class="icon-btn" aria-label={label} title={label}
-                onClick={() => { void navigateMessages(direction).catch(report) }}>{direction === 'up' ? '↑' : '↓'}</button>
-            })}
-            {chat.question_count > 0 && <button class="icon-btn question-toggle" aria-pressed={jumpMode === 'questions'}
-              aria-label={`Вопросы агента: ${chat.question_count}`} title="Навигация по вопросам агента"
-              onClick={() => {
-                navigationRequest.current++
-                setJumpMode(jumpMode === 'mine' ? 'questions' : 'mine')
-              }}>❓ {chat.question_count}</button>}
-          </div>}
-          {unreadCount > 0 && <button class="text-btn" onClick={() => { void markSeen(id).catch(report) }}>Прочитано ({unreadCount})</button>}
-        </div>}
 
         <div class="feed-window"><section ref={feed} class="feed" aria-label="Лента сообщений" onScroll={() => setAwayFromBottom(!nearEnd())} onTouchStart={event => {
           touch.current = { x: event.touches[0].clientX, y: event.touches[0].clientY }
@@ -1043,6 +1039,12 @@ function Workspace({ account, signOut, refreshAccount }: {
             <textarea ref={input} class="composer__textarea" rows={1} placeholder="Написать сообщение агенту…"
               aria-label="Текст сообщения" value={draft.text} maxLength={100000}
               {...composerEvents} />
+            {draft.text.length > 0 && <button class="icon-btn composer__clear" aria-label="Очистить текст" title="Очистить текст"
+              onClick={() => {
+                book.update(id, { text: '' })
+                input.current?.focus()
+                void book.save(id).catch(report)
+              }}><Icon name="close" size={14} /></button>}
             <button class="icon-btn composer__expand" aria-label="Развернуть редактор" title="Развернуть редактор"
               onClick={() => setWaveDialog('editor')}>⤢</button>
           </div>}

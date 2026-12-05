@@ -5,7 +5,7 @@ import { test } from 'node:test'
 import { importJsonl } from '../src/adapters/legacy-jsonl.js'
 import { loadConfig, type ImportSource } from '../src/core/config.js'
 import { openDb } from '../src/storage/db.js'
-import { chatById, history, messageCounts } from '../src/storage/history.js'
+import { chatById, createChat, history, messageCounts, storeChatUsage } from '../src/storage/history.js'
 import { chatTime, date, messageTime } from '../src/ui/components.js'
 import { scratch } from './helpers.mjs'
 
@@ -72,6 +72,44 @@ test('Claude history keeps conversation text, original dates, context usage and 
   assert.equal(readSeq('reader'), last)
   assert.equal(messageCounts(db, source.chatId, last).unread_count, 1)
   assert.equal(chatById(db, source.chatId)?.updated_at, laterAt)
+})
+
+test('Context usage keeps the million-token limit across imported and live telemetry', async t => {
+  const { directory, clean } = await scratch()
+  t.after(clean)
+  const db = openDb(':memory:')
+  t.after(() => db.close())
+  const configPath = join(directory, 'test.toml')
+  await writeFile(configPath, '[profiles.default.models."fixture-model"]\ncontext_tokens = 200000\n' +
+    '[profiles.default.models."large-fixture"]\ncontext_tokens = 500000\n')
+  const profile = loadConfig({ COCKPIT_CONFIG: configPath }).profiles.default
+  const cases = [
+    { sourceModel: 'deepseek', frameModel: 'fixture-model', used: 100_000, limit: 1_000_000 },
+    { frameModel: 'deepinfra-deepseek-flash', used: 200_000, limit: 1_000_000 },
+    { selectedModel: 'provider/Gemini', frameModel: 'fixture-model', used: 100_000, limit: 1_000_000 },
+    { frameModel: 'fixture-model', used: 427_000, limit: 1_000_000 },
+    { frameModel: 'fixture-model', used: 200_000, limit: 200_000 },
+    { frameModel: 'large-fixture', used: 427_000, limit: 500_000 }
+  ]
+  for (const [index, fixture] of cases.entries()) {
+    const id = `fixture-${index}`
+    const file = join(directory, `${id}.jsonl`)
+    const source: ImportSource = { file, id, chatId: id, owner: 'reader', title: id,
+      profileId: 'default', aliases: [], format: 'claude', model: fixture.sourceModel }
+    if (fixture.selectedModel) {
+      createChat(db, { id, title: id, owner: source.owner, profileId: source.profileId })
+      db.prepare('UPDATE chats SET selected_model=? WHERE id=?').run(fixture.selectedModel, id)
+      // An existing native segment preserves the selected model during legacy import.
+      db.prepare('INSERT INTO session_segments(chat_id,profile_id,created_at,writable) VALUES (?,?,?,1)')
+        .run(id, source.profileId, 1)
+    }
+    await writeFile(file, JSON.stringify({ type: 'assistant', message: { content: 'Synthetic reply',
+      model: fixture.frameModel, usage: { input_tokens: fixture.used } } }) + '\n')
+    await importJsonl(db, source, undefined, undefined, { profile })
+    assert.equal(db.prepare('SELECT context_limit FROM chat_usage WHERE chat_id=?').get(id)?.context_limit, fixture.limit, id)
+  }
+  assert.equal(storeChatUsage(db, 'fixture-0', 100_000, 200_000, 2, 'deepseek'), 1_000_000)
+  assert.equal(storeChatUsage(db, 'fixture-0', 427_000, null, 3), 1_000_000)
 })
 
 test('Message, divider and sidebar dates use local calendar days and Russian weekdays', () => {

@@ -655,8 +655,9 @@ export class Queue {
     }
     if (event.type === 'usage') {
       const now = Date.now()
-      storeChatUsage(this.db, chatId, event.used, event.limit, now)
-      this.ephemera(chatId, 'usage', { used: event.used, limit: event.limit, updatedAt: now })
+      const model = segment.selected_model ?? this.config.profiles[segment.profile_id]?.model
+      const limit = storeChatUsage(this.db, chatId, event.used, event.limit, now, model)
+      this.ephemera(chatId, 'usage', { used: event.used, limit, updatedAt: now })
       return
     }
     if (!active || event.turnId !== this.turnId(active.row)) return

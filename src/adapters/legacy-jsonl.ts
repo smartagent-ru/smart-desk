@@ -6,7 +6,7 @@ import { setImmediate } from 'node:timers/promises'
 import type { ImportSource, Profile } from '../core/config.js'
 import type { Hub } from '../core/hub.js'
 import { transaction, type Db } from '../storage/db.js'
-import { chatById, createChat, markImportedArchiveRead, storeChatUsage, updateChatFromHistory } from '../storage/history.js'
+import { chatById, contextLimit, createChat, markImportedArchiveRead, storeChatUsage, updateChatFromHistory } from '../storage/history.js'
 import { maxImageBytes, type Attachments } from '../storage/attachments.js'
 
 const blockSize = 64 * 1024
@@ -62,7 +62,7 @@ function normalize(frame: Record<string, unknown>, format: ImportSource['format'
   return { role, text, key: typeof native === 'string' ? native : undefined, attachments }
 }
 
-function contextUsage(frame: Record<string, unknown>, source: ImportSource, profile?: Profile) {
+function contextUsage(frame: Record<string, unknown>, source: ImportSource, selectedModel: string | null, profile?: Profile) {
   const message = frame.message as Record<string, unknown> | undefined
   for (const raw of [message?.usage, frame.usage]) {
     if (!raw || typeof raw !== 'object') continue
@@ -72,12 +72,14 @@ function contextUsage(frame: Record<string, unknown>, source: ImportSource, prof
       return typeof count === 'number' && Number.isSafeInteger(count) && count > 0 ? sum + count : sum
     }, 0)
     if (!used || !Number.isSafeInteger(used)) continue
-    const model = message?.model ?? frame.model ?? source.model ?? profile?.model
+    const models = [message?.model, frame.model, source.model, selectedModel].filter(model => typeof model === 'string')
+    if (!models.length && profile?.model) models.push(profile.model)
+    const [model] = models
     const configured = profile?.models.find(entry => entry.id === model)?.contextTokens
     const driver = source.format === 'normalized' ? profile?.driver : source.format
-    const gemini = typeof model === 'string' && model.startsWith('gemini')
-    const claude = typeof model === 'string' && /^(claude|sonnet|opus|haiku)/.test(model)
-    return { used, limit: configured ?? (gemini || (driver === 'agy' && !claude) ? 1_000_000 : 200_000) }
+    const claude = model && /^(claude|sonnet|opus|haiku)/i.test(model)
+    const limit = configured ?? (driver === 'agy' && !claude ? 1_000_000 : 200_000)
+    return { used, limit: contextLimit(used, limit, ...models) }
   }
 }
 
@@ -161,6 +163,7 @@ export async function importJsonl(db: Db, source: ImportSource, hub?: Hub, files
       const { bytesRead } = await descriptor.read(scratch, 0, Math.min(blockSize, size - readAt), readAt)
       if (!bytesRead) break
       const chunk = scratch.subarray(0, bytesRead)
+      const selectedModel = chatById(db, source.chatId)?.selected_model ?? null
       const records: { value: Imported; key: string; ids: string[]; at: number }[] = []
       let usage: { used: number; limit: number; at: number } | undefined
       let last = 0
@@ -187,7 +190,7 @@ export async function importJsonl(db: Db, source: ImportSource, hub?: Hub, files
           ? (claude ? Math.floor(parsed / 1000) * 1000 : parsed) : undefined
         if (value && explicit !== undefined) lastTimestamp = explicit
         const at = explicit ?? (claude ? lastTimestamp : null) ?? fallbackTime
-        const measured = (!claude || value) && contextUsage(frame, source, profile)
+        const measured = (!claude || value) && contextUsage(frame, source, selectedModel, profile)
         if (measured) usage = { ...measured, at }
         if (!value || (!visibleMessageText(value.text).trim() && !value.attachments.length)) {
           skipped++

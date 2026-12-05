@@ -47,9 +47,16 @@ export function markImportedArchiveRead(db: Db, user: string, chatId: string, pr
     WHERE last_read_seq=0 OR last_read_seq=?`).run(user, chatId, last, previous)
 }
 
-export function storeChatUsage(db: Db, chatId: string, used: number, limit: number | null, at: number) {
+export function contextLimit<T extends number | null>(used: number, limit: T, ...models: unknown[]): number | T {
+  const largeContext = models.some(model => typeof model === 'string' && /deepseek|gemini/i.test(model))
+  return largeContext || (used > 200_000 && (limit ?? 0) <= 200_000) ? 1_000_000 : limit
+}
+
+export function storeChatUsage(db: Db, chatId: string, used: number, reportedLimit: number | null, at: number, model?: string | null) {
+  const limit = contextLimit(used, reportedLimit, model)
   db.prepare(`INSERT INTO chat_usage VALUES (?,?,?,?) ON CONFLICT(chat_id) DO UPDATE SET
     used=excluded.used,context_limit=excluded.context_limit,updated_at=excluded.updated_at`).run(chatId, used, limit, at)
+  return limit
 }
 export function attachmentIds(db: Db, messageId: string) {
   return db.prepare('SELECT id FROM message_attachments WHERE message_id=? ORDER BY position')

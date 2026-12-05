@@ -183,6 +183,15 @@ bridge_send_command = ${JSON.stringify([process.execPath, bridgeScript, bridgeTr
         await page.getByLabel('Пароль', { exact: true }).fill(operatorPassword)
         await page.getByRole('button', { name: 'Войти', exact: true }).click()
         await page.getByRole('heading', { name: 'Проверка релиза' }).waitFor()
+        const header = page.locator('.chat-header')
+        await header.getByRole('group', { name: 'Навигация по сообщениям' }).waitFor()
+        assert.equal(await header.evaluate(element => element.scrollWidth <= element.clientWidth), true)
+        if (width === 1440) {
+          const topHeight = await header.evaluate(element =>
+            document.querySelector('.feed-window').getBoundingClientRect().top - element.getBoundingClientRect().top)
+          assert.ok(topHeight <= 48, `Chat top area is ${topHeight}px`)
+          t.diagnostic(`Chat top area at 1440×900: ${topHeight}px`)
+        }
         assert.equal(await page.locator('.sidebar__footer, .composer button[aria-label*="Отлож"]').count(), 0)
         assert.equal(await page.locator('.composer__textarea').evaluate(text => {
           const box = text.getBoundingClientRect()
@@ -191,6 +200,16 @@ bridge_send_command = ${JSON.stringify([process.execPath, bridgeScript, bridgeTr
           return box.width === row.width && row.width === text.closest('.composer').clientWidth &&
             expand.top === box.top + 6 && expand.right === box.right - 6 && expand.bottom <= box.bottom
         }), true)
+        const composerText = page.getByRole('textbox', { name: 'Текст сообщения' })
+        const clearText = page.getByRole('button', { name: 'Очистить текст' })
+        await composerText.fill('Черновик для очистки')
+        const savedText = async () => (await (await proxyFetch(address + `/api/chats/${first.id}/draft`)).json()).text
+        await until(async () => await savedText() === 'Черновик для очистки')
+        await clearText.click()
+        assert.equal(await composerText.inputValue(), '')
+        assert.ok(await composerText.evaluate(text => text === document.activeElement))
+        await clearText.waitFor({ state: 'hidden' })
+        await until(async () => await savedText() === '')
         assert.equal(await page.locator('.composer').evaluate(element => {
           const inset = (element.parentElement.getBoundingClientRect().width - element.getBoundingClientRect().width) / 2
           return inset === (innerWidth < 720 ? 8 : 16)
@@ -526,6 +545,12 @@ bridge_send_command = ${JSON.stringify([process.execPath, bridgeScript, bridgeTr
           await post(`/api/chats/${first.id}/messages`, { text: 'Проверка прочтения', clientMessageId: 'seen-smoke' })
           const markRead = page.getByRole('button', { name: /Прочитано/ })
           await markRead.waitFor()
+          assert.ok(await header.evaluate(element => element.scrollWidth <= element.clientWidth))
+          await page.setViewportSize({ width: 390, height: 844 })
+          assert.ok(await markRead.isVisible())
+          assert.ok(await header.evaluate(element => element.scrollWidth <= element.clientWidth &&
+            document.documentElement.scrollWidth <= innerWidth))
+          await page.setViewportSize({ width, height })
           await page.waitForTimeout(400)
           assert.ok(await markRead.isVisible(), 'Older history should stay unread')
           await page.getByRole('button', { name: '↓ Вниз к новым' }).click()
@@ -644,7 +669,7 @@ bridge_send_command = ${JSON.stringify([process.execPath, bridgeScript, bridgeTr
           await model.getByText('Осталось 88%').waitFor({ state: 'hidden' })
           await model.getByRole('button', { name: /^fixture-codex/ }).click()
           await model.waitFor({ state: 'hidden' })
-          await page.getByText('Codex · Синтетический профиль', { exact: true }).waitFor()
+          await header.getByTitle('Проверка релиза · Codex · Синтетический профиль', { exact: true }).waitFor()
           await page.getByTitle('Модель, усилие и аккаунт').click()
           await model.getByRole('button', { name: 'xhigh', exact: true }).click()
           await model.getByRole('button', { name: 'xhigh', exact: true, pressed: true }).waitFor()
@@ -700,7 +725,7 @@ bridge_send_command = ${JSON.stringify([process.execPath, bridgeScript, bridgeTr
       for (const [state, label] of [['running', 'Работает'], ['delegate', 'Делегат: Проверка']]) {
         await writeFile(bridgeStatus, JSON.stringify({ 'native-fixture': { state, label, ...(state === 'delegate' && { delegates: 1 }) } }))
         await card.locator(`.live-badge--${state}[title="${label}"]`).waitFor()
-        await page.locator(`.chat-header__subtitle .bridge-badge + .live-badge--${state}[title="${label}"]`).waitFor()
+        await page.locator(`.chat-header__left .bridge-badge + .live-badge--${state}[title="${label}"]`).waitFor()
         const chats = await proxyFetch(address + '/api/chats').then(response => response.json())
         assert.deepEqual(chats.find(chat => chat.id === 'smoke-bridge').liveStatus,
           { state, label, ...(state === 'delegate' && { delegates: 1 }) })
