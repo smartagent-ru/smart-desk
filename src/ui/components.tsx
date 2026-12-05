@@ -1,5 +1,5 @@
 import { Marked } from 'marked'
-import { useLayoutEffect, useRef, useState } from 'preact/hooks'
+import { useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks'
 import { absoluteFilePath, fileLinkPath } from '../shared/protocol'
 import { estimateProgress } from '../core/activity'
 import type { AttachmentInfo, HistoryMessage, LiveStatus, Receipt } from '../shared/protocol'
@@ -197,10 +197,10 @@ export function fileLabel(id: string, info?: AttachmentInfo) {
   return info?.name ?? `Документ · ${id.split('.').at(-1)?.toUpperCase()}`
 }
 
-export function Message({ entry, jump, reply, retry, showImage, copy, copyLink, expanded, toggleExpanded }: {
+export function Message({ entry, jump, reply, retry, showImage, copy, copyLink, read, expanded, toggleExpanded }: {
   entry: HistoryMessage; jump: (id: string) => void; reply?: (entry: HistoryMessage) => void
   retry?: (entry: Receipt) => void; showImage: (id: string) => void; copy: (text: string) => void; copyLink: (id: string) => void
-  expanded: boolean; toggleExpanded: () => void
+  read: boolean; expanded: boolean; toggleExpanded: () => void
 }) {
   const kind = entry.senderKind
   const label = {
@@ -233,6 +233,7 @@ export function Message({ entry, jump, reply, retry, showImage, copy, copyLink, 
     </div>
     <div class="msg__footer">
       {entry.receipt && <ReceiptView receipt={entry.receipt} retry={retry} />}
+      {read && <span class="msg__read">✓ Прочитано</span>}
       <div class="msg-actions">
         {reply && <button class="msg-action-btn" onClick={() => reply(entry)}>Ответить</button>}
         {entry.text && <button class="msg-action-btn" onClick={() => copy(entry.text)}>Копировать</button>}
@@ -240,6 +241,37 @@ export function Message({ entry, jump, reply, retry, showImage, copy, copyLink, 
       </div>
     </div>
   </article>
+}
+
+export function MiniProgress({ activity }: {
+  activity: Pick<LiveStatus, 'startedAt' | 'stepCount'> & { action: string }
+}) {
+  const firstSeen = useRef(Date.now())
+  const [now, setNow] = useState(firstSeen.current)
+  useEffect(() => {
+    const timer = window.setInterval(() => setNow(Date.now()), 1000)
+    return () => clearInterval(timer)
+  }, [])
+  const { action, stepCount = 0, startedAt } = activity
+  const pct = estimateProgress({ action, stepCount, elapsedMs: now - (startedAt ?? firstSeen.current) })
+  const step = stepCount > 0 ? stepCount : 1
+  return <svg class="chat-progress" width="20" height="20" viewBox="0 0 20 20" role="progressbar"
+    aria-label={action} aria-valuenow={pct} aria-valuetext={`${pct}% · Ход ${step}`}>
+    <circle class="chat-progress__track" cx="10" cy="10" r="8.5" />
+    <circle class="chat-progress__fill" cx="10" cy="10" r="8.5" pathLength="100"
+      stroke-dasharray="100" stroke-dashoffset={100 - pct} transform="rotate(-90 10 10)" />
+    <circle class="chat-progress__spark" cx="10" cy="10" r="8.5" pathLength="100" stroke-dasharray="12 88" />
+    <text x="10" y="10" text-anchor="middle" dominant-baseline="central"
+      font-size={step >= 100 ? 6 : step >= 10 ? 8 : 10}>{step}</text>
+  </svg>
+}
+
+export function DelegateGear({ spinning = false }: { spinning?: boolean }) {
+  return <svg class={spinning ? 'delegate-gear-spin' : undefined} aria-hidden="true"
+    width="16" height="16" viewBox="0 0 24 24" fill="currentColor">
+    <path fill-rule="evenodd" d="M10 2h4l.7 2.8 1.8.8 2.5-1.5 2.8 2.8-1.5 2.5.8 1.8 2.9.8v4l-2.9.7-.8 1.8 1.5 2.5-2.8 2.8-2.5-1.5-1.8.8L14 26h-4l-.7-2.9-1.8-.8L5 23.8 2.2 21l1.5-2.5-.8-1.8L0 16v-4l2.9-.8.8-1.8-1.5-2.5L5 4.1l2.5 1.5 1.8-.8L10 2Zm2 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8Z"
+      transform="translate(2 .33) scale(.8333)" />
+  </svg>
 }
 
 export function ProgressBar({ activity, now, stop }: {

@@ -2,7 +2,7 @@ import { Fragment, render, type JSX } from 'preact'
 import { useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks'
 import type { Approval, AttachmentInfo, ChatSummary, DelegateRun, Draft, Folder, Goal, HistoryMessage, HistoryPage, JumpMode, LiveEvent, ProcessState, Progress, QueueView, Receipt, ScheduledMessage, Usage, UserProfile } from '../shared/protocol'
 import { api, ApiError, imageUrl, type Profile } from './api'
-import { chatTime, date, duration, fileLabel, fileUrl, Icon, isImageId, Message, ProgressBar, time } from './components'
+import { chatTime, date, DelegateGear, duration, fileLabel, fileUrl, Icon, isImageId, Message, MiniProgress, ProgressBar, time } from './components'
 import { Drafts, emptyDraft } from './drafts'
 import { AccountQuotas, AnchoredPopover, BulkModels, ChatControls, FolderControls, Modal, ScheduleControls, WaitingQueue } from './wave-controls'
 import { Login, roleLabels, UserManager } from './accounts'
@@ -33,16 +33,13 @@ function statusLabel(chat: ChatSummary) {
     ? `▶ Работает${chat.progress.stepCount ? ` · ${chat.progress.stepCount}` : ''}` : '✓ Готов')
 }
 const isRunning = (chat: ChatSummary) => Boolean(chat.progress) || chat.liveStatus?.state === 'running'
-const liveAction = (chat: ChatSummary) => chat.progress?.action || chat.liveStatus?.action || chat.liveStatus?.label || 'Думает…'
+const liveAction = (chat: ChatSummary) => chat.progress?.action || chat.liveStatus?.action || 'Думает…'
 
-function DelegateBadge({ count, open, expanded }: { count: number; open?: (button: HTMLButtonElement) => void; expanded?: boolean }) {
+function DelegateBadge({ count }: { count: number }) {
   if (!count) return null
-  const label = `В работе делегатов/скриптов: ${count}`
-  return open
-    ? <button class="delegate-badge-trigger" type="button" aria-label={label} aria-expanded={expanded}
-      title={label} onClick={event => open(event.currentTarget)}><span class="delegate-badge">⚙ {count}</span></button>
-    : <span class="delegate-badge" title={label}>⚙ {count}</span>
+  return <span class="delegate-badge" title={delegateLabel(count)}><DelegateGear spinning /><span>{count}</span></span>
 }
+const delegateLabel = (count: number) => count ? `В работе делегатов/скриптов: ${count}` : 'Делегаты и цель'
 
 function DelegateCard({ run, driver, now, jump }: {
   run: DelegateRun; driver: string; now: number; jump: (messageId: string) => void
@@ -53,8 +50,7 @@ function DelegateCard({ run, driver, now, jump }: {
   const engine = run.engine ?? ('detail' in run ? driver : undefined)
   const kind = run.kind === 'script' ? 'Скрипт' : run.kind ?? 'Делегат'
   const type = engine ? drivers[engine] ?? (engine === 'deepinfra' ? 'DeepInfra' : engine) : kind
-  const summary = (run.summary || run.detail)?.replace(/\s+/g, ' ').trim()
-  const description = summary && summary.length > 220 ? summary.slice(0, 219).trimEnd() + '…' : summary
+  const description = run.summary?.replace(/\s+/g, ' ').trim() || run.title
   const log = run.logPath && fileUrl(run.logPath)
   const messageId = run.messageId
   return <article class="detail-card delegate-card">
@@ -64,7 +60,7 @@ function DelegateCard({ run, driver, now, jump }: {
       <strong>{run.title}</strong>
       <span class="delegate-badge">{type}</span>
     </div>
-    {description && <p class="delegate-card__summary">{description}</p>}
+    <p class="delegate-card__summary">{description}</p>
     <div class="delegate-card__meta">
       {run.startedAt !== undefined && <>
         <span>Запущен в {time(run.startedAt)}</span>
@@ -84,7 +80,7 @@ function DelegateCard({ run, driver, now, jump }: {
 
 function merge(first: HistoryMessage[], second: HistoryMessage[]) {
   return [...new Map([...first, ...second].map(message => [message.id, message])).values()]
-    .sort((left, right) => left.createdAt - right.createdAt)
+    .sort((left, right) => left.createdAt - right.createdAt || left.seq - right.seq)
 }
 
 function Workspace({ account, signOut, refreshAccount }: {
@@ -101,6 +97,10 @@ function Workspace({ account, signOut, refreshAccount }: {
   const [id, setId] = useState('')
   const selected = useRef(id)
   const [page, setPage] = useState<HistoryPage>(emptyPage)
+  const [sessionDivider, setSessionDivider] = useState<{ chatId: string; afterSeq: number; count: number }>()
+  const unreadLanding = useRef<{ scrollTop?: number }>()
+  const [holdingUnread, setHoldingUnread] = useState(false)
+  const openingHistory = useRef(false)
   const historyCache = useRef(new Map<string, HistoryPage>())
   const pageRef = useRef(page)
   const pagedCountsRequest = useRef(0)
@@ -133,6 +133,7 @@ function Workspace({ account, signOut, refreshAccount }: {
   const [queue, setQueue] = useState<{ chatId: string; value: QueueView }>()
   const queueRequest = useRef(0)
   const [awayFromBottom, setAwayFromBottom] = useState(false)
+  const [atBottom, setAtBottom] = useState(false)
   const [belowInDom, setBelowInDom] = useState(0)
   const [pillPct, setPillPct] = useState(0)
   const pillDist0 = useRef(0)
@@ -169,7 +170,6 @@ function Workspace({ account, signOut, refreshAccount }: {
   const input = useRef<HTMLTextAreaElement>(null)
   const picker = useRef<HTMLInputElement>(null)
   const panelTrigger = useRef<HTMLButtonElement>(null)
-  const panelOpener = useRef<HTMLButtonElement>()
   const delegateRequest = useRef(0)
   const chatsTrigger = useRef<HTMLButtonElement>(null)
   const touch = useRef<{ x: number; y: number }>()
@@ -196,6 +196,10 @@ function Workspace({ account, signOut, refreshAccount }: {
   const legacyProgress = chat?.liveStatus?.state === 'running' ? chat.liveStatus : undefined
   const activity = progress ?? (legacyProgress && { ...legacyProgress, action: legacyProgress.action || legacyProgress.label })
   const running = Boolean(chat && isRunning(chat))
+  const delegateCount = chat?.liveStatus?.delegates ?? 0
+  const currentSeenSeq = Math.max(chat?.seenSeq ?? 0, page.seenSeq ?? 0)
+  const dividerIndex = sessionDivider?.chatId === id
+    ? page.messages.findIndex(entry => entry.seq > sessionDivider.afterSeq) : -1
   const activeQueue = queue?.chatId === id ? queue.value : undefined
   const belowCount = belowInDom + (page.afterCount ?? 0)
   const pillText = belowCount > 0
@@ -226,6 +230,20 @@ function Workspace({ account, signOut, refreshAccount }: {
     const element = feed.current
     return !element || element.scrollHeight - element.scrollTop - element.clientHeight < 110
   }
+  function atHistoryEnd() {
+    const element = feed.current
+    return Boolean(element && !pageRef.current.nextCursor && element.scrollHeight - element.scrollTop - element.clientHeight <= 2)
+  }
+  function releaseUnreadLanding() {
+    if (!unreadLanding.current) return
+    unreadLanding.current = undefined
+    setHoldingUnread(false)
+  }
+  function feedScrolled() {
+    const top = unreadLanding.current?.scrollTop
+    if (top !== undefined && atHistoryEnd() && Math.abs(feed.current!.scrollTop - top) > 1) releaseUnreadLanding()
+    measurePill()
+  }
   function measurePill() {
     if (pillFrame.current !== undefined) return
     pillFrame.current = requestAnimationFrame(() => {
@@ -233,6 +251,7 @@ function Workspace({ account, signOut, refreshAccount }: {
       const element = feed.current
       if (!element) return
       const away = !nearEnd()
+      setAtBottom(atHistoryEnd())
       setAwayFromBottom(away)
       const dist = Math.max(0, element.scrollHeight - element.scrollTop - element.clientHeight)
       pillDist0.current = away ? Math.max(dist, pillDist0.current) : 0
@@ -263,7 +282,7 @@ function Workspace({ account, signOut, refreshAccount }: {
   function append(message: HistoryMessage) {
     const current = pageRef.current
     if (current.nextCursor) return
-    const follow = nearEnd()
+    const follow = !unreadLanding.current && nearEnd()
     const messages = merge(current.messages, [message])
     usePage({ ...current, messages, total: current.total + messages.length - current.messages.length })
     if (follow) scrollBottom()
@@ -329,6 +348,7 @@ function Workspace({ account, signOut, refreshAccount }: {
       if (historyCache.current.size > 12) historyCache.current.delete(historyCache.current.keys().next().value!)
       if (canWrite) void book.save(selected.current).catch(report)
     }
+    if (selected.current !== chatId) openingHistory.current = Boolean(chatId)
     selected.current = chatId
     setId(chatId)
     setDrawer(false)
@@ -350,7 +370,8 @@ function Workspace({ account, signOut, refreshAccount }: {
     const runs = await api.delegates(chatId)
     if (selected.current === chatId && request === delegateRequest.current) setDelegates(runs)
   }
-  async function loadLatest(chatId: string, signal?: AbortSignal, preserve = false, opening = false) {
+  async function loadLatest(chatId: string, signal?: AbortSignal, preserve = false, reached?: () => void) {
+    if (preserve && openingHistory.current) return
     const tail = preserve && pageRef.current.nextCursor
     if (tail) {
       const request = ++pagedCountsRequest.current
@@ -363,8 +384,8 @@ function Workspace({ account, signOut, refreshAccount }: {
     }
     const latest = await api.messages(chatId, {}, signal)
     if (selected.current !== chatId || signal?.aborted) return
-    if (preserve && pageRef.current.nextCursor) return
-    const follow = !preserve || nearEnd()
+    if (preserve && (openingHistory.current || pageRef.current.nextCursor)) return
+    const follow = !preserve || (!unreadLanding.current && nearEnd())
     if (preserve && pageRef.current.messages.length) {
       const current = pageRef.current
       const overlaps = latest.messages.some(entry => current.messages.some(known => known.id === entry.id))
@@ -372,21 +393,18 @@ function Workspace({ account, signOut, refreshAccount }: {
         usePage({ ...latest, messages: merge(current.messages, latest.messages), cursor: current.cursor })
       } else usePage(latest)
     } else usePage(latest)
-    if (follow) scrollBottom(() => {
-      if (opening && !signal?.aborted && document.visibilityState === 'visible' &&
-        !pageRef.current.nextCursor && nearEnd() && !(linkedChat() === chatId && location.hash.startsWith('#msg-'))) {
-        void markSeen(chatId).catch(report)
-      }
-    })
+    if (follow) scrollBottom(reached)
   }
 
   async function markSeen(chatId: string) {
     if (markingSeen.current.has(chatId)) return
     markingSeen.current.add(chatId)
     try {
-      const { unread, unread_count } = await api.prefs(chatId, { seen: true })
+      const { unread, unread_count, seenSeq } = await api.prefs(chatId, { seen: true })
+      const keepBottom = selected.current === chatId && atHistoryEnd()
       listRequest.current++
-      patchChat(chatId, { unread, unread_count })
+      patchChat(chatId, { unread, unread_count, seenSeq })
+      if (keepBottom) scrollBottom()
       scheduleList()
     } finally { markingSeen.current.delete(chatId) }
   }
@@ -401,10 +419,11 @@ function Workspace({ account, signOut, refreshAccount }: {
   }, [questionCount, jumpMode])
 
   useEffect(() => {
-    if (!id || !unreadCount || loading || offline || page.nextCursor) return
-    return autoSeen(document, () => selected.current === id && !pageRef.current.nextCursor && nearEnd(),
+    if (!id || loading || offline || holdingUnread || !atBottom ||
+      (!unreadCount && !page.messages.some(entry => entry.seq > currentSeenSeq))) return
+    return autoSeen(document, () => selected.current === id && !openingHistory.current && !unreadLanding.current && atHistoryEnd(),
       () => { void markSeen(id).catch(report) })
-  }, [id, unreadCount, loading, offline, page, awayFromBottom])
+  }, [id, unreadCount, currentSeenSeq, loading, offline, page, atBottom, holdingUnread])
 
   useEffect(() => {
     document.documentElement.dataset.theme = theme
@@ -417,6 +436,9 @@ function Workspace({ account, signOut, refreshAccount }: {
     setDelta('')
     setUrgent(false)
     setAwayFromBottom(false)
+    setAtBottom(false)
+    setSessionDivider(undefined)
+    releaseUnreadLanding()
     setBelowInDom(0)
     setPillPct(0)
     pillDist0.current = 0
@@ -427,23 +449,68 @@ function Workspace({ account, signOut, refreshAccount }: {
     historyRequest.current?.abort()
     if (!id) { usePage(emptyPage); return }
     const controller = new AbortController()
+    let closed = false
     historyRequest.current = controller
-    const cached = historyCache.current.get(id)
+    const hasMessageLink = linkedChat() === id && location.hash.startsWith('#msg-')
+    const afterSeq = chat?.seenSeq ?? 0
+    const openUnread = !hasMessageLink && unreadCount > 0 && afterSeq > 0
+    const cached = openUnread ? undefined : historyCache.current.get(id)
     usePage(cached ?? emptyPage)
     setLoading(true)
     if (cached) scrollBottom()
-    void loadLatest(id, controller.signal, false, true).then(() => {
-      if (!controller.signal.aborted && linkedChat() === id && location.hash.startsWith('#msg-')) {
+    async function openHistory() {
+      if (openUnread) {
+        const landing: { scrollTop?: number } = {}
+        unreadLanding.current = landing
+        setHoldingUnread(true)
+        setSessionDivider({ chatId: id, afterSeq, count: unreadCount })
+        const result = await api.messages(id, { afterSeq: String(afterSeq) }, controller.signal)
+        if (controller.signal.aborted || selected.current !== id) return
+        usePage(result)
+        adjustScroll(element => {
+          if (controller.signal.aborted || unreadLanding.current !== landing) return
+          const anchor = result.anchorId && document.getElementById(`msg-${result.anchorId}`)
+          if (anchor) {
+            const divider = anchor.previousElementSibling
+            const target = divider?.classList.contains('unread-divider') ? divider : anchor
+            element.scrollTo({ top: element.scrollTop + target.getBoundingClientRect().top -
+              element.getBoundingClientRect().top - 12, behavior: 'instant' })
+            landing.scrollTop = element.scrollTop
+            measurePill()
+          } else {
+            releaseUnreadLanding()
+            scrollBottom()
+          }
+        })
+        return
+      }
+      await loadLatest(id, controller.signal, false, () => {
+        if (!controller.signal.aborted && !hasMessageLink && document.visibilityState === 'visible' &&
+          atHistoryEnd() && pageRef.current.messages.some(entry => entry.seq > (pageRef.current.seenSeq ?? 0))) {
+          void markSeen(id).catch(report)
+        }
+      })
+      if (!controller.signal.aborted && hasMessageLink) {
         return jump(decodeURIComponent(location.hash.slice(5)))
       }
-    }).catch(report).finally(() => {
-      if (!controller.signal.aborted) setLoading(false)
+    }
+    void openHistory().catch(error => {
+      if (!closed && selected.current === id) releaseUnreadLanding()
+      report(error)
+    }).finally(() => {
+      if (!closed && selected.current === id) {
+        openingHistory.current = false
+        setLoading(false)
+      }
     })
     if (canWrite) void book.load(id).catch(report)
     void details(id).catch(report)
     void refreshQueue(id).catch(report)
     void refreshScheduled(id).catch(report)
-    return () => controller.abort()
+    return () => {
+      closed = true
+      controller.abort()
+    }
   }, [id])
   useEffect(() => {
     if (!id || panel !== 'delegates') return
@@ -507,7 +574,7 @@ function Workspace({ account, signOut, refreshAccount }: {
     } else if (frame.type === 'account') {
       void api.profiles().then(setProfiles).catch(report)
     } else if (frame.type === 'delta' && active && !pageRef.current.nextCursor) {
-      const follow = nearEnd()
+      const follow = !unreadLanding.current && nearEnd()
       setDelta(text => text + (frame.payload as { text: string }).text)
       if (follow) scrollBottom()
     } else if (frame.type === 'message') {
@@ -672,6 +739,7 @@ function Workspace({ account, signOut, refreshAccount }: {
       await loadLatest(chatId)
     }
     if (selected.current !== chatId) return
+    releaseUnreadLanding()
     jumpAnchor.current = undefined
     navigationRequest.current++
     scrollBottom()
@@ -681,15 +749,9 @@ function Workspace({ account, signOut, refreshAccount }: {
     setSidebarWidth(value)
     localStorage.setItem('cockpit.sidebarWidth', String(value))
   }
-  function openDelegates(button: HTMLButtonElement) {
-    panelOpener.current = button
-    setPanel('delegates')
-  }
   function closePanel() {
     setPanel(null)
-    const opener = panelOpener.current?.isConnected ? panelOpener.current : panelTrigger.current
-    opener?.focus()
-    panelOpener.current = undefined
+    panelTrigger.current?.focus()
   }
   function closeDrawer() { setDrawer(false); chatsTrigger.current?.focus() }
 
@@ -777,7 +839,7 @@ function Workspace({ account, signOut, refreshAccount }: {
       }
       if (selected.current === chatId && !pageRef.current.messages.some(message => message.id === receipt.messageId)) {
         if (receipt.message) append(receipt.message)
-        else if (!receipt.bridged) append({ id: receipt.messageId, role: 'user', senderKind: 'human', senderLabel: account.displayName,
+        else if (!receipt.bridged) append({ id: receipt.messageId, seq: 0, role: 'user', senderKind: 'human', senderLabel: account.displayName,
           text: saved.text, attachments: saved.attachments,
           quote: saved.quote, receipt, attachmentInfo: saved.attachments.map(file => attachmentInfo[file]).filter(Boolean), createdAt: Date.now() })
       }
@@ -971,6 +1033,10 @@ function Workspace({ account, signOut, refreshAccount }: {
                   const draggable = canWrite && entry.owner && !group.archive
                   const marker = dropTarget?.row === entry.id ? dropTarget.after ? ' is-drop-after' : ' is-drop-before' : ''
                   const active = isRunning(entry)
+                  const action = liveAction(entry)
+                  const count = entry.liveStatus?.delegates ?? 0
+                  const delegate = count > 0 ? entry.liveStatus?.delegateItems?.find(run => run.status === 'running') : undefined
+                  const delegateAction = delegate && `⚙ ${delegate.summary?.trim() || delegate.title}`
                   const status = (entry.approvals.length ? '⚠ Ожидает разрешения' : entry.liveStatus?.label ?? statusLabel(entry))
                     + (entry.activeGoal ? ' · Цель активна' : '')
                   const symbol = entry.approvals.length ? '⚠' : entry.liveStatus
@@ -996,10 +1062,13 @@ function Workspace({ account, signOut, refreshAccount }: {
                         {entry.question_count > 0 && <span class="question-badge" aria-label={`Нужен ваш ответ: ${entry.question_count}`}>❓ {entry.question_count}</span>}
                       </span>
                       <span class="chat-item__bottom">
-                        {active ? <span class="pulse-dot" role="img" aria-label={liveAction(entry)} title={liveAction(entry)} />
-                          : <span class="chat-item__status" role="img" aria-label={status} title={status}>{symbol}</span>}
-                        <DelegateBadge count={entry.liveStatus?.delegates ?? 0} />
-                        <span class="chat-item__preview">{entry.preview || 'История пока пуста'}</span>
+                        {active ? <MiniProgress activity={{ ...(entry.progress ?? entry.liveStatus), action }} />
+                          : !count && <span class="chat-item__status" role="img" aria-label={status} title={status}>{symbol}</span>}
+                        <DelegateBadge count={count} />
+                        <span class={`chat-item__preview${active ? ' chat-item__preview--running' : delegateAction ? ' chat-item__preview--delegate' : ''}`}
+                          title={active ? action : delegateAction}>
+                          {active ? action : delegateAction || entry.preview || 'История пока пуста'}
+                        </span>
                       </span>
                     </button>
                   </div>
@@ -1045,7 +1114,6 @@ function Workspace({ account, signOut, refreshAccount }: {
             {chat && running && <span class="live-badge" title={liveAction(chat)}>
               <span class="pulse-dot" aria-hidden="true" /><span class="live-badge__label">Работает</span>
             </span>}
-            <DelegateBadge count={chat?.liveStatus?.delegates ?? 0} open={openDelegates} expanded={panel === 'delegates'} />
             {chat?.activeGoal && <button class="goal-chip" onClick={() => setPanel('goal')}>Цель активна</button>}
           </div>
           {chat && (page.messages.length > 0 || chat.question_count > 0 || unreadCount > 0) && <div class="chat-header__navigation">
@@ -1080,9 +1148,11 @@ function Workspace({ account, signOut, refreshAccount }: {
               onClick={event => toggleChatMenu(event.currentTarget)}>
               <Icon name="more" />{chat.routerLocked && <span class="route-badge"><Icon name="lock" size={12} /></span>}
             </button>}
-            {chat && <button ref={panelTrigger} class="icon-btn panel-toggle-btn" aria-expanded={Boolean(panel)}
-              aria-label="Делегаты и детали чата" title="Делегаты, цель и сеанс"
-              onClick={event => panel ? closePanel() : openDelegates(event.currentTarget)}><Icon name="panel" /></button>}
+            {chat && <button ref={panelTrigger} type="button" class={delegateCount ? 'delegate-badge-trigger' : 'icon-btn'}
+              aria-expanded={panel === 'delegates'} aria-label={delegateLabel(delegateCount)} title={delegateLabel(delegateCount)}
+              onClick={() => setPanel('delegates')}>
+              {delegateCount ? <DelegateBadge count={delegateCount} /> : <DelegateGear />}
+            </button>}
           </div>
         </header>
         {canWrite && bridgeFailure?.sessionId === id && <div class="status-banners">
@@ -1092,11 +1162,17 @@ function Workspace({ account, signOut, refreshAccount }: {
         </div>}
         {offline && <div class="status-banners"><div class="banner banner--offline" role="status">◷ Восстанавливаем соединение</div></div>}
 
-        <div class="feed-window"><section ref={feed} class="feed" aria-label="Лента сообщений" onScroll={measurePill} onTouchStart={event => {
+        <div class="feed-window"><section ref={feed} class="feed" aria-label="Лента сообщений" tabIndex={0}
+          onScroll={feedScrolled} onWheel={event => {
+            if (event.deltaY > 0 && atHistoryEnd()) releaseUnreadLanding()
+          }} onKeyDown={event => {
+            if (['End', 'PageDown', 'ArrowDown'].includes(event.key) && atHistoryEnd()) releaseUnreadLanding()
+          }} onTouchStart={event => {
           touch.current = { x: event.touches[0].clientX, y: event.touches[0].clientY }
         }} onTouchEnd={event => {
           const start = touch.current
           const end = event.changedTouches[0]
+          if (start && start.y - end.clientY > 24 && atHistoryEnd()) releaseUnreadLanding()
           if (start && innerWidth < 720 && start.x < 36 && end.clientX - start.x > 62 && Math.abs(end.clientY - start.y) < 70) setDrawer(true)
         }}>
           <div class="feed__inner">
@@ -1116,7 +1192,10 @@ function Workspace({ account, signOut, refreshAccount }: {
               const day = date(entry.createdAt)
               return <Fragment key={entry.id}>
                 {(!index || date(page.messages[index - 1].createdAt) !== day) && <div class="day-divider"><span>{day}</span></div>}
-                <Message entry={entry} {...actions} expanded={expandedMessages.has(entry.id)} toggleExpanded={() => {
+                {index === dividerIndex && <div class="unread-divider" role="separator" aria-label="Новые сообщения"
+                  title={`Непрочитанных при открытии: ${sessionDivider!.count}`}>Новые сообщения</div>}
+                <Message entry={entry} {...actions} read={entry.seq > 0 && entry.seq <= currentSeenSeq}
+                  expanded={expandedMessages.has(entry.id)} toggleExpanded={() => {
                   setExpandedMessages(current => {
                     const next = new Set(current)
                     if (next.has(entry.id)) next.delete(entry.id)
@@ -1138,7 +1217,7 @@ function Workspace({ account, signOut, refreshAccount }: {
             </div>}
           </div>
         </section>
-        {chat && (awayFromBottom || page.nextCursor) && <button class="btn-secondary jump-bottom" type="button"
+        {chat && (awayFromBottom || page.nextCursor || (holdingUnread && atBottom)) && <button class="btn-secondary jump-bottom" type="button"
           data-progress={pillPct} data-below={belowCount} title="Перейти к концу истории"
           style={{ '--jump-clip': `${100 - pillPct}%` }}
           onClick={() => { void jumpBottom().catch(report) }}>

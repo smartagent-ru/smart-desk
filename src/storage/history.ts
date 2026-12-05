@@ -68,7 +68,7 @@ export function message(db: Db, row: MessageRow): HistoryMessage {
     JOIN attachments a ON a.id=ma.id WHERE ma.message_id=? ORDER BY ma.position`).all(row.id) as AttachmentInfo[]
   const sender = row.sender_kind ? { senderKind: row.sender_kind, senderLabel: row.sender_label ?? undefined,
     senderSource: row.sender_source ?? undefined } : classifySender(row.role, row.text, row.author)
-  return { id: row.id, role: row.role, text: row.role === 'user' ? visibleMessageText(row.text) : row.text,
+  return { id: row.id, seq: row.row_id, role: row.role, text: row.role === 'user' ? visibleMessageText(row.text) : row.text,
     createdAt: row.created_at, ...sender,
     quote: row.quote_id ? { messageId: row.quote_id, text: row.quote_text ?? '' } : null,
     attachments: attachmentInfo.map(file => file.id), attachmentInfo, toolSteps: JSON.parse(row.tool_steps), ...(item && { receipt: receipt(item) }) }
@@ -76,6 +76,16 @@ export function message(db: Db, row: MessageRow): HistoryMessage {
 export function messageById(db: Db, id: string) {
   const row = db.prepare(`SELECT * FROM messages WHERE id=? AND bridge_staging<>${bridgeStage.hidden}`).get(id) as MessageRow | undefined
   return row && message(db, row)
+}
+
+export function seenSequence(db: Db, user: string, chatId: string) {
+  return Number(db.prepare('SELECT last_read_seq FROM user_chats WHERE user_id=? AND chat_id=?').get(user, chatId)?.last_read_seq ?? 0)
+}
+
+export function firstMessageAfter(db: Db, chatId: string, seq: number) {
+  const row = db.prepare(`SELECT id FROM messages WHERE chat_id=? AND bridge_staging<>${bridgeStage.hidden}
+    AND row_id>? ORDER BY row_id LIMIT 1`).get(chatId, seq)
+  return row ? String(row.id) : undefined
 }
 
 export function history(db: Db, chatId: string, limit: number, before?: string, anchor?: string, after?: string): HistoryPage {

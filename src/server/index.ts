@@ -8,7 +8,7 @@ import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } 
 import { fileURLToPath } from 'node:url'
 import { bridgeStage, databaseName, openDb, transaction } from '../storage/db.js'
 import { Attachments, maxAttachmentBytes } from '../storage/attachments.js'
-import { canAccessChat, chatById, createChat, history, messageById, messageCounts, jumpMessage, quoteFor, readDraft, storeDraft, type Chat } from '../storage/history.js'
+import { canAccessChat, chatById, createChat, firstMessageAfter, history, messageById, messageCounts, jumpMessage, quoteFor, readDraft, seenSequence, storeDraft, type Chat } from '../storage/history.js'
 import { createDrivers, modelCapabilities } from '../drivers/registry.js'
 import type { Driver } from '../drivers/types.js'
 import { HttpError } from '../core/errors.js'
@@ -57,7 +57,7 @@ function chatGrants(value: unknown): AllowedChats {
 
 
 type Params = { id: string; ticket: string; schedId: string }
-type Query = { cursor?: string; after?: string; anchor?: string; limit?: string; sinceSeq?: string; refresh?: string }
+type Query = { cursor?: string; after?: string; anchor?: string; afterSeq?: string; limit?: string; sinceSeq?: string; refresh?: string }
 const publicDir = resolve(dirname(fileURLToPath(import.meta.url)), '../public')
 const uploadMimes = ['image/png', 'image/jpeg', 'image/gif', 'image/webp', 'application/octet-stream']
 
@@ -257,13 +257,21 @@ export async function createServer(config: Config, driver?: Driver) {
     const profile = config.profiles[chat.profile_id]
     return profile && modelCapabilities(profile, chat.selected_model ?? profile.model, capabilities.get(profile.id))
   }
+  function storedDelegates(chatId: string, runningOnly = false) {
+    return db.prepare(`SELECT d.id,d.title,d.status,d.detail,d.message_id AS messageId,
+      d.started_at AS startedAt,d.finished_at AS finishedAt,substr(m.text,1,440) AS task
+      FROM delegates d LEFT JOIN messages m ON m.id=d.message_id AND m.chat_id=d.chat_id
+      AND m.bridge_staging<>${bridgeStage.hidden} WHERE d.chat_id=? ${runningOnly ? "AND d.status='running'" : ''}
+      ORDER BY d.started_at DESC`).all(chatId) as (Delegate & { task: string | null })[]
+  }
   function summary(chat: Chat, account: UserAccount): ChatSummary {
     const user = account.id
     const profile = config.profiles[chat.profile_id]
     const latest = db.prepare(`SELECT text,role,created_at FROM messages WHERE chat_id=? AND bridge_staging<>${bridgeStage.hidden}
       ORDER BY created_at DESC,row_id DESC LIMIT 1`).get(chat.id)
     const prefs = db.prepare('SELECT last_read_seq,pinned FROM user_chats WHERE user_id=? AND chat_id=?').get(user, chat.id)
-    const counts = messageCounts(db, chat.id, Number(prefs?.last_read_seq ?? 0))
+    const seenSeq = Number(prefs?.last_read_seq ?? 0)
+    const counts = messageCounts(db, chat.id, seenSeq)
     const usage = db.prepare(`SELECT used,context_limit AS "limit",updated_at AS updatedAt FROM chat_usage WHERE chat_id=?`)
       .get(chat.id) as ChatSummary['usage'] | undefined
     const machine = db.prepare('SELECT model FROM session_segments WHERE chat_id=? AND writable=1 ORDER BY id DESC LIMIT 1').get(chat.id)
@@ -271,12 +279,21 @@ export async function createServer(config: Config, driver?: Driver) {
     const processState = queue.state(chat.id)
     const { bridgeAvailable, bridgeEnabled, bridgeNativeId } = queue.bridgePrefs(chat)
     const external = legacyStatuses.get(bridgeNativeId ?? '')
-    const delegateItems = external?.delegateItems
+    const externalItems = external?.delegateItems
     const localRuns = queue.liveDelegates(chat.id)
-    const finished = delegateItems?.some(run => run.status === 'running')
+    const finished = externalItems?.some(run => run.status === 'running')
       ? db.prepare("SELECT 1 FROM delegates WHERE chat_id=? AND id=? AND status<>'running'") : undefined
-    const delegates = (localRuns?.size ?? 0) + (delegateItems
-      ? delegateItems.filter(run => run.status === 'running' && !localRuns?.has(run.id) && !finished?.get(chat.id, run.id)).length
+    const visibleExternal = externalItems?.filter(run => !localRuns?.has(run.id) &&
+      (run.status !== 'running' || !finished?.get(chat.id, run.id)))
+    const localItems = localRuns?.size ? storedDelegates(chat.id, true).filter(run => localRuns.has(run.id))
+      .map(({ id, title, startedAt, detail, task }) => {
+        const externalRun = externalItems?.find(run => run.id === id)
+        const summary = externalRun?.summary?.trim() || detail || (task && visibleMessageText(task)) || title
+        return { ...externalRun, id, title, startedAt, status: 'running' as const, summary }
+      }) : []
+    const delegateItems = localItems.length ? [...localItems, ...(visibleExternal ?? [])] : visibleExternal
+    const delegates = (localRuns?.size ?? 0) + (visibleExternal
+      ? visibleExternal.filter(run => run.status === 'running').length
       : external?.delegates ?? 0)
     const liveStatus: LiveStatus = progress
       ? { state: 'running', label: progress.action, action: progress.action, startedAt: progress.startedAt,
@@ -290,7 +307,7 @@ export async function createServer(config: Config, driver?: Driver) {
       folder: chat.owner === user ? chat.folder : null, sortOrder: chat.sort_order, owner: chat.owner === user, canManage: account.role !== 'viewer' && (chat.owner === user || account.role === 'admin'), archived: Boolean(chat.archived),
       bridgeAvailable, bridgeEnabled, liveStatus: { ...liveStatus,
         ...((delegates > 0 || external?.delegates !== undefined) && { delegates }), ...(delegateItems && { delegateItems }) },
-      routerLocked: Boolean(chat.router_locked), pinned_at: chat.pinned_at, unread: counts.unread_count > 0, ...counts,
+      routerLocked: Boolean(chat.router_locked), pinned_at: chat.pinned_at, seenSeq, unread: counts.unread_count > 0, ...counts,
       sleeping: processState === 'asleep', processState, driver: profile?.driver ?? 'agy', approvals: queue.approvals(chat.id),
       canPauseGoal: chatCapabilities(chat)?.goalPause ?? !chatCapabilities(chat)?.nativeGoal,
       images: chatCapabilities(chat)?.images ?? false }
@@ -609,10 +626,14 @@ export async function createServer(config: Config, driver?: Driver) {
     return scheduler.cancel(chat.id, user, param(request).schedId)
   })
   app.get<{ Reply: HistoryPage }>('/api/chats/:id/messages', async request => {
-    const { chat } = requireChat(request)
-    const { cursor, after, anchor, limit } = query(request)
-    return history(db, chat.id, Math.max(1, integer(limit === undefined ? 50 : Number(limit), 100)),
-      cursor && string(cursor, 200), anchor && string(anchor, 200), after && string(after, 200))
+    const { chat, user } = requireChat(request)
+    const { cursor, after, anchor, afterSeq, limit } = query(request)
+    const seenSeq = seenSequence(db, user, chat.id)
+    const anchorId = anchor ? string(anchor, 200) : afterSeq !== undefined && !cursor && !after
+      ? firstMessageAfter(db, chat.id, integer(Number(afterSeq))) : undefined
+    const page = history(db, chat.id, Math.max(1, integer(limit === undefined ? 50 : Number(limit), 100)),
+      cursor && string(cursor, 200), anchorId, after && string(after, 200))
+    return { ...page, seenSeq, ...(anchorId && { anchorId }) }
   })
   app.post('/api/chats/:id/messages', async (request, reply) => {
     const { chat, user } = requireChat(request)
@@ -769,13 +790,9 @@ export async function createServer(config: Config, driver?: Driver) {
   app.get('/api/chats/:id/delegates', async request => {
     const { chat } = requireChat(request)
     const runs = new Map<string, DelegateRun>(legacyStatus(chat)?.delegateItems?.map(run => [run.id, run]))
-    const local = db.prepare(`SELECT d.id,d.title,d.status,d.detail,d.message_id AS messageId,
-      d.started_at AS startedAt,d.finished_at AS finishedAt,substr(m.text,1,440) AS task
-      FROM delegates d LEFT JOIN messages m ON m.id=d.message_id AND m.chat_id=d.chat_id
-      AND m.bridge_staging<>${bridgeStage.hidden} WHERE d.chat_id=?`).all(chat.id) as (Delegate & { task: string | null })[]
-    for (const { task, ...run } of local) {
+    for (const { task, ...run } of storedDelegates(chat.id)) {
       const external = runs.get(run.id)
-      const summary = external?.summary || run.detail || (task && visibleMessageText(task))
+      const summary = external?.summary?.trim() || run.detail || (task && visibleMessageText(task))
       runs.set(run.id, { ...external, ...run, ...(summary && { summary }) })
     }
     return [...runs.values()].sort((a, b) => Number(b.status === 'running') - Number(a.status === 'running') ||

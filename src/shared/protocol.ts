@@ -47,12 +47,12 @@ export type BulkResult = { switched: number; skippedLocked: number; ids: string[
 export type Sender = { senderKind: 'human' | 'script' | 'chat' | 'agent'; senderLabel?: string; senderSource?: string }
 export type JumpMode = 'mine' | 'questions'
 export type HistoryMessage = Sender & {
-  id: string; role: 'user' | 'assistant'; text: string; createdAt: number
+  id: string; seq: number; role: 'user' | 'assistant'; text: string; createdAt: number
   quote: Quote | null; attachments: string[]; attachmentInfo?: AttachmentInfo[]; toolSteps?: ToolStep[]; receipt?: Receipt
 }
 export type HistoryPage = {
   messages: HistoryMessage[]; cursor: string | null; nextCursor: string | null
-  total: number; afterCount: number
+  total: number; afterCount: number; seenSeq?: number; anchorId?: string
 }
 export type Draft = { text: string; quote: Quote | null; attachments: string[]; revision: number }
 export type Goal = { text: string; status: 'active' | 'paused' | 'completed' | 'blocked' | 'usageLimited' | 'budgetLimited'; updatedAt: number }
@@ -79,6 +79,7 @@ export type ChatSummary = {
   id: string; title: string; profileId: string; profileLabel: string; model: string | null
   effort: string | null; actualModel: string | null; updatedAt: number; preview: string; progress: Progress | null; usage: Usage | null
   activeGoal: boolean; unread: boolean; pinned: boolean; sleeping: boolean; processState: ProcessState; driver: string; approvals: Approval[]
+  seenSeq?: number
   folder: string | null; sortOrder: number; pinned_at: number | null; archived: boolean; unread_count: number; question_count: number;
   owner: boolean; canManage: boolean;
   canPauseGoal: boolean; images: boolean

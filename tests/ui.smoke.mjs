@@ -3,6 +3,7 @@ import { spawn } from 'node:child_process'
 import { once } from 'node:events'
 import { appendFile, readFile, writeFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import { test } from 'node:test'
 import { chromium } from 'playwright'
 import { fixture, png, scratch, until } from './helpers.mjs'
@@ -188,6 +189,12 @@ bridge_send_command = ${JSON.stringify([process.execPath, bridgeScript, bridgeTr
           return chats.find(chat => chat.id === first.id).question_count === 2
         })
       }
+      if (width !== 390) {
+        const seen = await proxyFetch(address + `/api/chats/${first.id}/preferences`, {
+          method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ seen: true })
+        })
+        assert.equal(seen.status, 200)
+      }
       const page = await browser.newPage({ viewport: { width, height }, colorScheme: 'light', reducedMotion: 'reduce', hasTouch: width < 1000 })
       await page.context().grantPermissions(['clipboard-read', 'clipboard-write'])
       const consoleErrors = []
@@ -202,6 +209,19 @@ bridge_send_command = ${JSON.stringify([process.execPath, bridgeScript, bridgeTr
         const header = page.locator('.chat-header')
         await header.getByRole('group', { name: 'Навигация по сообщениям' }).waitFor()
         assert.equal(await header.evaluate(element => element.scrollWidth <= element.clientWidth), true)
+        const feed = page.getByRole('region', { name: 'Лента сообщений' })
+        const initialMessage = feed.locator('.msg__text').getByText('Начальная проверка', { exact: true })
+        await initialMessage.waitFor()
+        await page.waitForFunction(() => {
+          const feed = document.querySelector('.feed')
+          return feed.scrollHeight - feed.clientHeight - feed.scrollTop <= 2
+        })
+        const jump = page.getByRole('button', { name: /^↓ (ниже:|Вниз)/ })
+        await jump.waitFor({ state: 'hidden' })
+        await until(async () => {
+          const chats = await proxyFetch(address + '/api/chats').then(response => response.json())
+          return !chats.find(chat => chat.id === first.id).unread
+        })
         if (width === 1440) {
           const topHeight = await header.evaluate(element =>
             document.querySelector('.feed-window').getBoundingClientRect().top - element.getBoundingClientRect().top)
@@ -308,20 +328,8 @@ bridge_send_command = ${JSON.stringify([process.execPath, bridgeScript, bridgeTr
             await viewer.getByRole('button', { name: 'Сменить аккаунт' }).click()
             await viewer.getByRole('heading', { name: 'Вход в аккаунт' }).waitFor()
           } finally { await viewer.close() }
+          await page.bringToFront()
         }
-        const feed = page.getByRole('region', { name: 'Лента сообщений' })
-        const initialMessage = feed.locator('.msg__text').getByText('Начальная проверка', { exact: true })
-        await initialMessage.waitFor()
-        await page.waitForFunction(() => {
-          const feed = document.querySelector('.feed')
-          return feed.scrollHeight - feed.clientHeight - feed.scrollTop <= 2
-        })
-        const jump = page.getByRole('button', { name: /^↓ (ниже:|Вниз)/ })
-        await jump.waitFor({ state: 'hidden' })
-        await until(async () => {
-          const chats = await proxyFetch(address + '/api/chats').then(response => response.json())
-          return !chats.find(chat => chat.id === first.id).unread
-        })
         const model = page.getByRole('dialog', { name: 'Модель, усилие и аккаунт' })
         const openModel = () => page.getByTitle('Модель, усилие и аккаунт').click()
         async function verifyModelLayout() {
@@ -497,7 +505,10 @@ bridge_send_command = ${JSON.stringify([process.execPath, bridgeScript, bridgeTr
         await page.getByRole('dialog', { name: 'Информация о контексте' }).waitFor()
         await page.getByText('300 токенов / 1').waitFor()
         await page.getByRole('button', { name: 'Закрыть контекст' }).click()
-        await page.getByRole('button', { name: 'Делегаты и детали чата' }).click()
+        const delegatesButton = header.getByRole('button', { name: 'Делегаты и цель', exact: true })
+        assert.equal(await delegatesButton.count(), 1)
+        assert.equal(await header.getByRole('button', { name: /детали чата/i }).count(), 0)
+        await delegatesButton.click()
         await page.getByRole('tab', { name: 'Цель' }).click()
         if (width === 390) {
           await page.getByRole('textbox', { name: 'Текст цели' }).fill('Синтетическая цель')
@@ -777,7 +788,7 @@ bridge_send_command = ${JSON.stringify([process.execPath, bridgeScript, bridgeTr
           assert.equal(current.effort, 'xhigh')
           await model.getByRole('button', { name: 'Закрыть', exact: true }).click()
           await initialMessage.waitFor()
-          await page.getByRole('button', { name: 'Делегаты и детали чата' }).click()
+          await page.getByRole('button', { name: 'Делегаты и цель' }).click()
           await page.getByRole('tab', { name: 'Цель' }).click()
           await page.getByRole('textbox', { name: 'Текст цели' }).fill('Цель Codex')
           await page.getByRole('button', { name: 'Сохранить цель' }).click()
@@ -820,7 +831,7 @@ bridge_send_command = ${JSON.stringify([process.execPath, bridgeScript, bridgeTr
       await page.getByRole('tab', { name: 'В работе' }).click()
       const card = page.locator('.chat-item').filter({ hasText: 'Чат моста' })
       assert.equal(await card.count(), 0)
-      const header = page.locator('.chat-header__left')
+      const header = page.locator('.chat-header')
       const progress = page.locator('.live-progress')
       const timer = progress.locator('.live-progress__timer')
       const bar = progress.getByRole('progressbar', { name: 'Прогноз выполнения хода' })
@@ -831,14 +842,29 @@ bridge_send_command = ${JSON.stringify([process.execPath, bridgeScript, bridgeTr
       const active = { state: 'running', label: 'Думает…', action: 'Думает…', startedAt, delegates: 2,
         stepCount: 1, activeToolCount: 0 }
       await publish(active)
-      await card.locator('.pulse-dot[title="Думает…"]').waitFor()
+      const mini = card.getByRole('progressbar', { name: 'Думает…' })
+      await mini.waitFor()
+      assert.deepEqual(await mini.evaluate(element => {
+        const { width, height } = element.getBoundingClientRect()
+        return [width, height, element.querySelector('text').textContent,
+          getComputedStyle(element.querySelector('.chat-progress__spark')).animationName,
+          getComputedStyle(element.querySelector('text')).animationName]
+      }), [20, 20, '1', 'spin', 'none'])
+      assert.equal(Number(await mini.locator('.chat-progress__fill').getAttribute('stroke-dashoffset')),
+        100 - Number(await mini.getAttribute('aria-valuenow')))
       await header.locator('.bridge-badge + .live-badge[title="Думает…"]').waitFor()
       for (const scope of [card, header]) {
         const badge = scope.locator('.delegate-badge')
         await badge.waitFor()
-        assert.equal(await badge.innerText(), '⚙ 2')
+        assert.equal(await badge.innerText(), '2')
         assert.equal(await badge.evaluate(element => getComputedStyle(element).color), 'rgb(15, 118, 110)')
+        assert.deepEqual(await badge.evaluate(element => [
+          getComputedStyle(element.querySelector('.delegate-gear-spin')).animationDuration,
+          getComputedStyle(element.querySelector('span')).animationName
+        ]), ['3.5s', 'none'])
       }
+      assert.equal(await header.getByRole('button', { name: /делегат/i }).count(), 1)
+      assert.equal(await header.getByRole('button', { name: /детали чата/i }).count(), 0)
       await progress.getByRole('status').getByText('Думает…').waitFor()
       await bar.waitFor()
       assert.equal(await progress.getByRole('button', { name: 'Остановить текущий ход' }).count(), 0)
@@ -850,12 +876,14 @@ bridge_send_command = ${JSON.stringify([process.execPath, bridgeScript, bridgeTr
       const earlierPct = Number(await bar.getAttribute('aria-valuenow'))
       await publish({ ...active, stepCount: 3 })
       await progress.getByText('Ход 3 ·').waitFor()
+      await mini.locator('text').filter({ hasText: /^3$/ }).waitFor()
       assert.ok(Number(await bar.getAttribute('aria-valuenow')) > earlierPct)
 
       const action = 'Читает файл main.tsx'
       const tool = { ...active, label: action, action, stepCount: 4, activeToolCount: 1 }
       await publish(tool)
       await progress.getByRole('status').getByText(tool.action).waitFor()
+      await card.locator('.chat-item__preview--running').getByText(tool.action).waitFor()
       assert.deepEqual(await apiStatus(), tool)
       for (const [width, height] of [[390, 844], [800, 860], [1440, 900]]) {
         await page.setViewportSize({ width, height })
@@ -876,7 +904,7 @@ bridge_send_command = ${JSON.stringify([process.execPath, bridgeScript, bridgeTr
       const badge = header.getByRole('button', { name: 'В работе делегатов/скриптов: 1' })
       await badge.waitFor()
       await progress.waitFor({ state: 'hidden' })
-      assert.equal(await card.locator('.pulse-dot').count(), 0)
+      assert.equal(await card.locator('.chat-progress').count(), 0)
       assert.equal(await header.locator('.live-badge').count(), 0)
       assert.deepEqual(await apiStatus(), { state: 'idle', label: 'Делегат: Проверка', delegates: 1 })
 
@@ -887,11 +915,13 @@ bridge_send_command = ${JSON.stringify([process.execPath, bridgeScript, bridgeTr
       await badge.click()
       await page.getByRole('tab', { name: 'Делегаты', selected: true }).waitFor()
       await publish(external)
+      await card.locator('.chat-item__preview--delegate').getByText('⚙ ' + worker.summary).waitFor()
       const panel = page.getByRole('complementary', { name: 'Детали чата' })
       const workerCard = panel.locator('.delegate-card').filter({ hasText: worker.title })
       await workerCard.getByText(worker.summary).waitFor()
       await workerCard.getByText('Codex', { exact: true }).waitFor()
       await panel.getByText('Скрипт', { exact: true }).waitFor()
+      await panel.locator('.delegate-card__summary').getByText(script.title, { exact: true }).waitFor()
       await workerCard.getByText(/^Запущен в \d\d:\d\d$/).waitFor()
       const workerTimer = workerCard.locator('.delegate-card__timer')
       const initialTime = await workerTimer.innerText()
@@ -925,6 +955,83 @@ bridge_send_command = ${JSON.stringify([process.execPath, bridgeScript, bridgeTr
       await card.getByRole('img', { name: 'Остановился' }).waitFor()
     } finally { await page.close() }
   })
+  for (const width of [390, 800, 1440]) {
+    await t.test(`unread boundary and receipts at ${width}px`, async () => {
+      const { id } = await post('/api/chats', { title: `Непрочитанные ${width}` })
+      const path = `/api/chats/${id}`
+      const db = new DatabaseSync(join(directory, 'cockpit.db'))
+      const messageId = index => `unread-${width}-${index}`
+      let seenSeq
+      try {
+        db.exec('PRAGMA busy_timeout=5000; BEGIN IMMEDIATE')
+        const insert = db.prepare("INSERT INTO messages(id, chat_id, role, text, created_at) VALUES (?, ?, 'assistant', ?, ?)")
+        const start = Date.now()
+        for (let index = 0; index < 68; index++) {
+          const result = insert.run(messageId(index), id, `Сообщение для проверки ${index}`, start + index)
+          if (index === 3) seenSeq = Number(result.lastInsertRowid)
+        }
+        db.prepare('INSERT INTO user_chats(user_id, chat_id, last_read_seq) VALUES (?, ?, ?)').run('local', id, seenSeq)
+        db.exec('COMMIT')
+      } finally { db.close() }
+      const readSummary = async () => (await proxyFetch(address + '/api/chats').then(response => response.json()))
+        .find(chat => chat.id === id)
+      const page = await browser.newPage({ viewport: { width, height: 860 }, reducedMotion: 'reduce' })
+      try {
+        await page.goto(address + `/?chat=${id}`)
+        await page.getByLabel('Логин', { exact: true }).fill('local')
+        await page.getByLabel('Пароль', { exact: true }).fill(operatorPassword)
+        const anchorResponse = page.waitForResponse(response => response.url().includes(`${path}/messages?afterSeq=${seenSeq}`))
+        await page.getByRole('button', { name: 'Войти', exact: true }).click()
+        const anchored = await (await anchorResponse).json()
+        assert.equal(anchored.anchorId, messageId(4))
+        assert.equal(anchored.seenSeq, seenSeq)
+        assert.ok(anchored.nextCursor)
+        const feed = page.getByRole('region', { name: 'Лента сообщений' })
+        const divider = feed.getByRole('separator', { name: 'Новые сообщения' })
+        const firstUnread = feed.locator(`[data-msg-id="${messageId(4)}"]`)
+        const previouslyRead = feed.locator(`[data-msg-id="${messageId(3)}"]`)
+        const label = '✓ Прочитано'
+        await divider.waitFor()
+        await page.waitForFunction(id => {
+          const first = document.getElementById('msg-' + id)
+          const divider = first?.previousElementSibling
+          const viewport = first?.closest('.feed')?.getBoundingClientRect()
+          return divider?.classList.contains('unread-divider') && viewport &&
+            Math.abs(divider.getBoundingClientRect().top - viewport.top - 12) <= 2 &&
+            first.getBoundingClientRect().top < viewport.bottom
+        }, messageId(4))
+        assert.equal(await previouslyRead.getByText(label, { exact: true }).count(), 1)
+        assert.equal(await firstUnread.getByText(label, { exact: true }).count(), 0)
+        await page.waitForTimeout(350)
+        assert.equal((await readSummary()).unread_count, 64)
+        await feed.evaluate(element => element.scrollTo({ top: element.scrollHeight, behavior: 'instant' }))
+        await page.waitForTimeout(350)
+        assert.equal((await readSummary()).seenSeq, seenSeq)
+        await feed.getByRole('button', { name: 'Загрузить следующие' }).click()
+        await feed.locator(`[data-msg-id="${messageId(67)}"]`).waitFor()
+        await feed.evaluate(element => element.scrollTo({ top: element.scrollHeight - element.clientHeight - 40, behavior: 'instant' }))
+        await page.waitForTimeout(350)
+        assert.equal((await readSummary()).unread_count, 64)
+        if (width === 800) {
+          await post(path + '/messages', { text: 'Во время чтения', clientMessageId: 'unread-in-flight' })
+          await feed.locator('[data-msg-id]').getByText('Ответ: Во время чтения', { exact: true }).waitFor()
+          await page.waitForTimeout(350)
+          assert.equal((await readSummary()).unread_count, 65)
+        }
+        await feed.evaluate(element => element.scrollTo({ top: element.scrollHeight, behavior: 'instant' }))
+        await firstUnread.getByText(label, { exact: true }).waitFor()
+        assert.equal((await readSummary()).unread_count, 0)
+        assert.equal(await divider.count(), 1)
+        await page.reload()
+        await feed.locator(`[data-msg-id="${messageId(67)}"]`).getByText(label, { exact: true }).waitFor()
+        await page.waitForFunction(() => {
+          const feed = document.querySelector('.feed')
+          return feed.scrollHeight - feed.clientHeight - feed.scrollTop <= 2
+        })
+        assert.equal(await divider.count(), 0)
+      } finally { await page.close() }
+    })
+  }
   await t.test('bridge send appears during WebSocket reconnect and merges the legacy echo', async () => {
     const page = await browser.newPage()
     try {

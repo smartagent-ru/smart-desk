@@ -7,7 +7,8 @@ import { test, type TestContext } from 'node:test'
 import WebSocket from 'ws'
 import { loadConfig } from '../src/core/config.js'
 import { createServer } from '../src/server/index.js'
-import type { ChatSummary, HistoryMessage, UserAccount, UserProfile, UserRole } from '../src/shared/protocol.js'
+import type { ChatSummary, HistoryMessage, HistoryPage, UserAccount, UserProfile, UserRole } from '../src/shared/protocol.js'
+import { bridgeStage } from '../src/storage/db.js'
 import { createChat } from '../src/storage/history.js'
 import { fixture, png, scratch, until } from './helpers.mjs'
 
@@ -74,6 +75,38 @@ test('hybrid authentication gives priority to the hashed 30-day cookie session',
   const expiring = await login(member.username)
   db.prepare('UPDATE user_sessions SET expires_at=1 WHERE user_id=?').run(member.id)
   assert.equal((await get('/api/auth/me', { cookie: expiring.cookie })).statusCode, 401)
+})
+
+test('history opens around the first visible unread sequence and returns each reader’s position', async t => {
+  const { app, db, create, get, login } = await setup(t)
+  const { id } = createChat(db, { owner: 'operator', title: 'Unread fixture', profileId: 'default' })
+  const other = createChat(db, { owner: 'operator', title: 'Other fixture', profileId: 'default' })
+  await create('history-reader', 'viewer', [id])
+  const reader = { cookie: (await login('history-reader')).cookie }
+  const path = '/api/chats/' + id
+  const insert = db.prepare("INSERT INTO messages(id,chat_id,role,text,created_at,bridge_staging) VALUES (?,?,'assistant',?,?,?)")
+  const seenSeq = Number(insert.run('seen', id, 'Seen fixture', 1, 0).lastInsertRowid)
+  const preferences = await app.inject({ method: 'PUT', url: path + '/preferences', headers: reader, payload: { seen: true } })
+  assert.equal(preferences.json<ChatSummary>().seenSeq, seenSeq)
+  insert.run('other', other.id, 'Different chat', 2, 0)
+  insert.run('staged', id, 'Hidden bridge fixture', 3, bridgeStage.hidden)
+  const firstUnread = Number(insert.run('first', id, 'First unread', 4, 0).lastInsertRowid)
+  insert.run('next', id, 'Next unread', 5, 0)
+
+  const summary = async (headers: Record<string, string>) =>
+    (await get('/api/chats', headers)).json<ChatSummary[]>().find(chat => chat.id === id)!
+  assert.equal((await summary(reader)).seenSeq, seenSeq)
+  assert.equal((await summary(reader)).unread_count, 2)
+  assert.equal((await summary(proxy)).seenSeq, 0)
+  const around = (await get(`${path}/messages?afterSeq=${seenSeq}&limit=2`, reader)).json<HistoryPage>()
+  assert.equal(around.seenSeq, seenSeq)
+  assert.equal(around.anchorId, 'first')
+  assert.deepEqual(around.messages.map(message => message.seq), [seenSeq, firstUnread])
+  assert.equal(around.nextCursor, 'first')
+  const last = (await get(path + '/messages?after=' + around.nextCursor, reader)).json<HistoryPage>()
+  assert.equal(last.messages[0].id, 'next')
+  assert.equal(last.nextCursor, null)
+  assert.equal((await summary(reader)).unread_count, 2)
 })
 
 test('chat ACL covers both send routes, attachments, seen, websocket events and authors', async t => {

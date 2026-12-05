@@ -284,7 +284,7 @@ test('history anchors and cursor pagination, delegates and goal lifecycle', asyn
   assert.equal(jump.total, 65)
   assert.equal(jump.afterCount, 50)
   const empty = (await call({ url: path + '?after=history-64' })).json()
-  assert.deepEqual(empty, { messages: [], cursor: null, nextCursor: null, total: 65, afterCount: 0 })
+  assert.deepEqual(empty, { messages: [], cursor: null, nextCursor: null, total: 65, afterCount: 0, seenSeq: 0 })
   assert.equal((await call({ url: path + '?anchor=missing' })).statusCode, 404)
   const target = `/api/chats/${chat}/goal`
   assert.equal((await call({ method: 'POST', url: target, payload: { text: 'Synthetic goal' } })).json().status, 'active')
