@@ -1,0 +1,45 @@
+import activities from './activity-tools.json' with { type: 'json' }
+
+type ToolInput = Record<string, unknown> | string
+
+function withDetail(label: string, detail?: string, separator = ': ') {
+  return detail ? label + separator + detail : label
+}
+
+export function formatToolActivity(name: string, input?: ToolInput): string {
+  const lowerName = name.toLowerCase()
+  const kind = (Object.keys(activities) as (keyof typeof activities)[])
+    .find(key => activities[key].names.some(alias => alias === lowerName)) ?? 'other'
+  const { label } = activities[kind]
+  const field = (...keys: string[]) => {
+    if (!input || typeof input === 'string') return undefined
+    for (const key of keys) {
+      const value = input[key]
+      if (typeof value === 'string' && value.trim()) return value.trim()
+    }
+  }
+  const raw = typeof input === 'string' ? input.trim() : undefined
+  const path = field('file_path', 'filePath', 'path', 'TargetFile', 'AbsolutePath', 'FilePath', 'DirectoryPath', 'SearchDirectory', 'SearchPath')
+  const basename = (value?: string) => value?.split(/[\\/]/).filter(Boolean).at(-1)
+
+  if (kind === 'read' || kind === 'edit' || kind === 'write') return withDetail(label, basename(path ?? raw), ' ')
+  if (kind === 'command') {
+    const detail = field('toolSummary', 'description') ?? field('command', 'CommandLine') ?? raw
+    return withDetail(label, detail?.split(/\r?\n/, 1)[0].slice(0, 90))
+  }
+  if (kind === 'codeSearch') {
+    return withDetail(label, field('pattern', 'Pattern', 'query', 'Query') ?? basename(path) ?? raw)
+  }
+  if (kind === 'webSearch') return withDetail(label, field('query', 'Query', 'url', 'URL') ?? raw)
+  if (kind === 'agent') return withDetail(label, field('Role', 'description') ?? raw)
+  return withDetail(label, name)
+}
+
+export function estimateProgress({ elapsedMs, stepCount = 0, action }: {
+  elapsedMs: number; stepCount?: number; action: string
+}): number {
+  const elapsed = 1 - Math.exp(-Math.max(0, elapsedMs) / 45_000)
+  const estimate = 6 + 59 * elapsed + Math.min(24, Math.max(0, stepCount) * 4)
+  const answer = action.startsWith('Пишет ответ') ? 82 + 14 * elapsed : 6
+  return Math.min(96, Math.round(Math.max(estimate, answer)))
+}

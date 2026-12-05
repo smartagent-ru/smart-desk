@@ -150,6 +150,8 @@ function Workspace({ account, signOut, refreshAccount }: {
   const draft = id ? book.get(id) : emptyDraft
   const chat = chats.find(chat => chat.id === id)
   const progress = chat?.progress ?? null
+  const legacyProgress = chat?.liveStatus?.state === 'running' ? chat.liveStatus : undefined
+  const activity = progress ?? (legacyProgress && { ...legacyProgress, action: legacyProgress.action || legacyProgress.label })
   const running = Boolean(chat && isRunning(chat))
   const activeQueue = queue?.chatId === id ? queue.value : undefined
   const belowCount = belowInDom + (page.afterCount ?? 0)
@@ -1081,8 +1083,7 @@ function Workspace({ account, signOut, refreshAccount }: {
 
         {canWrite && chat && activeQueue && <WaitingQueue key={id} id={id} value={activeQueue}
           refresh={() => refreshQueue(id)} report={report} />}
-        {chat && running && <ProgressBar key={progress?.ticket ?? id} action={liveAction(chat)}
-          startedAt={progress?.startedAt ?? chat.liveStatus?.startedAt} now={now} progress={progress}
+        {activity && <ProgressBar key={`${progress?.ticket ?? id}:${activity.startedAt ?? ''}`} activity={activity} now={now}
           stop={canWrite && progress ? () => { void api.stop(id, progress.ticket).catch(report) } : undefined} />}
         {canWrite ? <footer class="composer-wrap"><div class="composer">
           {id && book.conflicted(id) && <div class="banner banner--offline" role="status">

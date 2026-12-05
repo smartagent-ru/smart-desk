@@ -535,7 +535,7 @@ export class Queue {
         await this.dispatchBridge(row)
         continue
       }
-      const progress = { ticket: row.ticket, startedAt: row.started_at!, action: 'Запускаем агент',
+      const progress = { ticket: row.ticket, startedAt: row.started_at!, action: 'Думает…',
         stepCount: 0, activeToolCount: 0 }
       const segment = this.segment(chatId)
       this.db.prepare('UPDATE messages SET segment_id=? WHERE id=?').run(segment.id, row.message_id)
@@ -669,6 +669,10 @@ export class Queue {
         this.publish(this.get(active.row.ticket))
       })
     } else if (event.type === 'textDelta') {
+      if (active.progress.action !== 'Пишет ответ…') {
+        active.progress.action = 'Пишет ответ…'
+        this.hub.append(chatId, 'progress', active.progress)
+      }
       worker.delta += event.text
       worker.flush ??= setTimeout(() => {
         worker.flush = undefined

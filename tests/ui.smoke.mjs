@@ -371,9 +371,10 @@ bridge_send_command = ${JSON.stringify([process.execPath, bridgeScript, bridgeTr
         await feed.evaluate(element => element.scrollTo({ top: (element.scrollHeight - element.clientHeight) / 2, behavior: 'instant' }))
         await page.waitForFunction(() => {
           const pill = document.querySelector('.jump-bottom')
-          return Math.abs(Number(pill?.dataset.progress) - 50) < 1
+          const fill = pill?.querySelector('.jump-bottom__fill')
+          return fill && Math.abs(Number(pill.dataset.progress) - 50) < 1 &&
+            /^inset\(0px [45]\d(?:\.\d+)?% 0px 0px\)$/.test(getComputedStyle(fill).clipPath)
         })
-        assert.match(await jump.locator('.jump-bottom__fill').evaluate(fill => getComputedStyle(fill).clipPath), /^inset\(0px [45]\d(?:\.\d+)?% 0px 0px\)$/)
         await jump.click()
         await jump.waitFor({ state: 'hidden' })
         assert.ok(await feed.evaluate(element => element.scrollHeight - element.clientHeight - element.scrollTop <= 2))
@@ -531,7 +532,9 @@ bridge_send_command = ${JSON.stringify([process.execPath, bridgeScript, bridgeTr
           await page.getByRole('button', { name: 'Отправить сообщение' }).click()
           const directProgress = page.locator('.live-progress')
           await directProgress.getByRole('button', { name: 'Остановить текущий ход' }).waitFor()
-          await directProgress.locator('.live-progress__track').waitFor()
+          await directProgress.getByRole('status').getByText('Выполняет команду: npm run build').waitFor()
+          await directProgress.getByText('Ход 2 ·').waitFor()
+          await directProgress.getByRole('progressbar', { name: 'Прогноз выполнения хода' }).waitFor()
           await feed.locator('article:not(.msg--streaming)').getByText(/^Изображение прочитано/).waitFor()
           await feed.getByText('Доставлено', { exact: true }).last().waitFor()
           await page.getByRole('button', { name: 'Открыть изображение' }).last().click()
@@ -776,12 +779,14 @@ bridge_send_command = ${JSON.stringify([process.execPath, bridgeScript, bridgeTr
       assert.equal(await card.count(), 0)
       const header = page.locator('.chat-header__left')
       const progress = page.locator('.live-progress')
-      const timer = progress.locator('.mono-num')
+      const timer = progress.locator('.live-progress__timer')
+      const bar = progress.getByRole('progressbar', { name: 'Прогноз выполнения хода' })
       const publish = status => writeFile(bridgeStatus, JSON.stringify({ 'native-fixture': status }))
       const apiStatus = async () => (await proxyFetch(address + '/api/chats').then(response => response.json()))
         .find(chat => chat.id === 'smoke-bridge').liveStatus
       const startedAt = Date.now() - 10_000
-      const active = { state: 'running', label: 'Работает', action: 'Думает…', startedAt, delegates: 2 }
+      const active = { state: 'running', label: 'Думает…', action: 'Думает…', startedAt, delegates: 2,
+        stepCount: 1, activeToolCount: 0 }
       await publish(active)
       await card.locator('.pulse-dot[title="Думает…"]').waitFor()
       await header.locator('.bridge-badge + .live-badge[title="Думает…"]').waitFor()
@@ -789,17 +794,33 @@ bridge_send_command = ${JSON.stringify([process.execPath, bridgeScript, bridgeTr
         await scope.getByRole('img', { name: 'Запущено делегатов: 2' }).waitFor()
       }
       await progress.getByRole('status').getByText('Думает…').waitFor()
-      await progress.locator('.live-progress__track').waitFor()
+      await bar.waitFor()
       assert.equal(await progress.getByRole('button', { name: 'Остановить текущий ход' }).count(), 0)
       const elapsed = await timer.innerText()
       assert.match(elapsed, /^00:1\d$/)
       await timer.filter({ hasNotText: elapsed }).waitFor()
       assert.deepEqual(await apiStatus(), active)
 
-      const tool = { ...active, action: 'Выполняет fixture_tool…' }
+      const earlierPct = Number(await bar.getAttribute('aria-valuenow'))
+      await publish({ ...active, stepCount: 3 })
+      await progress.getByText('Ход 3 ·').waitFor()
+      assert.ok(Number(await bar.getAttribute('aria-valuenow')) > earlierPct)
+
+      const action = 'Читает файл main.tsx'
+      const tool = { ...active, label: action, action, stepCount: 4, activeToolCount: 1 }
       await publish(tool)
       await progress.getByRole('status').getByText(tool.action).waitFor()
       assert.deepEqual(await apiStatus(), tool)
+      for (const [width, height] of [[390, 844], [800, 860], [1440, 900]]) {
+        await page.setViewportSize({ width, height })
+        assert.ok(await progress.evaluate(element => element.scrollWidth <= element.clientWidth))
+        const [pct, fillWidth] = await bar.evaluate(element => [
+          Number(element.getAttribute('aria-valuenow')), element.querySelector('.live-progress__bar').style.width
+        ])
+        assert.ok(pct >= 6 && pct <= 96)
+        assert.equal(fillWidth, `${pct}%`)
+      }
+      await page.setViewportSize({ width: 800, height: 860 })
 
       await publish({ ...tool, startedAt: startedAt - 60_000 })
       await timer.filter({ hasText: /^01:/ }).waitFor()

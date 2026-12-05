@@ -1,5 +1,6 @@
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
+import { formatToolActivity } from '../core/activity.js'
 import type { Profile } from '../core/config.js'
 import { cliEnv, DriverEvents, imageData, isImageAttachment, promptText, Stdio, type JsonFrame } from './transport.js'
 import type { Capabilities, Driver, DriverSession, NativeSession, SessionSpec, TurnInput } from './types.js'
@@ -25,7 +26,7 @@ export class ClaudeDriver implements Driver {
 }
 
 type Turn = { id: string; io?: Stdio; staged: boolean; initialized?: boolean; stopped: boolean; accepted: boolean; text: string;
-  messages: Map<string, string>; tools: Set<string>; seenTools: Set<string>; used?: number; terminal?: JsonFrame }
+  messages: Map<string, string>; tools: Set<string>; steps: Map<string, string>; messageId?: string; used?: number; terminal?: JsonFrame }
 
 class ClaudeSession implements DriverSession {
   private readonly output: DriverEvents
@@ -40,7 +41,7 @@ class ClaudeSession implements DriverSession {
   async send(input: TurnInput) {
     if (this.closed || this.turn) throw new Error('Claude session is unavailable')
     const turn: Turn = { id: input.id, staged: false, stopped: false, accepted: false, text: '',
-      messages: new Map(), tools: new Set(), seenTools: new Set() }
+      messages: new Map(), tools: new Set(), steps: new Map() }
     this.turn = turn
     const text = promptText(input)
     const images = await Promise.all(input.attachments.filter(isImageAttachment).map(async file =>
@@ -71,13 +72,20 @@ class ClaudeSession implements DriverSession {
     const id = block.type === 'tool_use' ? block.id : block.tool_use_id
     if (typeof id !== 'string') return
     if (block.type === 'tool_use') {
-      if (turn.seenTools.has(id)) return
-      turn.seenTools.add(id)
-      turn.tools.add(id)
-    } else turn.tools.delete(id)
-    this.output.emit({ type: 'toolStep', turnId: turn.id, action: typeof block.name === 'string' ? block.name : block.type === 'tool_use' ? 'Инструмент' : 'Результат инструмента',
-      stepCount: turn.seenTools.size, activeToolCount: turn.tools.size,
-      step: block.type === 'tool_use' ? { id, kind: 'tool_use' } : undefined })
+      if (!turn.steps.has(id)) turn.tools.add(id)
+      this.step(turn, id, 'tool_use', formatToolActivity(block.name ?? 'инструмент', block.input))
+    } else {
+      turn.tools.delete(id)
+      this.output.emit({ type: 'toolStep', turnId: turn.id, action: 'Анализирует результат…',
+        stepCount: turn.steps.size, activeToolCount: turn.tools.size })
+    }
+  }
+
+  private step(turn: Turn, id: string, kind: 'tool_use' | 'thinking', action: string) {
+    if (turn.steps.get(id) === action) return
+    turn.steps.set(id, action)
+    this.output.emit({ type: 'toolStep', turnId: turn.id, action,
+      stepCount: turn.steps.size, activeToolCount: turn.tools.size, step: { id, kind } })
   }
 
   private usage(turn: Turn, usage?: JsonFrame, limit: number | null = null) {
@@ -102,6 +110,7 @@ class ClaudeSession implements DriverSession {
     if (frame.type === 'stream_event') {
       const event = frame.event
       if (event?.type === 'message_start') {
+        turn.messageId = event.message?.id
         this.accept(turn, event.message?.id)
         this.usage(turn, event.message?.usage)
       } else if (event?.type === 'content_block_delta' && event.delta?.type === 'text_delta'
@@ -110,9 +119,7 @@ class ClaudeSession implements DriverSession {
         turn.text += event.delta.text
         this.output.emit({ type: 'textDelta', turnId: turn.id, text: event.delta.text })
       } else if (event?.type === 'content_block_start' && event.content_block?.type === 'thinking') {
-        this.output.emit({ type: 'toolStep', turnId: turn.id, action: 'Анализ задачи',
-          stepCount: turn.seenTools.size, activeToolCount: turn.tools.size,
-          step: { id: `thinking:${event.index}`, kind: 'thinking' } })
+        this.step(turn, `thinking:${turn.messageId ?? ''}:${event.index}`, 'thinking', 'Думает…')
       } else if (event?.type === 'content_block_start' && event.content_block?.type === 'tool_use') {
         this.accept(turn)
         this.tool(turn, event.content_block)
@@ -121,7 +128,12 @@ class ClaudeSession implements DriverSession {
       if (!frame.error) this.accept(turn, frame.message.id ?? frame.uuid)
       const text = frame.message.content.filter((block: JsonFrame) => block.type === 'text').map((block: JsonFrame) => block.text).join('')
       if (text) turn.messages.set(frame.message.id ?? frame.uuid ?? String(turn.messages.size), text)
-      for (const block of frame.message.content) if (block.type === 'tool_use') this.tool(turn, block)
+      for (const [index, block] of frame.message.content.entries()) {
+        if (block.type === 'tool_use') this.tool(turn, block)
+        if (block.type === 'thinking') {
+          this.step(turn, `thinking:${frame.message.id ?? turn.messageId ?? ''}:${index}`, 'thinking', 'Думает…')
+        }
+      }
       this.usage(turn, frame.message.usage)
     } else if (frame.type === 'user' && Array.isArray(frame.message?.content)) {
       for (const block of frame.message.content) if (block.type === 'tool_result') this.tool(turn, block)

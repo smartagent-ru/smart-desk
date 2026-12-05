@@ -473,7 +473,7 @@ test('Wave 1: concise thinking and tool summaries survive reopening SQLite', asy
   await send(chat, 'wave-question sample', 'steps')
   const assistant = await until(async () => (await messages(chat)).find(row => row.role === 'assistant'))
   assert.ok(assistant.text.startsWith(answerPrefix))
-  const steps = [{ kind: 'thinking', label: 'Анализ задачи' }, { kind: 'tool_use', label: 'fixture_tool' }]
+  const steps = [{ kind: 'thinking', label: 'Думает…' }, { kind: 'tool_use', label: 'Выполняет: fixture_tool' }]
   assert.deepEqual(assistant.toolSteps, steps)
   const reopened = openDb(directory)
   try {

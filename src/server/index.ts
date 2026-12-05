@@ -152,7 +152,8 @@ export async function createServer(config: Config, driver?: Driver) {
         const before = previous.get(id)
         const after = next.get(id)
         return before?.state !== after?.state || before?.label !== after?.label ||
-          before?.action !== after?.action || before?.startedAt !== after?.startedAt || before?.delegates !== after?.delegates
+          before?.action !== after?.action || before?.startedAt !== after?.startedAt || before?.delegates !== after?.delegates ||
+          before?.stepCount !== after?.stepCount || before?.activeToolCount !== after?.activeToolCount
       })
       if (!changed.length) return
       const changedIds = new Set(changed)
@@ -269,7 +270,8 @@ export async function createServer(config: Config, driver?: Driver) {
     const bridgeStatus = bridgeNativeId === undefined ? undefined : legacyStatuses.get(bridgeNativeId)
     const delegates = (queue.liveDelegates(chat.id)?.size ?? 0) + (bridgeStatus?.delegates ?? 0)
     const liveStatus: LiveStatus = progress
-      ? { state: 'running', label: progress.action || 'Работает', action: progress.action, startedAt: progress.startedAt }
+      ? { state: 'running', label: progress.action, action: progress.action, startedAt: progress.startedAt,
+        stepCount: progress.stepCount, activeToolCount: progress.activeToolCount }
       : bridgeStatus ?? (processState === 'asleep' ? { state: 'stopped', label: 'Остановился' }
         : { state: 'idle', label: 'Ожидает' })
     return { id: chat.id, title: chat.title, profileId: chat.profile_id, profileLabel: profile?.label ?? chat.profile_id,

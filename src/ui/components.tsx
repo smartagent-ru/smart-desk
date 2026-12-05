@@ -1,7 +1,8 @@
 import { Marked } from 'marked'
 import { useLayoutEffect, useRef, useState } from 'preact/hooks'
 import { absoluteFilePath, fileLinkPath } from '../shared/protocol'
-import type { AttachmentInfo, HistoryMessage, Progress, Receipt } from '../shared/protocol'
+import { estimateProgress } from '../core/activity'
+import type { AttachmentInfo, HistoryMessage, LiveStatus, Receipt } from '../shared/protocol'
 import { imageUrl } from './api'
 
 const paths = {
@@ -241,21 +242,28 @@ export function Message({ entry, jump, reply, retry, showImage, copy, copyLink, 
   </article>
 }
 
-export function ProgressBar({ action, startedAt, now, progress, stop }: {
-  action: string; startedAt?: number; now: number; progress: Progress | null; stop?: () => void
+export function ProgressBar({ activity, now, stop }: {
+  activity: Pick<LiveStatus, 'action' | 'startedAt' | 'stepCount' | 'activeToolCount'>
+  now: number; stop?: () => void
 }) {
   const firstSeen = useRef(Date.now())
+  const highest = useRef(0)
+  const { action = 'Думает…', startedAt, stepCount = 0, activeToolCount } = activity
+  const elapsedMs = now - (startedAt ?? firstSeen.current)
+  const pct = Math.max(highest.current, estimateProgress({ elapsedMs, stepCount, action }))
+  highest.current = pct
   return <div class="live-progress">
-    <div class="live-progress__track" aria-hidden="true" />
     <div class="live-progress__main"><span class="pulse-dot" aria-hidden="true" />
-      <div class="live-progress__text"><span class="live-progress__action" role="status">{action}</span>
-        <span class="live-progress__meta">
-          {progress && progress.stepCount > 0 && <span>Шаг {progress.stepCount} · </span>}
-          {progress && progress.activeToolCount > 0 && <span>Инструменты {progress.activeToolCount} · </span>}
-          <span class="mono-num">{duration(now - (startedAt ?? firstSeen.current))}</span>
-        </span>
-      </div>
+      <span class="live-progress__action" role="status" title={action}>{action}</span>
     </div>
+    <span class="live-progress__meta" title={activeToolCount ? `Активные инструменты: ${activeToolCount}` : undefined}>
+      {stepCount > 0 && <span>Ход {stepCount} · </span>}
+      <span class="mono-num">{pct}%</span><span aria-hidden="true">·</span>
+      <span class="mono-num live-progress__timer">{duration(elapsedMs)}</span>
+    </span>
     {stop && <button class="stop-btn" onClick={stop} aria-label="Остановить текущий ход"><span aria-hidden="true">■</span> Стоп</button>}
+    <div class="live-progress__track" role="progressbar" aria-label="Прогноз выполнения хода" aria-valuenow={pct}>
+      <div class="live-progress__bar" style={{ width: `${pct}%` }} />
+    </div>
   </div>
 }

@@ -3,6 +3,7 @@ import { EventEmitter, on } from 'node:events'
 import { createInterface } from 'node:readline'
 import { promisify } from 'node:util'
 import { setTimeout as delay } from 'node:timers/promises'
+import { formatToolActivity } from '../core/activity.js'
 import { cliEnv, isImageAttachment, promptText } from './transport.js'
 import type { Profile } from '../core/config.js'
 import type { Capabilities, Driver, DriverEvent, DriverSession, NativeSession, SessionSpec as Spec, TurnInput } from './types.js'
@@ -31,7 +32,7 @@ export class AgyDriver implements Driver {
 
 type Turn = {
   input: TurnInput; accepted: boolean; work: boolean; stopped: boolean; written: boolean
-  attempts: number; text: string; steps: Set<number>; tools: Set<number>
+  attempts: number; text: string; steps: Set<number>; tools: Set<number>; toolActions: Map<number, string>
 }
 type Process = {
   child: ChildProcessWithoutNullStreams
@@ -104,7 +105,7 @@ class AgySession implements DriverSession {
   async send(input: TurnInput) {
     if (this.closed || this.turn || this.restarting) throw new Error('Session is unavailable')
     const turn: Turn = { input, accepted: false, work: false, stopped: false, written: false,
-      attempts: 0, text: '', steps: new Set(), tools: new Set() }
+      attempts: 0, text: '', steps: new Set(), tools: new Set(), toolActions: new Map() }
     this.turn = turn
     await this.write(turn)
   }
@@ -156,17 +157,27 @@ class AgySession implements DriverSession {
     if (step.step_type === 'user_input' && step.state === 'DONE') this.accept(id)
     if (step.step_type !== 'user_input') turn.work = true
     if (index !== undefined) turn.steps.add(index)
-    const tool = typeof step.tool_name === 'string' ? step.tool_name : ''
-    if (step.step_type === 'tool' && index !== undefined) {
+    const tool = step.step_type === 'tool'
+    if (tool && index !== undefined) {
       if (step.state === 'ACTIVE') turn.tools.add(index)
       else turn.tools.delete(index)
     }
     const thinking = step.step_type === 'thinking' || step.step_type === 'reasoning'
-    const action = thinking ? 'Анализ задачи' : tool || (step.step_type === 'tool' ? 'Инструмент' :
-      step.step_type === 'user_input' ? 'Запрос принят' : 'Агент работает')
+    let action = step.step_type === 'agent_response' ? 'Пишет ответ…' : 'Думает…'
+    if (tool) {
+      const input = step.tool_input ?? step.tool_args ?? step.tool_arguments ?? step.input ?? step.arguments
+      const summary = step.toolSummary ?? step.tool_summary
+      const details = typeof input === 'string' && !summary ? input
+        : { ...step, ...(typeof input === 'string' ? { command: input } : input as Record<string, unknown>), toolSummary: summary }
+      const name = typeof step.tool_name === 'string' ? step.tool_name : 'инструмент'
+      const formatted = formatToolActivity(name, details)
+      const previous = index !== undefined ? turn.toolActions.get(index) : undefined
+      action = previous && (name === 'инструмент' || formatted === formatToolActivity(name)) ? previous : formatted
+      if (index !== undefined) turn.toolActions.set(index, action)
+    }
     this.emit({ type: 'toolStep', action,
       stepCount: turn.steps.size, activeToolCount: turn.tools.size,
-      step: index !== undefined && (thinking || step.step_type === 'tool')
+      step: index !== undefined && (thinking || tool)
         ? { id: String(index), kind: thinking ? 'thinking' : 'tool_use' } : undefined })
     if (typeof step.text_delta === 'string' && step.text_delta && step.step_type === 'agent_response') {
       turn.text += step.text_delta

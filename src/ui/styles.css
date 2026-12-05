@@ -1492,16 +1492,24 @@ textarea:focus-visible,
 .live-progress__track {
   position: absolute;
   inset: auto 0 0;
-  height: 2px;
+  height: 3px;
   background: var(--status-ok-bg);
 }
 
-.live-progress__track::after {
+.live-progress__bar {
+  height: 100%;
+  overflow: hidden;
+  border-radius: var(--r-pill);
+  background: var(--ok);
+  transition: width 0.45s ease-out;
+}
+
+.live-progress__bar::after {
   content: "";
   display: block;
   width: 40%;
   height: 100%;
-  background: linear-gradient(90deg, transparent, var(--ok), transparent);
+  background: linear-gradient(90deg, transparent, rgb(255 255 255 / 55%), transparent);
   animation: progress-shimmer 1.8s linear infinite;
 }
 
@@ -1515,6 +1523,7 @@ textarea:focus-visible,
   align-items: center;
   gap: var(--sp-2);
   min-width: 0;
+  flex: 1;
 }
 
 .pulse-dot {
@@ -1529,14 +1538,6 @@ textarea:focus-visible,
 @keyframes pulse {
   0%, 100% { opacity: 1; transform: scale(1); }
   50% { opacity: 0.45; transform: scale(0.84); }
-}
-
-.live-progress__text {
-  display: flex;
-  align-items: baseline;
-  flex-wrap: wrap;
-  gap: 4px 8px;
-  min-width: 0;
 }
 
 .live-progress__action {
@@ -1556,12 +1557,15 @@ textarea:focus-visible,
   align-items: center;
   gap: 5px;
   flex-shrink: 0;
+  white-space: nowrap;
 }
 
 .stop-btn {
   display: inline-flex;
   align-items: center;
   gap: 5px;
+  min-height: 44px;
+  justify-content: center;
   padding: 6px 11px;
   border-radius: var(--r-md);
   background: var(--status-err-bg);
@@ -2352,7 +2356,8 @@ textarea:focus-visible,
   .live-progress {
     margin: 0 var(--sp-2);
     width: calc(100% - 16px);
-    padding: 8px 10px;
+    padding: 4px 8px;
+    gap: var(--sp-2);
   }
 
   .composer-wrap {

@@ -5,6 +5,8 @@ import type { LiveStatus } from '../shared/protocol.js'
 import type { Db } from '../storage/db.js'
 
 const exec = promisify(execFile)
+const readCount = (value: unknown) =>
+  typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : undefined
 
 export async function readLegacyStatuses([command, ...args]: string[], signal: AbortSignal) {
   const { stdout } = await exec(command, args, { timeout: 4000, signal, shell: false })
@@ -13,15 +15,19 @@ export async function readLegacyStatuses([command, ...args]: string[], signal: A
   const statuses = new Map<string, LiveStatus>()
   for (const [id, value] of Object.entries(snapshot)) {
     if (!value || typeof value !== 'object') continue
-    const { state, label, action, startedAt, delegates } = value as Record<string, unknown>
+    const { state, label, action, startedAt, ...counts } = value as Record<string, unknown>
     if ((state !== 'running' && state !== 'delegate' && state !== 'idle' && state !== 'stopped') || typeof label !== 'string') continue
-    const count = typeof delegates === 'number' && Number.isSafeInteger(delegates) && delegates >= 0 ? delegates : undefined
+    const delegates = readCount(counts.delegates)
+    const stepCount = readCount(counts.stepCount)
+    const activeToolCount = readCount(counts.activeToolCount)
     statuses.set(id, {
       state: state === 'delegate' ? 'idle' : state,
       label,
       ...(typeof action === 'string' && { action }),
       ...(typeof startedAt === 'number' && Number.isSafeInteger(startedAt) && startedAt > 0 && { startedAt }),
-      ...(state === 'delegate' ? { delegates: Math.max(1, count ?? 0) } : count !== undefined && { delegates: count })
+      ...(stepCount !== undefined && { stepCount }),
+      ...(activeToolCount !== undefined && { activeToolCount }),
+      ...(state === 'delegate' ? { delegates: Math.max(1, delegates ?? 0) } : delegates !== undefined && { delegates })
     })
   }
   return statuses

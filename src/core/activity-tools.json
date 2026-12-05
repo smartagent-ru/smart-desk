@@ -1,0 +1,10 @@
+{
+  "read": { "label": "Читает файл", "names": ["read", "read_file", "view_file"] },
+  "edit": { "label": "Правит файл", "names": ["edit", "edit_file", "replace_file_content", "multi_replace_file_content"] },
+  "write": { "label": "Записывает файл", "names": ["write", "write_file", "write_to_file"] },
+  "command": { "label": "Выполняет команду", "names": ["bash", "run_command", "exec_command", "shell"] },
+  "codeSearch": { "label": "Ищет в коде", "names": ["grep", "grep_search", "glob", "find_by_name", "list_dir"] },
+  "webSearch": { "label": "Ищет в интернете", "names": ["websearch", "search_web", "webfetch"] },
+  "agent": { "label": "Запускает помощника", "names": ["agent", "invoke_subagent"] },
+  "other": { "label": "Выполняет", "names": [] }
+}

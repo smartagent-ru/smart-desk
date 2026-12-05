@@ -49,7 +49,10 @@ for await (const line of createInterface({ input: process.stdin })) {
   if (content.startsWith('stop-me')) await sleep(9000)
   if (content.startsWith('wave-question')) step(index++, 'thinking', 'DONE', { text: 'synthetic private trace' })
   const toolIndex = index++
-  step(toolIndex, 'tool', 'ACTIVE', { tool_name: 'fixture_tool' })
+  const tool = content.startsWith('slow')
+    ? { tool_name: 'run_command', tool_input: { CommandLine: 'npm run build' } }
+    : { tool_name: 'fixture_tool' }
+  step(toolIndex, 'tool', 'ACTIVE', tool)
   if (content.startsWith('delegate')) {
     step(index++, 'tool', 'ACTIVE', { subagent_info: { subagents: [{ conversation_id: 'fixture-delegate', title: 'Проверка' }] } })
     step(index++, 'tool', 'DONE', { subagent_info: { subagents: [
@@ -72,7 +75,7 @@ for await (const line of createInterface({ input: process.stdin })) {
   }
   const document = content.split('\n').find(text => /[a-f0-9]{64}\.txt$/.test(text))
   if (document) answer = 'Документ прочитан: ' + readFileSync(document, 'utf8')
-  step(toolIndex, 'tool', 'DONE', { tool_name: 'fixture_tool' })
+  step(toolIndex, 'tool', 'DONE', { tool_name: tool.tool_name })
   step(index++, 'agent_response', 'ACTIVE', { text_delta: answer.slice(0, 10) })
   await sleep(content.startsWith('slow') ? 180 : 60)
   step(index++, 'agent_response', 'DONE', { text_delta: answer.slice(10), usage: { input_tokens: 300, context_limit: 1000 } })

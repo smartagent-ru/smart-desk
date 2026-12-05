@@ -5,6 +5,7 @@ import { EventEmitter, once } from 'node:events'
 import { mkdtemp, readFile, rm } from 'node:fs/promises'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
+import { formatToolActivity } from '../core/activity.js'
 import type { Profile } from '../core/config.js'
 import type { Account, Goal } from '../shared/protocol.js'
 import { cliEnv, DriverEvents, isImageAttachment, promptText, Stdio, type JsonFrame } from './transport.js'
@@ -15,6 +16,17 @@ export const codexCapabilities: Capabilities = { lifecycle: 'shared-process', re
 const approvals = new Set(['item/commandExecution/requestApproval', 'item/fileChange/requestApproval',
   'item/permissions/requestApproval'])
 const exec = promisify(execFile)
+
+function itemActivity(item: JsonFrame) {
+  switch (item.type) {
+    case 'commandExecution': return formatToolActivity('Bash', item)
+    case 'fileChange': return formatToolActivity('Edit', { path: item.changes?.[0]?.path })
+    case 'webSearch': return formatToolActivity('WebSearch', item)
+    case 'collabAgentToolCall': return formatToolActivity('Agent', { description: item.prompt ?? item.tool })
+    case 'reasoning': return 'Думает…'
+    default: return formatToolActivity(item.tool ?? item.type, item.arguments)
+  }
+}
 
 export class CodexDriver implements Driver {
   private readonly profiles = new Map<string, Connection>()
@@ -362,12 +374,16 @@ class CodexSession implements DriverSession {
     } else if (method === 'item/completed' && p.item?.type === 'agentMessage' && typeof p.item.text === 'string') {
       turn.messages.set(p.item.id, p.item.text)
     } else if ((method === 'item/started' || method === 'item/completed') && p.item && turnId
-      && ['commandExecution', 'fileChange', 'mcpToolCall', 'webSearch', 'dynamicToolCall', 'reasoning'].includes(p.item.type)) {
-      if (method === 'item/started') { turn.steps++; turn.tools.add(p.item.id) }
+      && ['commandExecution', 'fileChange', 'mcpToolCall', 'webSearch', 'dynamicToolCall', 'collabAgentToolCall', 'reasoning'].includes(p.item.type)) {
+      const thinking = p.item.type === 'reasoning'
+      if (method === 'item/started') {
+        turn.steps++
+        if (!thinking) turn.tools.add(p.item.id)
+      }
       else turn.tools.delete(p.item.id)
-      this.output.emit({ type: 'toolStep', turnId, action: p.item.type === 'reasoning' ? 'Анализ задачи' : p.item.type,
+      this.output.emit({ type: 'toolStep', turnId, action: itemActivity(p.item),
         stepCount: turn.steps, activeToolCount: turn.tools.size, step: method === 'item/started'
-          ? { id: p.item.id, kind: p.item.type === 'reasoning' ? 'thinking' : 'tool_use' } : undefined })
+          ? { id: p.item.id, kind: thinking ? 'thinking' : 'tool_use' } : undefined })
     } else if (method === 'turn/completed') {
       const text = [...turn.messages.values()].join('\n\n') || turn.text
       if (turnId) {
