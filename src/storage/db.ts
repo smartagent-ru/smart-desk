@@ -3,7 +3,7 @@ import { mkdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { answerPrefix } from '../shared/protocol.js'
 
-const migrations = [`
+const migrations: (string | ((db: DatabaseSync) => void))[] = [`
   CREATE TABLE chats (
     id TEXT PRIMARY KEY, title TEXT NOT NULL, owner TEXT NOT NULL,
     profile_id TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
@@ -116,7 +116,16 @@ const migrations = [`
   );
   CREATE INDEX scheduled_due ON scheduled_messages(run_at,id) WHERE status='pending';
   CREATE INDEX scheduled_chat ON scheduled_messages(chat_id,owner,run_at);
-`]
+`, db => {
+  for (const table of ['chats', 'folders']) {
+    if (!db.prepare(`PRAGMA table_info(${table})`).all().some(column => column.name === 'sort_order')) {
+      db.exec(`ALTER TABLE ${table} ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 0`)
+    }
+  }
+  if (!db.prepare('PRAGMA table_info(folders)').all().some(column => column.name === 'updated_at')) {
+    db.exec('ALTER TABLE folders ADD COLUMN updated_at INTEGER NOT NULL DEFAULT 0')
+  }
+}]
 
 export function transaction<T>(db: DatabaseSync, run: () => T): T {
   db.exec('BEGIN IMMEDIATE')
@@ -131,14 +140,20 @@ export function transaction<T>(db: DatabaseSync, run: () => T): T {
 }
 export function openDb(dataDir: string) {
   if (dataDir !== ':memory:') mkdirSync(dataDir, { recursive: true, mode: 0o700 })
-  const db = new DatabaseSync(dataDir === ':memory:' ? dataDir : join(dataDir, 'cockpit.db'))
+  return openDbFile(dataDir === ':memory:' ? dataDir : join(dataDir, 'cockpit.db'))
+}
+
+export function openDbFile(path: string) {
+  const db = new DatabaseSync(path)
   try {
     db.exec('PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;')
     transaction(db, () => {
       const current = Number(db.prepare('PRAGMA user_version').get()?.user_version)
       if (current > migrations.length) throw new Error('Database schema is newer than this application')
       for (let index = current; index < migrations.length; index++) {
-        db.exec(migrations[index])
+        const migration = migrations[index]
+        if (typeof migration === 'string') db.exec(migration)
+        else migration(db)
         db.exec(`PRAGMA user_version=${index + 1}`)
       }
     })

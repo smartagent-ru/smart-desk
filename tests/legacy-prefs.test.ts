@@ -4,6 +4,7 @@ import { mkdir, readFile, readdir, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { promisify } from 'node:util'
+import { DatabaseSync } from 'node:sqlite'
 import { importJsonl } from '../src/adapters/legacy-jsonl.js'
 import { loadConfig } from '../src/core/config.js'
 import { openDb } from '../src/storage/db.js'
@@ -83,4 +84,56 @@ format = "codex"
   await assert.rejects(run(), /pinned sessions could not be resolved/)
   assert.equal(await readFile(configFile, 'utf8'), after)
   assert.equal((await readdir(directory)).filter(name => name.includes('.bak-')).length, 1)
+})
+
+test('Legacy folders and short names import through explicit CLI paths', async t => {
+  const { directory, clean } = await scratch()
+  t.after(clean)
+  const paths = Object.fromEntries(['prefs', 'pinned', 'folders', 'names', 'config', 'db']
+    .map(key => [key, join(directory, key)]))
+  const ids = ['fixture-first', 'fixture-second', 'fixture-unfiled']
+  const project = join(directory, 'projects')
+  await mkdir(project)
+  const prefs = JSON.stringify(Object.fromEntries(ids.map(id => [id, { title: `Long system title for ${id}` }])))
+  const folders = JSON.stringify({
+    folders: [{ id: 'target', name: 'Проект' }, { id: 'empty', name: 'Избранное' }],
+    assignments: { [ids[0]]: 'target', [ids[1]]: 'target' },
+    orders: { target: [ids[2], ids[1], 'unavailable-fixture', ids[0]] }
+  })
+  const names = JSON.stringify({ [ids[0]]: { name: 'Первый', updatedAt: 1 }, [ids[1]]: 'Второй' })
+  await Promise.all([
+    ...ids.map(id => writeFile(join(project, id + '.jsonl'), JSON.stringify({ sessionId: id }) + '\n')),
+    ...Object.entries({ prefs, folders, names, pinned: JSON.stringify(ids),
+      config: '[profiles.default]\ndriver = "claude"\n' }).map(([key, value]) => writeFile(paths[key], value))
+  ])
+  const args = ['scripts/import-legacy-prefs.mjs', '--projects-dir', project, '--owner', 'local',
+    ...Object.entries(paths).flatMap(([key, path]) => ['--' + key, path])]
+  const run = async (...flags: string[]) => JSON.parse((await exec(process.execPath, [...args, ...flags])).stdout)
+  assert.deepEqual(await run('--dry-run'), { imported: 3, changed: true, dryRun: true })
+  assert.ok(!(await readdir(directory)).includes('db'))
+  assert.deepEqual(await run(), { imported: 3, changed: true, dryRun: false })
+  const { sources } = loadConfig({ COCKPIT_CONFIG: paths.config })
+  assert.deepEqual(sources.map(source => [source.title, source.folder]), [
+    ['Первый', 'Проект'], ['Второй', 'Проект'], ['Long system title for fixture-unfiled', undefined]
+  ])
+  const db = new DatabaseSync(paths.db)
+  t.after(() => db.close())
+  const positions = () => db.prepare(`SELECT chats.title,folders.name AS folder,chats.sort_order AS position
+    FROM chats LEFT JOIN folders ON folders.id=chats.folder ORDER BY chats.title`).all().map(row => ({ ...row }))
+  const expected = [
+    { title: 'Long system title for fixture-unfiled', folder: null, position: 0 },
+    { title: 'Второй', folder: 'Проект', position: 0 },
+    { title: 'Первый', folder: 'Проект', position: 1 }
+  ]
+  assert.deepEqual(positions(), expected)
+  assert.deepEqual(db.prepare('SELECT name,sort_order FROM folders ORDER BY sort_order').all()
+    .map(row => [row.name, row.sort_order]), [['Проект', 0], ['Избранное', 1]])
+  for (const source of sources) await importJsonl(db, source)
+  assert.deepEqual(positions(), expected)
+  await writeFile(paths.names, JSON.stringify({ [ids[0]]: 'Короткое имя', [ids[1]]: 'Второй' }))
+  assert.equal((await run()).changed, true)
+  assert.ok(positions().some(row => row.title === 'Короткое имя' && row.position === 1))
+  assert.deepEqual(await run(), { imported: 3, changed: false, dryRun: false })
+  assert.equal(await readFile(paths.folders, 'utf8'), folders)
+  assert.equal(await readFile(paths.prefs, 'utf8'), prefs)
 })

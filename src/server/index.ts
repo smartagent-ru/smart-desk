@@ -134,7 +134,7 @@ export async function createServer(config: Config, driver?: Driver) {
       model: chat.selected_model ?? profile?.model ?? null, actualModel: typeof machine?.model === 'string' ? machine.model : null, effort: chat.effort ?? profile?.effort ?? null, updatedAt: chat.updated_at,
       preview: String(latest?.text ?? '').slice(0, 240), progress, usage: usage ?? null,
       activeGoal: getGoal(chat.id)?.status === 'active', pinned: Boolean(chat.pinned_at || prefs?.pinned),
-      folder: chat.owner === user ? chat.folder : null, owner: chat.owner === user, archived: Boolean(chat.archived),
+      folder: chat.owner === user ? chat.folder : null, sortOrder: chat.sort_order, owner: chat.owner === user, archived: Boolean(chat.archived),
       routerLocked: Boolean(chat.router_locked), pinned_at: chat.pinned_at, unread: counts.unread_count > 0, ...counts,
       sleeping: processState === 'asleep', processState, driver: profile?.driver ?? 'agy', approvals: queue.approvals(chat.id),
       canPauseGoal: chatCapabilities(chat)?.goalPause ?? !chatCapabilities(chat)?.nativeGoal,
@@ -163,9 +163,8 @@ export async function createServer(config: Config, driver?: Driver) {
   })
   app.get('/api/chats', async request => {
     const user = identity(request)
-    return (db.prepare('SELECT * FROM chats WHERE deleted_at IS NULL ORDER BY updated_at DESC,id').all() as Chat[])
+    return (db.prepare('SELECT * FROM chats WHERE deleted_at IS NULL ORDER BY sort_order ASC,updated_at DESC,id').all() as Chat[])
       .filter(chat => canRead(user, chat)).map(chat => summary(chat, user))
-      .sort((a, b) => Number(b.pinned) - Number(a.pinned))
   })
   app.post('/api/chats', async (request, reply) => {
     const user = identity(request)
@@ -181,24 +180,70 @@ export async function createServer(config: Config, driver?: Driver) {
     hub.notify()
     return reply.code(201).send(summary(chat, user))
   })
-  app.get('/api/folders', async request => db.prepare('SELECT id,name FROM folders WHERE owner=? ORDER BY name,id')
+  app.get('/api/folders', async request => db.prepare(`SELECT id,name,sort_order AS sortOrder FROM folders
+    WHERE owner=? ORDER BY sort_order ASC,updated_at DESC,id`)
     .all(identity(request)) as Folder[])
   app.post('/api/folders', async (request, reply) => {
     const user = identity(request)
     const name = string(body(request).name, 100).trim()
     const folder = { id: randomUUID(), name }
-    const result = db.prepare('INSERT INTO folders(id,owner,name) VALUES (?,?,?) ON CONFLICT(owner,name) DO NOTHING')
-      .run(folder.id, user, name)
-    if (!result.changes) throw new HttpError(409, 'Folder already exists')
-    return reply.code(201).send(folder)
+    const result = db.prepare(`INSERT INTO folders(id,owner,name,sort_order,updated_at)
+      SELECT ?,?,?,coalesce(max(sort_order)+1,0),? FROM folders WHERE owner=?
+      ON CONFLICT(owner,name) DO NOTHING RETURNING sort_order AS sortOrder`)
+      .get(folder.id, user, name, Date.now(), user)
+    if (!result) throw new HttpError(409, 'Folder already exists')
+    return reply.code(201).send({ ...folder, ...result })
+  })
+  type ChatPosition = Pick<Chat, 'id' | 'folder' | 'sort_order'>
+  const folderChats = db.prepare(`SELECT id,folder,sort_order FROM chats WHERE owner=? AND folder IS ?
+    AND deleted_at IS NULL ORDER BY sort_order ASC,updated_at DESC,id`)
+  const chatsInFolder = (owner: string, folder: string | null) => folderChats.all(owner, folder) as ChatPosition[]
+  const setPosition = db.prepare('UPDATE chats SET folder=?,sort_order=? WHERE id=?')
+  const nextPosition = db.prepare(`SELECT coalesce(max(sort_order)+1,0) AS position FROM chats
+    WHERE owner=? AND folder IS ? AND deleted_at IS NULL`)
+  const ownsFolder = db.prepare('SELECT 1 FROM folders WHERE id=? AND owner=?')
+  app.post('/api/chats/reorder', async request => {
+    const user = identity(request)
+    const data = body(request)
+    const folder = data.folderId === null ? null : string(data.folderId, 100)
+    if (!Array.isArray(data.orderedIds)) throw new HttpError(400, 'Expected ordered chat IDs')
+    const ids = data.orderedIds.map(id => string(id, 200))
+    const ordered = new Set(ids)
+    if (ordered.size !== ids.length) throw new HttpError(400, 'Duplicate chat ID')
+    transaction(db, () => {
+      if (folder !== null && !ownsFolder.get(folder, user)) throw new HttpError(404, 'Folder not found')
+      const requested = ids.map(id => {
+        const chat = chatById(db, id)
+        if (!canRead(user, chat)) throw new HttpError(404, 'Chat not found')
+        if (chat.owner !== user) throw new HttpError(403, 'Chat owner required')
+        return chat
+      })
+      const origins = new Set(requested.filter(chat => chat.folder !== folder).map(chat => chat.folder))
+      const destination = [...requested, ...chatsInFolder(user, folder).filter(chat => !ordered.has(chat.id))]
+      const save = (group: string | null, chats: ChatPosition[]) => {
+        chats.forEach((chat, position) => {
+          if (chat.folder === group && chat.sort_order === position) return
+          setPosition.run(group, position, chat.id)
+          hub.append(chat.id, 'chat', {}, user)
+        })
+      }
+      save(folder, destination)
+      for (const origin of origins) save(origin, chatsInFolder(user, origin))
+    })
+    hub.notify()
+    return { reordered: true }
   })
   const deleteFolder = (user: string, id: string) => {
     transaction(db, () => {
-      const chats = db.prepare('SELECT id FROM chats WHERE folder=? AND owner=?').all(id, user)
+      const chats = chatsInFolder(user, id)
+      const start = Number(nextPosition.get(user, null)!.position)
       if (!db.prepare('DELETE FROM folders WHERE id=? AND owner=?').run(id, user).changes) {
         throw new HttpError(404, 'Folder not found')
       }
-      for (const chat of chats) hub.append(String(chat.id), 'chat', {}, user)
+      chats.forEach((chat, index) => {
+        setPosition.run(null, start + index, chat.id)
+        hub.append(chat.id, 'chat', {}, user)
+      })
     })
     hub.notify()
     return { deleted: true }
@@ -210,15 +255,16 @@ export async function createServer(config: Config, driver?: Driver) {
     const data = body(request)
     const title = data.title === undefined ? chat.title : string(data.title, 160).trim()
     const folder = data.folder === undefined ? chat.folder : data.folder === null ? null : string(data.folder, 100)
-    if (folder && !db.prepare('SELECT 1 FROM folders WHERE id=? AND owner=?').get(folder, user)) {
+    if (folder && !ownsFolder.get(folder, user)) {
       throw new HttpError(404, 'Folder not found')
     }
     const pinnedAt = data.pinned === undefined ? chat.pinned_at : flag(data.pinned) ? chat.pinned_at ?? Date.now() : null
     const archived = data.archived === undefined ? chat.archived : Number(flag(data.archived))
     const routerLocked = data.routerLocked === undefined ? chat.router_locked : Number(flag(data.routerLocked))
     transaction(db, () => {
-      db.prepare('UPDATE chats SET title=?,folder=?,pinned_at=?,archived=?,router_locked=? WHERE id=?')
-        .run(title, folder, pinnedAt, archived, routerLocked, chat.id)
+      const position = folder === chat.folder ? chat.sort_order : Number(nextPosition.get(user, folder)!.position)
+      db.prepare('UPDATE chats SET title=?,folder=?,sort_order=?,pinned_at=?,archived=?,router_locked=? WHERE id=?')
+        .run(title, folder, position, pinnedAt, archived, routerLocked, chat.id)
       if (data.pinned !== undefined) db.prepare('UPDATE user_chats SET pinned=0 WHERE chat_id=? AND user_id=?').run(chat.id, user)
       hub.append(chat.id, 'chat', {})
     })

@@ -11,9 +11,11 @@ type Theme = 'auto' | 'light' | 'dark'
 type Tab = 'delegates' | 'goal' | 'session'
 type Filter = 'all' | 'running' | 'unread' | 'asleep'
 type View = { page: Page; scroll: number }
+type DropTarget = { folder: string | null; row?: string; after?: boolean }
 const documents = '.txt,.md,.json,.log,.csv,.pdf,.yaml,.yml,.xml'
 const images = 'image/png,image/jpeg,image/gif,image/webp'
 const sidebarCollapsedKey = 'cockpit.sidebarCollapsed'
+const collapsedGroupsKey = 'cockpit.collapsedChatGroups'
 const clampWidth = (width: number) => Math.round(Math.max(220, Math.min(480, width)))
 const linkedChat = () => new URL(location.href).searchParams.get('chat')
 const emptyPage: Page = { messages: [], cursor: null, nextCursor: null }
@@ -49,7 +51,12 @@ function App() {
   const [search, setSearch] = useState('')
   const [filter, setFilter] = useState<Filter>('all')
   const [folders, setFolders] = useState<Folder[]>([])
-  const [folder, setFolder] = useState('')
+  const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>(() => {
+    try { return JSON.parse(localStorage.getItem(collapsedGroupsKey) ?? '{}') ?? {} }
+    catch { return {} }
+  })
+  const draggedChat = useRef<string>()
+  const [dropTarget, setDropTarget] = useState<DropTarget>()
   const [sidebarCollapsed, setSidebarCollapsed] = useState(() => localStorage.getItem(sidebarCollapsedKey) === 'true')
   const [expandedMessages, setExpandedMessages] = useState(() => new Set<string>())
   const [sidebarWidth, setSidebarWidth] = useState(() => {
@@ -134,8 +141,11 @@ function App() {
     usePage({ ...pageRef.current, messages: merge(pageRef.current.messages, [message]) })
     if (follow) adjustScroll(element => { element.scrollTop = element.scrollHeight })
   }
+  const listRequest = useRef(0)
   async function refreshList() {
+    const request = ++listRequest.current
     const all = await api.chats()
+    if (request !== listRequest.current) return all
     setChats(all)
     if (!all.some(entry => entry.id === selected.current)) {
       const match = all.find(entry => entry.id === initialChat.current)
@@ -145,9 +155,7 @@ function App() {
     return all
   }
   async function refreshFolders() {
-    const all = await api.folders()
-    setFolders(all)
-    setFolder(current => current === 'archive' || current === 'unfiled' || all.some(entry => entry.id === current) ? current : '')
+    setFolders(await api.folders())
   }
   async function refreshQueue(chatId: string) {
     if (selected.current !== chatId) return
@@ -598,11 +606,48 @@ function App() {
     if (selected.current === id) { setGoal(value); setGoalText(value?.text ?? '') }
   }
   const pct = chat?.usage?.limit ? Math.min(100, Math.round(100 * chat.usage.used / chat.usage.limit)) : null
-  const shown = chats.filter(chat => (folder === 'archive' ? chat.archived :
-    !chat.archived && (!folder || chat.folder === (folder === 'unfiled' ? null : folder))) && (
-    !search || `${chat.title} ${chat.preview}`.toLowerCase().includes(search.toLowerCase())
+  const query = search.toLowerCase()
+  const shown = chats.filter(chat => (
+    !query || `${chat.title} ${chat.preview}`.toLowerCase().includes(query)
   ) && (filter === 'all' || (filter === 'running' && chat.progress) || (filter === 'unread' && chat.unread) ||
     (filter === 'asleep' && chat.sleeping)))
+  const groups = [
+    ...folders.map(folder => ({ key: `folder:${folder.id}`, folder: folder.id, name: folder.name,
+      entries: shown.filter(entry => !entry.archived && entry.folder === folder.id), archive: false })),
+    { key: 'unfiled', folder: null, name: 'Без папки', entries: shown.filter(entry => !entry.archived && !entry.folder), archive: false },
+    { key: 'archive', folder: null, name: 'Архив', entries: shown.filter(entry => entry.archived), archive: true }
+  ]
+  function toggleGroup(key: string, collapsed: boolean) {
+    const next = { ...collapsedGroups, [key]: !collapsed }
+    localStorage.setItem(collapsedGroupsKey, JSON.stringify(next))
+    setCollapsedGroups(next)
+  }
+  function endDrag() {
+    draggedChat.current = undefined
+    setDropTarget(undefined)
+  }
+  function acceptDrag(event: JSX.TargetedDragEvent<HTMLElement>, folder: string | null, row?: string) {
+    if (!draggedChat.current || row === draggedChat.current) return
+    event.preventDefault()
+    if (event.dataTransfer) event.dataTransfer.dropEffect = 'move'
+    const bounds = event.currentTarget.getBoundingClientRect()
+    const after = Boolean(row && event.clientY > bounds.top + bounds.height / 2)
+    setDropTarget(current => current?.folder === folder && current?.row === row && current?.after === after
+      ? current : { folder, row, after })
+    return after
+  }
+  function dropChat(event: JSX.TargetedDragEvent<HTMLElement>, folder: string | null, row?: string) {
+    const after = acceptDrag(event, folder, row)
+    const source = draggedChat.current
+    endDrag()
+    if (after === undefined || !source) return
+    const orderedIds = chats.filter(entry => entry.owner && !entry.archived && entry.folder === folder && entry.id !== source)
+      .map(entry => entry.id)
+    const index = row ? orderedIds.indexOf(row) : orderedIds.length
+    if (index < 0) return
+    orderedIds.splice(index + Number(after), 0, source)
+    void api.reorderChats(folder, orderedIds).then(refreshList).catch(report)
+  }
   const activeDelegates = delegates.filter(run => run.status === 'running').length
   const actions = {
     jump: (messageId: string) => { void jump(messageId).catch(report) },
@@ -648,32 +693,57 @@ function App() {
           </div>
         </div>
         <div class="folder-bar">
-          <select aria-label="Папка в списке чатов" value={folder} onChange={event => setFolder(event.currentTarget.value)}>
-            <option value="">Все папки</option>
-            {folders.map(entry => <option key={entry.id} value={entry.id}>{entry.name}</option>)}
-            <option value="unfiled">Без папки</option>
-            <option value="archive">Архив</option>
-          </select>
-          <button class="icon-btn" aria-label="Управление папками" title="Управление папками"
-            onClick={() => { setWaveDialog('folders'); void refreshFolders().catch(report) }}>▱</button>
+          <button class="text-btn" aria-label="Управление папками" title="Управление папками"
+            onClick={() => { setWaveDialog('folders'); void refreshFolders().catch(report) }}>+ Папка</button>
         </div>
-        <div class="chat-list" role="list">
-          {shown.map(entry => <div key={entry.id} role="listitem">
-            <button class={`chat-item${entry.id === id ? ' is-active' : ''}`} onClick={() => select(entry.id)}
-                aria-current={entry.id === id ? 'page' : undefined}>
-              <span class="chat-item__top"><span class="chat-item__title-wrap"><span class="chat-item__title">
-                {entry.pinned && '📎 '}{entry.title}</span></span><time class="chat-item__time">{time(entry.updatedAt)}</time></span>
-              <span class="chat-item__preview">{entry.preview || 'История пока пуста'}</span>
-              <span class="chat-item__bottom">
-                <span class={`status-tag status-tag--${entry.progress ? 'running' : entry.sleeping ? 'asleep' : 'ready'}`}>
-                  {statusLabel(entry)}
-                </span>
-                {entry.unread_count > 0 && <span class="unread-badge" aria-label={`Непрочитанных: ${entry.unread_count}`}>{entry.unread_count}</span>}
-                {entry.question_count > 0 && <span class="question-badge" aria-label={`Нужен ваш ответ: ${entry.question_count}`}>❓ {entry.question_count}</span>}
-                {entry.activeGoal && <span class="goal-chip">Цель активна</span>}
-              </span>
-            </button>
-          </div>)}
+        <div class="chat-list" onDragLeave={event => {
+          if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setDropTarget(undefined)
+        }}>
+          {groups.filter(group => !group.archive || group.entries.length).map(group => {
+            const collapsed = collapsedGroups[group.key] ?? group.archive
+            const headingTarget = !group.archive && dropTarget?.folder === group.folder && !dropTarget.row
+            return <section class="chat-group" key={group.key} aria-label={group.name}>
+              <button class={`chat-group__heading${headingTarget ? ' is-drop-target' : ''}`} aria-expanded={!collapsed}
+                onClick={() => toggleGroup(group.key, collapsed)}
+                onDragOver={group.archive ? undefined : event => acceptDrag(event, group.folder)}
+                onDrop={group.archive ? undefined : event => dropChat(event, group.folder)}>
+                <span aria-hidden="true">{collapsed ? '▸' : '▾'}</span>
+                <span class="chat-group__name">{group.name}</span><span>· {group.entries.length}</span>
+              </button>
+              {!collapsed && group.entries.length > 0 && <div role="list">
+                {group.entries.map(entry => {
+                  const draggable = entry.owner && !group.archive
+                  const marker = dropTarget?.row === entry.id ? dropTarget.after ? ' is-drop-after' : ' is-drop-before' : ''
+                  return <div key={entry.id} role="listitem" class={`chat-row${marker}`}
+                    onDragOver={draggable ? event => acceptDrag(event, group.folder, entry.id) : undefined}
+                    onDrop={draggable ? event => dropChat(event, group.folder, entry.id) : undefined}>
+                    {draggable && <span class="chat-row__handle" draggable title="Перетащить чат" aria-hidden="true"
+                      onDragStart={event => {
+                        if (!event.dataTransfer) return
+                        draggedChat.current = entry.id
+                        event.dataTransfer.effectAllowed = 'move'
+                        event.dataTransfer.setData('text/plain', entry.id)
+                        event.dataTransfer.setDragImage(event.currentTarget.parentElement!, 12, 16)
+                      }} onDragEnd={endDrag}>⋮⋮</span>}
+                    <button class={`chat-item${entry.id === id ? ' is-active' : ''}`} onClick={() => select(entry.id)}
+                        aria-current={entry.id === id ? 'page' : undefined}>
+                      <span class="chat-item__top"><span class="chat-item__title-wrap"><span class="chat-item__title">
+                        {entry.pinned && '📎 '}{entry.title}</span></span><time class="chat-item__time">{time(entry.updatedAt)}</time></span>
+                      <span class="chat-item__preview">{entry.preview || 'История пока пуста'}</span>
+                      <span class="chat-item__bottom">
+                        <span class={`status-tag status-tag--${entry.progress ? 'running' : entry.sleeping ? 'asleep' : 'ready'}`}>
+                          {statusLabel(entry)}
+                        </span>
+                        {entry.unread_count > 0 && <span class="unread-badge" aria-label={`Непрочитанных: ${entry.unread_count}`}>{entry.unread_count}</span>}
+                        {entry.question_count > 0 && <span class="question-badge" aria-label={`Нужен ваш ответ: ${entry.question_count}`}>❓ {entry.question_count}</span>}
+                        {entry.activeGoal && <span class="goal-chip">Цель активна</span>}
+                      </span>
+                    </button>
+                  </div>
+                })}
+              </div>}
+            </section>
+          })}
           {!shown.length && <div class="chat-list-empty">{loading ? 'Загрузка…' : 'Чаты не найдены'}</div>}
         </div>
         <div class="sidebar__footer">
@@ -986,7 +1056,8 @@ function App() {
             event.preventDefault()
             void api.create(title, newProfile).then(created => {
               setChats(all => [created, ...all.filter(entry => entry.id !== created.id)])
-              setTitle(''); setDialog(null); setFolder(''); setFilter('all'); setSearch(''); select(created.id)
+              if (collapsedGroups.unfiled) toggleGroup('unfiled', true)
+              setTitle(''); setDialog(null); setFilter('all'); setSearch(''); select(created.id)
             }).catch(report)
           }}>
             <input autoFocus aria-label="Название чата" placeholder="Название чата" value={title} required maxLength={160}

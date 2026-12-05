@@ -270,7 +270,7 @@ test('history anchors and cursor pagination, delegates and goal lifecycle', asyn
   assert.equal((await call({ url: target })).json(), null)
 })
 
-test('Wave 1: personal folders, pin order, rename, archive, and delete', async t => {
+test('Wave 1: personal folders, pinning, rename, archive, and delete', async t => {
   const { call, config, create, db } = await setup(t)
   const older = await create('Original')
   const newer = await create('Recent')
@@ -290,7 +290,7 @@ test('Wave 1: personal folders, pin order, rename, archive, and delete', async t
   assert.equal(change.json().title, 'Renamed')
   assert.equal(change.json().folder, folder.id)
   assert.ok(change.json().pinned_at > 0)
-  assert.deepEqual((await call({ url: '/api/chats' })).json().map(chat => chat.id), [older, newer])
+  assert.deepEqual((await call({ url: '/api/chats' })).json().map(chat => chat.id), [newer, older])
   assert.equal((await call({ method: 'DELETE', url: '/api/folders', payload: { id: folder.id } })).statusCode, 200)
   const archived = await call({ method: 'PATCH', url: route, payload: { archived: true, pinned: false } })
   assert.equal(archived.json().archived, true)
@@ -302,6 +302,48 @@ test('Wave 1: personal folders, pin order, rename, archive, and delete', async t
   assert.equal((await call({ url: route + '/messages' })).statusCode, 404)
   assert.equal((await call({ method: 'POST', url: `/api/sessions/${older}/queue`, payload: { text: 'Deleted' } })).statusCode, 404)
   assert.deepEqual((await call({ url: '/api/chats' })).json().map(chat => chat.id), [newer])
+})
+
+test('Chat reorder moves between folders atomically and persists positions', async t => {
+  const { call, config, create, directory, db } = await setup(t)
+  const first = await create()
+  const second = await create()
+  const moved = await create()
+  const unfiled = await create()
+  const foreign = createChat(db, { title: 'Shared fixture', owner: 'bob', profileId: 'default' }).id
+  config.acl.alice = [foreign]
+  const folder = async (name: string, headers = alice) =>
+    (await call({ method: 'POST', url: '/api/folders', headers, payload: { name } })).json().id
+  const destination = await folder('Z destination')
+  const origin = await folder('A origin')
+  const privateFolder = await folder('Private', bob)
+  const reorder = (folderId: string | null, orderedIds: string[]) =>
+    call({ method: 'POST', url: '/api/chats/reorder', payload: { folderId, orderedIds } })
+  assert.equal((await reorder(destination, [first, second])).statusCode, 200)
+  assert.equal((await reorder(origin, [moved])).statusCode, 200)
+  assert.equal((await reorder(destination, [moved, first, foreign])).statusCode, 403)
+  assert.equal((await reorder(destination, [first, first])).statusCode, 400)
+  assert.equal((await reorder(privateFolder, [moved])).statusCode, 404)
+  assert.equal((await reorder(destination, [moved, 'missing-fixture'])).statusCode, 404)
+
+  const list = async (folderId: string | null) => (await call({ url: '/api/chats' })).json()
+    .filter(chat => chat.owner && chat.folder === folderId).map(chat => [chat.id, chat.sortOrder])
+  assert.deepEqual(await list(origin), [[moved, 0]])
+  assert.deepEqual(await list(destination), [[first, 0], [second, 1]])
+  assert.equal((await reorder(destination, [second, moved, first])).statusCode, 200)
+  db.prepare('UPDATE chats SET updated_at=? WHERE id=?').run(Date.now() + 100_000, first)
+  assert.deepEqual(await list(destination), [[second, 0], [moved, 1], [first, 2]])
+  assert.equal((await reorder(null, [first])).statusCode, 200)
+  assert.deepEqual(await list(null), [[first, 0], [unfiled, 1]])
+  assert.deepEqual(await list(origin), [])
+  assert.deepEqual(await list(destination), [[second, 0], [moved, 1]])
+  const folders = (await call({ url: '/api/folders' })).json()
+  assert.deepEqual(folders.map(folder => [folder.id, folder.sortOrder]), [[destination, 0], [origin, 1]])
+  const reopened = openDb(directory)
+  try {
+    assert.deepEqual(reopened.prepare('SELECT id FROM chats WHERE folder=? ORDER BY sort_order').all(destination)
+      .map(row => row.id), [second, moved])
+  } finally { reopened.close() }
 })
 
 test('Wave 1: exact unread sequence and prefix navigation across history pages', async t => {

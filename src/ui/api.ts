@@ -23,6 +23,8 @@ export const api = {
   health: () => request<{ user: string }>('/api/health'),
   chats: () => request<ChatSummary[]>('/api/chats'),
   folders: () => request<Folder[]>('/api/folders'),
+  reorderChats: (folderId: string | null, orderedIds: string[]) =>
+    request('/api/chats/reorder', 'POST', { folderId, orderedIds }),
   createFolder: (name: string) => request<Folder>('/api/folders', 'POST', { name }),
   deleteFolder: (id: string) => request('/api/folders/' + encodeURIComponent(id), 'DELETE'),
   updateChat: (id: string, patch: { title?: string; folder?: string | null; pinned?: boolean; archived?: boolean; routerLocked?: boolean }) =>

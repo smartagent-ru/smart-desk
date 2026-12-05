@@ -15,7 +15,7 @@ export type Quote = { messageId: string; text: string }
 export const answerPrefix = '❓ Нужен ваш ответ:'
 export type ToolStep = { kind: 'tool_use' | 'thinking'; label: string }
 export type AttachmentInfo = { id: string; mime: string; size: number; name: string | null }
-export type Folder = { id: string; name: string }
+export type Folder = { id: string; name: string; sortOrder: number }
 export type QueueView = { paused: boolean; items: {
   ticket: string; text: string; urgent: boolean; editable: boolean; hasAttachments: boolean
 }[] }
@@ -40,7 +40,7 @@ export type ChatSummary = {
   id: string; title: string; profileId: string; profileLabel: string; model: string | null
   effort: string | null; actualModel: string | null; updatedAt: number; preview: string; progress: Progress | null; usage: Usage | null
   activeGoal: boolean; unread: boolean; pinned: boolean; sleeping: boolean; processState: ProcessState; driver: string; approvals: Approval[]
-  folder: string | null; pinned_at: number | null; archived: boolean; unread_count: number; question_count: number;
+  folder: string | null; sortOrder: number; pinned_at: number | null; archived: boolean; unread_count: number; question_count: number;
   owner: boolean;
   canPauseGoal: boolean; images: boolean
 }
