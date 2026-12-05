@@ -90,7 +90,7 @@ test('sender migration upgrades old rows once and preserves their original text 
     ALTER TABLE messages DROP COLUMN bridge_staging;
     ALTER TABLE chats DROP COLUMN bridge_enabled;
     ALTER TABLE queue_items DROP COLUMN bridge_source;
-    PRAGMA user_version=${version - 2}`)
+    PRAGMA user_version=${version - 3}`)
   const original = '\u200c\u200cКод письма: пример'
   const insert = old.prepare('INSERT INTO messages(id,chat_id,role,text,created_at) VALUES (?,?,?,?,?)')
   insert.run('human', chat.id, 'user', original, 1)
@@ -153,7 +153,7 @@ test('both send routes preserve attribution and jumps span history pages', async
   assert.ok(cursor)
   assert.deepEqual(messages.filter(row => [human, script, chat, headerScript].includes(row.id))
     .map(row => [row.senderKind, row.senderLabel, row.senderSource]), [
-    ['human', config.displayNames.alice, undefined], ['script', 'Сводка', '/opt/example/task.sh'],
+    ['human', 'alice', undefined], ['script', 'Сводка', '/opt/example/task.sh'],
     ['chat', 'Чат «Сосед»', 'neighbor'], ['script', 'Скрипт · runner.py', '/opt/example/runner.py']
   ])
   for (const [query, expected] of [['mine&direction=up', human], ['mine&direction=up&from=' + human, olderHuman],

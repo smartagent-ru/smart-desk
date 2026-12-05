@@ -1,10 +1,11 @@
 import { Fragment, render, type JSX } from 'preact'
 import { useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks'
-import type { Approval, AttachmentInfo, ChatSummary, Delegate, Draft, Folder, Goal, HistoryMessage, JumpMode, LiveEvent, ProcessState, Progress, QueueView, Receipt, ScheduledMessage, Usage } from '../shared/protocol'
+import type { Approval, AttachmentInfo, ChatSummary, Delegate, Draft, Folder, Goal, HistoryMessage, JumpMode, LiveEvent, ProcessState, Progress, QueueView, Receipt, ScheduledMessage, Usage, UserProfile } from '../shared/protocol'
 import { api, ApiError, imageUrl, type Page, type Profile } from './api'
 import { chatTime, date, duration, fileLabel, Icon, isImageId, Message, ProgressBar, time } from './components'
 import { Drafts, emptyDraft } from './drafts'
 import { AccountQuotas, BulkModels, ChatControls, FolderControls, Modal, ScheduleControls, WaitingQueue } from './wave-controls'
+import { Login, roleLabels, UserManager } from './accounts'
 import { autoSeen } from './seen'
 import './styles.css'
 
@@ -37,10 +38,17 @@ function merge(first: HistoryMessage[], second: HistoryMessage[]) {
     .sort((left, right) => left.createdAt - right.createdAt)
 }
 
-function App() {
+function Workspace({ account, signOut, refreshAccount }: {
+  account: UserProfile; signOut: () => Promise<void>; refreshAccount: () => Promise<void>
+}) {
+  const { id: user, canWrite } = account
+  const chatStorageKey = `cockpit.chat:${user}`
+  const [userManager, setUserManager] = useState(false)
+  const [leaving, setLeaving] = useState(false)
+  const mounted = useRef(true)
   const [chats, setChats] = useState<ChatSummary[]>([])
   const [profiles, setProfiles] = useState<Profile[]>([])
-  const initialChat = useRef(linkedChat() ?? sessionStorage.getItem('cockpit.chat'))
+  const initialChat = useRef(linkedChat() ?? sessionStorage.getItem(chatStorageKey))
   const [id, setId] = useState('')
   const selected = useRef(id)
   const [page, setPage] = useState<Page>(emptyPage)
@@ -87,9 +95,8 @@ function App() {
   const [modelDriver, setModelDriver] = useState('all')
   const [context, setContext] = useState(false)
   const [image, setImage] = useState<string | null>(null)
-  const [theme, setTheme] = useState<Theme>('auto')
-  const [user, setUser] = useState('')
-  const [displayName, setDisplayName] = useState<string>()
+  const [theme, setTheme] = useState<Theme>(() =>
+    themes.find(([value]) => value === localStorage.getItem(`cockpit.theme:${user}`))?.[0] ?? 'auto')
   const [bridgeFailure, setBridgeFailure] = useState<Receipt>()
   const [notice, setNotice] = useState('')
   const [goal, setGoal] = useState<Goal | null>(null)
@@ -213,7 +220,7 @@ function App() {
     if (rememberPrevious && selected.current !== chatId && selected.current) {
       if (!pageRef.current.nextCursor) historyCache.current.set(selected.current, pageRef.current)
       if (historyCache.current.size > 12) historyCache.current.delete(historyCache.current.keys().next().value!)
-      void book.save(selected.current).catch(report)
+      if (canWrite) void book.save(selected.current).catch(report)
     }
     selected.current = chatId
     setId(chatId)
@@ -222,8 +229,8 @@ function App() {
     setContext(false)
     setChatMenu(null)
     setScheduleMenu(null)
-    if (chatId) sessionStorage.setItem('cockpit.chat', chatId)
-    else sessionStorage.removeItem('cockpit.chat')
+    if (chatId) sessionStorage.setItem(chatStorageKey, chatId)
+    else sessionStorage.removeItem(chatStorageKey)
   }
   async function details(chatId: string) {
     const [activeGoal, runs] = await Promise.all([api.goal(chatId), api.delegates(chatId)])
@@ -299,7 +306,7 @@ function App() {
     }).catch(report).finally(() => {
       if (!controller.signal.aborted) setLoading(false)
     })
-    void book.load(id).catch(report)
+    if (canWrite) void book.load(id).catch(report)
     void details(id).catch(report)
     void refreshQueue(id).catch(report)
     void refreshScheduled(id).catch(report)
@@ -420,7 +427,7 @@ function App() {
       socket.onopen = () => {
         setOffline(false)
         delay = 400
-        if (selected.current) void book.save(selected.current).catch(report)
+        if (canWrite && selected.current) void book.save(selected.current).catch(report)
       }
       socket.onmessage = ({ data }) => {
         const frame = JSON.parse(String(data)) as LiveEvent
@@ -434,8 +441,12 @@ function App() {
           }).catch(report)
         } else if (!['connected', 'cursor'].includes(frame.type)) event(frame)
       }
-      socket.onclose = () => {
+      socket.onclose = event => {
         if (closed) return
+        if (event.code === 1008) {
+          void refreshAccount().catch(report)
+          return
+        }
         setOffline(true)
         reconnect = window.setTimeout(connect, delay)
         delay = Math.min(delay * 2, 8000)
@@ -446,16 +457,13 @@ function App() {
     void refreshFolders().catch(report)
     void refreshList().catch(report).finally(() => { if (!selected.current) setLoading(false) })
     void api.profiles().then(items => { setProfiles(items); setNewProfile(items[0]?.id ?? '') }).catch(report)
-    void api.health().then(({ user, displayName }) => {
-      const current = themes.find(([value]) => value === localStorage.getItem(`cockpit.theme:${user}`))
-      if (current) setTheme(current[0])
-      setUser(user)
-      setDisplayName(displayName)
-    }).catch(report)
     return () => {
       closed = true
+      mounted.current = false
+      book.dispose()
       window.clearTimeout(reconnect)
       window.clearTimeout(listTimer.current)
+      window.clearTimeout(noticeTimer.current)
       socket?.close()
     }
   }, [])
@@ -551,6 +559,7 @@ function App() {
         const image = file.type.startsWith('image/')
         setFilePreview({ chatId, url: image ? URL.createObjectURL(file) : null, name: file.name })
         const stored = await api.upload(file)
+        if (!mounted.current) return
         setAttachmentInfo(all => ({ ...all, [stored.id]: stored }))
         book.update(chatId, { attachments: [...new Set([...book.get(chatId).attachments, stored.id])] })
       }
@@ -602,11 +611,10 @@ function App() {
         await book.save(chatId)
         return
       }
-      const account = user ? { user, displayName } : await api.health()
-      const identity = account.user
-      const slot = `cockpit.outbox:${identity}:${chatId}`
+      const slot = `cockpit.outbox:${user}:${chatId}`
       const fingerprint = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(
         JSON.stringify([saved.text, saved.quote?.messageId, saved.attachments, ...(urgent ? [true] : [])])))
+      if (!mounted.current) return
       const key = Array.from(new Uint8Array(fingerprint)).map(byte => byte.toString(16).padStart(2, '0')).join('')
       const pending = sessionStorage.getItem(slot)?.split(':')
       const clientMessageId = pending?.[0] === key ? pending[1] : crypto.randomUUID()
@@ -614,13 +622,14 @@ function App() {
       const receipt = await api.send(chatId, { clientMessageId, text: saved.text, attachments: saved.attachments,
         quoteId: saved.quote?.messageId, urgent, draftRevision: book.conflicted(chatId) ? undefined : saved.revision })
       sessionStorage.removeItem(slot)
+      if (!mounted.current) return
       if (selected.current === chatId) {
         setUrgent(false)
         if (waveDialog === 'editor') setWaveDialog(null)
         void refreshQueue(chatId).catch(report)
       }
       if (!receipt.bridged && selected.current === chatId && !pageRef.current.messages.some(message => message.id === receipt.messageId)) {
-        append({ id: receipt.messageId, role: 'user', senderKind: 'human', senderLabel: account.displayName || identity,
+        append({ id: receipt.messageId, role: 'user', senderKind: 'human', senderLabel: account.displayName,
           text: saved.text, attachments: saved.attachments,
           quote: saved.quote, receipt, attachmentInfo: saved.attachments.map(file => attachmentInfo[file]).filter(Boolean), createdAt: Date.now() })
       }
@@ -718,11 +727,11 @@ function App() {
   const activeDelegates = delegates.filter(run => run.status === 'running').length
   const actions = {
     jump: (messageId: string) => { void jump(messageId).catch(report) },
-    retry: (receipt: Receipt) => { void retry(receipt).catch(report) },
-    reply: (message: HistoryMessage) => {
+    retry: canWrite ? (receipt: Receipt) => { void retry(receipt).catch(report) } : undefined,
+    reply: canWrite ? (message: HistoryMessage) => {
       book.update(id, { quote: { messageId: message.id, text: message.text.slice(0, 320) || 'Вложение' } })
       input.current?.focus()
-    }, showImage: setImage, copy, copyLink
+    } : undefined, showImage: setImage, copy, copyLink
   }
 
   const sendDisabled = sending || Boolean(filePreview) || (!draft.text.trim() && !draft.attachments.length)
@@ -735,6 +744,15 @@ function App() {
     onKeyDown: composerKey, onPaste: pasteImages
   }
 
+  async function leaveAccount() {
+    setLeaving(true)
+    try {
+      if (canWrite && selected.current) await book.save(selected.current).catch(report)
+      await signOut()
+    } catch (error) { report(error) }
+    finally { setLeaving(false) }
+  }
+
   return <>
     <div class="app-stage"><div class={`app-shell${sidebarCollapsed ? ' is-sidebar-collapsed' : ''}`}
       style={sidebarWidth ? { '--sidebar-resized-w': `${sidebarWidth}px` } : undefined}>
@@ -745,7 +763,7 @@ function App() {
             <div class="brand__text"><span class="brand__name">Cockpit Lite</span><span class="brand__sub">Пульт агентов</span></div>
           </div>
           <div class="sidebar__header-actions">
-            <button class="icon-btn" aria-label="Новый чат" title="Новый чат" onClick={() => setDialog('new')}><Icon name="plus" /></button>
+            {canWrite && <button class="icon-btn" aria-label="Новый чат" title="Новый чат" onClick={() => setDialog('new')}><Icon name="plus" /></button>}
             <button class="icon-btn mobile-only" aria-label="Закрыть чаты" title="Закрыть чаты" onClick={closeDrawer}><Icon name="close" /></button>
           </div>
         </div>
@@ -759,10 +777,10 @@ function App() {
               class={`filter-pill${value === filter ? ' is-active' : ''}`} onClick={() => setFilter(value)}>{name}</button>)}
           </div>
         </div>
-        <div class="folder-bar">
+        {canWrite && <div class="folder-bar">
           <button class="text-btn" aria-label="Управление папками" title="Управление папками"
             onClick={() => { setWaveDialog('folders'); void refreshFolders().catch(report) }}>+ Папка</button>
-        </div>
+        </div>}
         <div class="chat-list" onDragLeave={event => {
           if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setDropTarget(undefined)
         }}>
@@ -779,7 +797,7 @@ function App() {
               </button>
               {!collapsed && group.entries.length > 0 && <div role="list">
                 {group.entries.map(entry => {
-                  const draggable = entry.owner && !group.archive
+                  const draggable = canWrite && entry.owner && !group.archive
                   const marker = dropTarget?.row === entry.id ? dropTarget.after ? ' is-drop-after' : ' is-drop-before' : ''
                   return <div key={entry.id} role="listitem" class={`chat-row${marker}`}
                     onDragOver={draggable ? event => acceptDrag(event, group.folder, entry.id) : undefined}
@@ -815,14 +833,25 @@ function App() {
           {!shown.length && <div class="chat-list-empty">{loading ? 'Загрузка…' : 'Чаты не найдены'}</div>}
         </div>
         <div class="sidebar__footer">
-          <button class="text-btn bulk-trigger" onClick={() => {
+          {canWrite && <button class="text-btn bulk-trigger" onClick={() => {
             setWaveDialog('bulk')
             void api.profiles().then(setProfiles).catch(report)
-          }}>Массовая смена модели</button>
+          }}>Массовая смена модели</button>}
           <div class="theme-switch" role="group" aria-label="Тема оформления">
           {themes.map(([value, label]) => <button key={value} class={`theme-switch__btn${value === theme ? ' is-active' : ''}`}
             aria-pressed={value === theme} onClick={() => setTheme(value)}>{label}</button>)}
-        </div></div>
+          </div>
+          <div class="sidebar-account">
+            <div class="sidebar-account__identity"><strong title={account.displayName}>{account.displayName}</strong>
+              <span class="account-role">{roleLabels[account.role]}</span></div>
+            <div class="sidebar-account__actions">
+              {account.isAdmin && <button class="text-btn" onClick={() => setUserManager(true)}>Пользователи</button>}
+              <button class="text-btn" disabled={leaving} onClick={() => { void leaveAccount() }}>
+                {account.viaProxy ? 'Войти' : 'Выйти'}</button>
+              <button class="text-btn" disabled={leaving} onClick={() => { void leaveAccount() }}>Сменить аккаунт</button>
+            </div>
+          </div>
+        </div>
       </aside>
 
       {!sidebarCollapsed && <div class="sidebar-splitter desktop-only" role="separator" aria-label="Ширина списка чатов"
@@ -862,12 +891,12 @@ function App() {
             </div>
           </div>
           <div class="chat-header__actions">
-            {chat && <button class="icon-btn chat-menu-trigger" aria-label="Управление чатом"
+            {canWrite && chat && <button class="icon-btn chat-menu-trigger" aria-label="Управление чатом"
               aria-haspopup="dialog" aria-expanded={Boolean(chatMenu)} title={chat.routerLocked ? 'Управление чатом · маршрут закреплён' : 'Управление чатом'}
               onClick={event => toggleChatMenu(event.currentTarget)}>
               <Icon name="more" />{chat.routerLocked && <span class="route-badge"><Icon name="lock" size={12} /></span>}
             </button>}
-            {chat && <button class="pill-btn model-pill" aria-haspopup="dialog" aria-expanded={dialog === 'model'}
+            {canWrite && chat && <button class="pill-btn model-pill" aria-haspopup="dialog" aria-expanded={dialog === 'model'}
               title="Модель, усилие и аккаунт" onClick={() => {
                 setCarryContext(false); setModelDriver('all'); setDialog('model')
               }}>
@@ -883,7 +912,7 @@ function App() {
               onClick={() => setTheme(themes[(themes.findIndex(([value]) => value === theme) + 1) % themes.length][0])}><Icon name="sun" /></button>
           </div>
         </header>
-        {bridgeFailure?.sessionId === id && <div class="status-banners">
+        {canWrite && bridgeFailure?.sessionId === id && <div class="status-banners">
           <div class="banner banner--offline" role="status">Не удалось подтвердить доставку через мост
             <button class="text-btn" onClick={() => { void retry(bridgeFailure).catch(report) }}>Повторить</button>
           </div>
@@ -921,10 +950,10 @@ function App() {
             {chat?.approvals.map(approval => <div key={approval.requestId} class="approval-card" role="group" aria-label="Запрос разрешения">
               <strong>⚠ Требуется разрешение</strong>
               <pre>{approval.action}</pre>
-              <div class="approval-actions">
+              {canWrite && <div class="approval-actions">
                 <button class="btn-primary" onClick={() => { void api.approval(id, approval.requestId, 'allow').catch(report) }}>Разрешить</button>
                 <button class="btn-secondary" onClick={() => { void api.approval(id, approval.requestId, 'deny').catch(report) }}>Отклонить</button>
-              </div>
+              </div>}
             </div>)}
             {page.cursor && <button class="text-btn feed-nav" onClick={() => {
               void pageAround({ cursor: page.cursor! }, 'older').catch(report)
@@ -949,9 +978,9 @@ function App() {
             }}>Загрузить следующие</button>}
             {!delta && !page.messages.length && <div class="empty-feed">
               <span class="empty-feed__icon"><Icon name="bubble" size={25} /></span>
-              <h2 class="empty-feed__title">{loading ? 'Загрузка…' : chat ? 'Пустая лента чата' : 'Выберите или создайте чат'}</h2>
-              {!loading && chat && <p class="empty-feed__desc">{chat.images ? 'Напишите задачу или прикрепите изображение.' : 'Напишите задачу.'}</p>}
-              {!loading && !chat && <button class="btn-primary" onClick={() => setDialog('new')}>Новый чат</button>}
+              <h2 class="empty-feed__title">{loading ? 'Загрузка…' : chat ? 'Пустая лента чата' : (canWrite ? 'Выберите или создайте чат' : 'Выберите чат')}</h2>
+              {canWrite && !loading && chat && <p class="empty-feed__desc">{chat.images ? 'Напишите задачу или прикрепите изображение.' : 'Напишите задачу.'}</p>}
+              {canWrite && !loading && !chat && <button class="btn-primary" onClick={() => setDialog('new')}>Новый чат</button>}
             </div>}
           </div>
         </section>
@@ -959,10 +988,10 @@ function App() {
           onClick={() => { void jumpBottom().catch(report) }}>↓ Вниз к новым</button>}
         </div>
 
-        {chat && activeQueue && <WaitingQueue key={id} id={id} value={activeQueue}
+        {canWrite && chat && activeQueue && <WaitingQueue key={id} id={id} value={activeQueue}
           refresh={() => refreshQueue(id)} report={report} />}
-        {progress && <ProgressBar value={progress} now={now} stop={() => { void api.stop(id, progress.ticket).catch(report) }} />}
-        <footer class="composer-wrap"><div class="composer">
+        {progress && <ProgressBar value={progress} now={now} stop={canWrite ? () => { void api.stop(id, progress.ticket).catch(report) } : undefined} />}
+        {canWrite ? <footer class="composer-wrap"><div class="composer">
           {id && book.conflicted(id) && <div class="banner banner--offline" role="status">
             Черновик изменён на другом устройстве.
             <button class="text-btn" onClick={() => { void book.resolve(id, true).catch(report) }}>Сохранить мой</button>
@@ -1030,7 +1059,11 @@ function App() {
                 onClick={() => { void send().catch(report) }}><Icon name="send" /></button>
             </div>}
           </div>
-        </div></footer>
+        </div></footer> : <footer class="read-only-bar">
+          <button ref={chatsTrigger} class="thumb-chats-btn mobile-only" aria-label="Открыть список чатов"
+            aria-expanded={drawer} onClick={() => setDrawer(!drawer)}><Icon name="menu" />Чаты</button>
+          <span>Режим только просмотра</span>
+        </footer>}
       </main>
 
       {panel && chat && <>
@@ -1049,7 +1082,8 @@ function App() {
               {run.detail && <p>{run.detail}</p>}
               {run.messageId && <button class="text-btn" onClick={() => actions.jump(run.messageId!)}>Открыть ход</button>}
             </details>) : <div class="detail-card">Делегатов пока нет</div>)}
-            {panel === 'goal' && <form class="detail-card stage1-form goal-form" onSubmit={event => {
+            {panel === 'goal' && !canWrite && <div class="detail-card">{goal?.text ?? 'Цель не задана'}</div>}
+            {panel === 'goal' && canWrite && <form class="detail-card stage1-form goal-form" onSubmit={event => {
               event.preventDefault(); void setCurrentGoal(goalText, goal?.status === 'paused' && chat.canPauseGoal ? 'paused' : 'active').catch(report)
             }}>
               <span class="field-label">/goal {goal && `· ${goalStatuses[goal.status]}`}</span>
@@ -1072,6 +1106,7 @@ function App() {
       </>}
     </div></div>
 
+    {userManager && account.isAdmin && <UserManager chats={chats} close={() => setUserManager(false)} />}
     {chatMenu && chat && <ChatControls key={id} anchor={chatMenu} chat={chat} folders={folders}
       close={() => setChatMenu(null)} changed={refreshList} copy={copy} copyLink={() => copyLink()}
       compact={() => api.send(id, { clientMessageId: crypto.randomUUID(), text: '/compact', attachments: [] })}
@@ -1130,7 +1165,7 @@ function App() {
             <span class="field-label">Усилие (effort)</span>
             <div class="segmented" role="group" aria-label="Уровень усилия">
               {['low', 'medium', 'high', 'xhigh', 'max'].map(effort => <button key={effort} aria-pressed={chat.effort === effort}
-                disabled={!chat.owner || !efforts.includes(effort)}
+                disabled={!chat.canManage || !efforts.includes(effort)}
                 class={`segmented__btn${chat.effort === effort ? ' is-active' : ''}`} onClick={() => {
                   void api.profile(id, chat.profileId, { effort }).then(value => patchChat(id, value)).catch(report)
                 }}>{effort}</button>)}
@@ -1186,7 +1221,7 @@ function App() {
                   <div class="account-panel__models">{profile.models.map(model => {
                     const chosen = profile.id === chat?.profileId && model.id === chat.model
                     return <button key={model.id ?? ''} class={`account-card${chosen ? ' is-selected' : ''}`}
-                      aria-pressed={chosen} disabled={!chat?.owner} onClick={() => {
+                      aria-pressed={chosen} disabled={!chat?.canManage} onClick={() => {
                         void api.profile(id, profile.id, { model: model.id, carryContext }).then(value => {
                           patchChat(id, value); setDialog(null)
                         }).catch(report)
@@ -1209,6 +1244,81 @@ function App() {
     </div>}
     {notice && <div class="toast" role="status">{notice}</div>}
   </>
+}
+
+const loginScreenKey = 'cockpit.loginScreen'
+const accountChangeKey = 'cockpit.accountChange'
+
+function App() {
+  const [state, setState] = useState<UserProfile | null | undefined>()
+  const [error, setError] = useState(false)
+  const [proxyBack, setProxyBack] = useState(false)
+  const [revision, setRevision] = useState(0)
+  const authRequest = useRef(0)
+
+  async function refreshAccount() {
+    const attempt = ++authRequest.current
+    setState(undefined)
+    setError(false)
+    try {
+      const account = await api.me()
+      if (attempt === authRequest.current) {
+        setState(account)
+        setRevision(value => value + 1)
+      }
+    } catch (error) {
+      if (attempt !== authRequest.current) return
+      if (error instanceof ApiError && error.status === 401) setState(null)
+      else setError(true)
+    }
+  }
+
+  function signedOut(allowProxy: boolean) {
+    authRequest.current++
+    sessionStorage.setItem(loginScreenKey, allowProxy ? 'proxy' : 'password')
+    setProxyBack(allowProxy)
+    setState(null)
+  }
+
+  useEffect(() => {
+    const previous = sessionStorage.getItem(loginScreenKey)
+    if (previous) signedOut(previous === 'proxy')
+    else void refreshAccount()
+    const unauthorized = () => signedOut(false)
+    const accountChanged = (event: StorageEvent) => {
+      if (event.key !== accountChangeKey || !event.newValue) return
+      if (event.newValue.startsWith('logout:')) signedOut(event.newValue.startsWith('logout:proxy:'))
+      else {
+        sessionStorage.removeItem(loginScreenKey)
+        void refreshAccount()
+      }
+    }
+    window.addEventListener('cockpit:unauthorized', unauthorized)
+    window.addEventListener('storage', accountChanged)
+    return () => {
+      window.removeEventListener('cockpit:unauthorized', unauthorized)
+      window.removeEventListener('storage', accountChanged)
+    }
+  }, [])
+
+  if (state === undefined) return <main class="login-screen">
+    {error ? <button class="btn-secondary" onClick={() => { void refreshAccount() }}>Повторить подключение</button>
+      : <p role="status">Подключение…</p>}
+  </main>
+  if (!state) return <Login signedIn={account => {
+    authRequest.current++
+    sessionStorage.removeItem(loginScreenKey)
+    localStorage.setItem(accountChangeKey, `login:${crypto.randomUUID()}`)
+    setState(account)
+  }} back={proxyBack ? () => {
+    sessionStorage.removeItem(loginScreenKey)
+    void refreshAccount()
+  } : undefined} />
+  return <Workspace key={`${state.id}:${revision}`} account={state} refreshAccount={refreshAccount} signOut={async () => {
+    const { proxyAvailable } = await api.logout()
+    signedOut(proxyAvailable)
+    localStorage.setItem(accountChangeKey, `logout:${proxyAvailable ? 'proxy:' : ''}${crypto.randomUUID()}`)
+  }} />
 }
 
 render(<App />, document.getElementById('app')!)

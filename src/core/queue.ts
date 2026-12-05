@@ -4,8 +4,9 @@ import type { ApprovalDecision, Driver, DriverEvent, DriverSession, GoalAction }
 import type { Account, Approval, Goal, Progress, Quote, Receipt, QueueView, Sender, ToolStep, TurnOutcome } from '../shared/protocol.js'
 import type { Attachments } from '../storage/attachments.js'
 import { transaction, type Db } from '../storage/db.js'
-import { attachmentIds, chatById, messageById, readDraft, receipt, storeChatUsage, storeDraft, type QueueRow } from '../storage/history.js'
+import { attachmentIds, canAccessChat, chatById, messageById, readDraft, receipt, storeChatUsage, storeDraft, type QueueRow } from '../storage/history.js'
 import { allowed, type Config, type DriverName } from './config.js'
+import { userById } from '../storage/users.js'
 import { classifySender } from '../storage/senders.js'
 import { confirmedContext } from '../storage/context.js'
 import { Sleep } from './sleep.js'
@@ -35,7 +36,8 @@ export class Queue {
   private readonly accounts = new Map<string, Account | null>()
   constructor(private readonly db: Db, private readonly hub: Hub, private readonly files: Attachments,
     private readonly drivers: Record<DriverName, Driver>, private readonly config: Config,
-    private readonly refreshLegacy?: (sourceId: string) => void) {}
+    private readonly legacy?: { beforeSend: (sourceId: string) => Promise<void>;
+      afterSend: (sourceId: string, accepted: boolean) => void }) {}
 
   private bridgeRoute(chatId: string) {
     for (const source of this.config.sources) {
@@ -60,7 +62,7 @@ export class Queue {
   enqueue(chatId: string, user: string, input: Enqueue, scheduledId?: string): Receipt {
     const { clientMessageId, text, quote, attachments, draftRevision, metadata, urgent = false } = input
     // Keep idempotency keys issued before priority was added valid.
-    const senderLabel = this.config.displayNames[user] ?? user
+    const senderLabel = userById(this.db, user)?.displayName ?? this.config.displayNames[user] ?? user
     const attribution = input.attribution ?? (scheduledId ? { senderKind: 'human', senderLabel } : classifySender('user', text, senderLabel))
     const fields = [text, quote, attachments, metadata]
     const hashed = input.attribution && input.attribution.senderKind !== 'human' ? [...fields, input.attribution] : fields
@@ -71,7 +73,9 @@ export class Queue {
           WHERE id=? AND chat_id=? AND owner=? AND status='pending' AND run_at<=?`).get(scheduledId, chatId, user, Date.now())
         const chat = chatById(this.db, chatId)
         if (!pending) throw new HttpError(409, 'Scheduled message is no longer pending')
-        if (!chat || chat.deleted_at !== null || !allowed(this.config, user, chat)) {
+        const account = userById(this.db, user)
+        if (!chat || chat.deleted_at !== null || (account
+          ? account.role === 'viewer' || !canAccessChat(account, chat) : !allowed(this.config, user, chat))) {
           throw new HttpError(404, 'Scheduled message is no longer available')
         }
       }
@@ -121,12 +125,12 @@ export class Queue {
     return result
   }
 
-  snapshot(chatId: string, user: string): QueueView {
+  snapshot(chatId: string, user: string, admin = false): QueueView {
     return { paused: Boolean(chatById(this.db, chatId)?.queue_paused), items: this.db.prepare(`
-      SELECT q.ticket,m.text,q.urgent,q.author=? AS editable,
+      SELECT q.ticket,m.text,q.urgent,(q.author=? OR ?) AS editable,
         EXISTS(SELECT 1 FROM message_attachments WHERE message_id=m.id) AS hasAttachments
       FROM queue_items q JOIN messages m ON m.id=q.message_id
-      WHERE q.chat_id=? AND q.status='queued' ORDER BY q.urgent DESC,q.position`).all(user, chatId)
+      WHERE q.chat_id=? AND q.status='queued' ORDER BY q.urgent DESC,q.position`).all(user, Number(admin), chatId)
       .map(row => ({ ticket: String(row.ticket), text: String(row.text), urgent: Boolean(row.urgent),
         editable: Boolean(row.editable), hasAttachments: Boolean(row.hasAttachments) })) }
   }
@@ -140,10 +144,10 @@ export class Queue {
     if (!paused) this.kick(chatId)
   }
 
-  updateWaiting(chatId: string, user: string, ticket: string, text?: string) {
+  updateWaiting(chatId: string, user: string, ticket: string, text?: string, admin = false) {
     const result = transaction(this.db, () => {
       const row = this.get(ticket)
-      if (!row || row.chat_id !== chatId || row.author !== user) throw new HttpError(404, 'Ticket not found')
+      if (!row || row.chat_id !== chatId || (row.author !== user && !admin)) throw new HttpError(404, 'Ticket not found')
       if (text === undefined && row.status === 'cancelled') return receipt(row)
       if (row.status !== 'queued') throw new HttpError(409, 'Ticket is no longer waiting')
       if (text === undefined) {
@@ -192,10 +196,10 @@ export class Queue {
     }
   }
 
-  retry(chatId: string, user: string, ticket: string, confirm: boolean) {
+  retry(chatId: string, user: string, ticket: string, confirm: boolean, admin = false) {
     const result = transaction(this.db, () => {
       const row = this.get(ticket)
-      if (!row || row.chat_id !== chatId || row.author !== user) throw new HttpError(404, 'Ticket not found')
+      if (!row || row.chat_id !== chatId || (row.author !== user && !admin)) throw new HttpError(404, 'Ticket not found')
       if (row.status !== 'uncertain') return receipt(row)
       if (!row.retry_safe && !confirm) {
         throw new HttpError(409, 'Delivery is uncertain. Confirm replay of the same ticket.', { receipt: receipt(row) })
@@ -497,7 +501,8 @@ export class Queue {
     if (route) {
       const input = this.db.prepare('SELECT text FROM messages WHERE id=?').get(row.message_id)!
       try {
-        await sendLegacy(route, String(input.text), this.shutdown.signal)
+        await this.legacy?.beforeSend(route.source.id)
+        await sendLegacy(route, String(input.text), row.message_id, this.shutdown.signal)
         accepted = true
       } catch (error) {
         const code = (error as NodeJS.ErrnoException).code
@@ -511,7 +516,7 @@ export class Queue {
       this.publish(this.get(row.ticket))
     })
     this.hub.notify()
-    if (accepted) this.refreshLegacy?.(route!.source.id)
+    if (route) this.legacy?.afterSend(route.source.id, accepted)
   }
 
   private async run(chatId: string, worker: ChatWorker) {

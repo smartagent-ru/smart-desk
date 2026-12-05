@@ -220,10 +220,30 @@ export async function importJsonl(db: Db, source: ImportSource, hub?: Hub, files
       const mark = await fingerprint(offset)
       if (resumed() && replayOffset == null) break
       transaction(db, () => {
+        const bridgeCommand = source.bridgeSendCommand
+        const fallback = bridgeCommand?.every(arg => !arg.includes('{message_id}'))
+        const matchBridge = bridgeCommand && db.prepare(`SELECT m.id FROM queue_items q
+          JOIN messages m ON m.id=q.message_id
+          WHERE q.chat_id=? AND q.bridge_source=? AND q.status='delivered' AND m.bridge_staging=1
+          AND (m.id=? OR (?=1 AND m.text=? AND q.started_at<=?)) ORDER BY m.id=? DESC,q.position LIMIT 1`)
         let lastInserted = 0
         for (const { value, key, ids, at } of records) {
           const id = randomUUID()
           const body = value.text || '[Изображение]'
+          if (value.role === 'user' && matchBridge) {
+            const explicitId = value.key ?? ''
+            const staged = matchBridge.get(source.chatId, source.id, explicitId, Number(fallback), body,
+              at + (claude ? 999 : 0), explicitId)
+            if (staged && !db.prepare('SELECT 1 FROM messages WHERE chat_id=? AND source_key=?').get(source.chatId, key)) {
+              const row = db.prepare(`UPDATE messages SET bridge_staging=0,segment_id=?,source_key=?,created_at=?,text=?
+                WHERE id=? RETURNING row_id`).get(segment, key, at, body, staged.id)
+              ids.forEach((attachment, index) => db.prepare('INSERT OR IGNORE INTO message_attachments VALUES (?,?,?)')
+                .run(staged.id, attachment, index))
+              inserted++
+              lastInserted = Math.max(lastInserted, Number(row?.row_id))
+              continue
+            }
+          }
           const sender = classifySender(value.role, body)
           const row = db.prepare(`INSERT INTO messages(id,chat_id,segment_id,role,text,source_key,created_at,sender_kind,sender_label,sender_source)
             VALUES (?,?,?,?,?,?,?,?,?,?) ON CONFLICT(chat_id,source_key) DO NOTHING`)
@@ -232,7 +252,7 @@ export async function importJsonl(db: Db, source: ImportSource, hub?: Hub, files
           if (!row.changes) continue
           ids.forEach((attachment, index) => db.prepare('INSERT INTO message_attachments VALUES (?,?,?)').run(id, attachment, index))
           inserted++
-          lastInserted = Number(row.lastInsertRowid)
+          lastInserted = Math.max(lastInserted, Number(row.lastInsertRowid))
         }
         const writable = hasWritable()
         if (lastInserted) {

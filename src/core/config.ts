@@ -187,6 +187,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env) {
     dataDir, allowedFileRoots: strings(server.allowed_file_roots, [dataDir]).map(path => resolve(path)),
     displayNames,
     idleMs: idleMinutes(env.COCKPIT_IDLE_MINUTES ?? server.idle_minutes ?? 5),
+    bootstrapPassword: optional(env.COCKPIT_BOOTSTRAP_PASSWORD),
     mode, localUser: string(env.COCKPIT_LOCAL_USER ?? auth.local_user, 'local'),
     trustedProxies: strings(env.COCKPIT_TRUSTED_PROXIES?.split(',').map(s => s.trim()) ?? auth.trusted_proxies, loopback),
     origin: optional(env.COCKPIT_ORIGIN ?? server.origin),

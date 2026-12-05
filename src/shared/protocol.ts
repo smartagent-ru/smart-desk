@@ -1,5 +1,26 @@
+export const userRoles = ['admin', 'member', 'viewer'] as const
+export type UserRole = typeof userRoles[number]
+export type AllowedChats = 'all' | string[]
+export type UserProfile = { id: string; username: string; displayName: string; role: UserRole;
+  canWrite: boolean; isAdmin: boolean; viaProxy: boolean }
+export type UserAccount = Pick<UserProfile, 'id' | 'username' | 'displayName' | 'role'> & {
+  allowedChats: AllowedChats; createdAt: number; disabledAt: number | null
+}
+export type NewUser = Pick<UserAccount, 'username' | 'displayName' | 'role' | 'allowedChats'> & { password: string }
+export type UserPatch = Partial<Omit<NewUser, 'username'>> & { disabled?: boolean }
+
 export type QueueStatus = 'queued' | 'dispatching' | 'delivered' | 'uncertain' | 'cancelled'
 export type TurnOutcome = 'pending' | 'completed' | 'failed' | 'interrupted'
+export const absoluteFilePath = /(?<![\p{L}\p{N}_:/.-])\/(?:var|tmp|etc|opt|srv|home|root|usr)\/[^\s<>()"'\x60]+/u
+export function fileLinkPath(href: string) {
+  try {
+    const url = new URL(href)
+    if (url.protocol !== 'file:' || url.host) return
+    try { return decodeURIComponent(url.pathname) }
+    catch { return url.pathname }
+  } catch { return undefined }
+}
+
 export type Receipt = {
   outcome: TurnOutcome
   status: QueueStatus
@@ -46,7 +67,7 @@ export type ChatSummary = {
   effort: string | null; actualModel: string | null; updatedAt: number; preview: string; progress: Progress | null; usage: Usage | null
   activeGoal: boolean; unread: boolean; pinned: boolean; sleeping: boolean; processState: ProcessState; driver: string; approvals: Approval[]
   folder: string | null; sortOrder: number; pinned_at: number | null; archived: boolean; unread_count: number; question_count: number;
-  owner: boolean;
+  owner: boolean; canManage: boolean;
   canPauseGoal: boolean; images: boolean
 }
 export type LiveEvent = { seq: number; chatId: string; type: string; payload: unknown; at: number }

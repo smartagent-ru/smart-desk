@@ -31,9 +31,9 @@ env = { FAKE_CODEX_LOG = ${codexLog}, FAKE_CODEX_QUOTAS = "1" }
 profile = "default"
 file = ${JSON.stringify(quotaFile)}
 `)
-  const server = spawn(process.execPath, ['dist/server/index.js'], {
+  const server = spawn('./start.sh', ['start'], {
     env: { ...process.env, COCKPIT_CONFIG: config, COCKPIT_DATA_DIR: directory, COCKPIT_PORT: '0', COCKPIT_IDLE_MINUTES: '0',
-      COCKPIT_HOST: '127.0.0.1', COCKPIT_AUTH_MODE: 'local', COCKPIT_AGY_BIN: fixture,
+      COCKPIT_HOST: '127.0.0.1', COCKPIT_AUTH_MODE: 'proxy', COCKPIT_AGY_BIN: fixture,
       COCKPIT_CODEX_BIN: resolve('tests/fixtures/fake-codex.mjs') },
     stdio: ['ignore', 'pipe', 'pipe']
   })
@@ -68,17 +68,24 @@ file = ${JSON.stringify(quotaFile)}
     return `RSS=${kib} KiB, PSS=${pss} KiB, child CLI=0`
   }
   t.diagnostic(`release pid=${server.pid} idle ${await memory()}`)
+  const proxyHeaders = { 'x-cockpit-user': 'local' }
+  const proxyFetch = (path, options = {}) => fetch(path, { ...options, headers: { ...proxyHeaders, ...options.headers } })
   async function post(path, body) {
-    const response = await fetch(address + path, { method: 'POST',
+    const response = await proxyFetch(address + path, { method: 'POST',
       headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
     assert.ok(response.ok, `POST ${path}: ${response.status}`)
     return response.json()
   }
+  const operatorPassword = 'synthetic browser passphrase'
+  assert.equal((await proxyFetch(address + '/api/auth/me')).status, 200)
+  assert.equal((await proxyFetch(address + '/api/users/local', { method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ password: operatorPassword, displayName: 'Оператор теста' }) })).status, 200)
   const first = await post('/api/chats', { title: 'Проверка релиза' })
   await post('/api/chats', { title: 'Заметки' })
   await post(`/api/chats/${first.id}/messages`, { text: 'Начальная проверка', clientMessageId: 'smoke-seed' })
   await until(async () => {
-    const { messages } = await fetch(address + `/api/chats/${first.id}/messages`).then(response => response.json())
+    const { messages } = await proxyFetch(address + `/api/chats/${first.id}/messages`).then(response => response.json())
     return messages.some(message => message.role === 'assistant')
   })
   const longText = 'Строка для прокрутки.\n'.repeat(40).trimEnd()
@@ -87,7 +94,7 @@ file = ${JSON.stringify(quotaFile)}
     await post(`/api/chats/${first.id}/messages`, { text: `wave-question ${word}`, clientMessageId: `question-${word}` })
   }
   await until(async () => {
-    const [chat] = await fetch(address + '/api/chats').then(response => response.json())
+    const [chat] = await proxyFetch(address + '/api/chats').then(response => response.json())
     return chat.question_count === 2
   })
   const linkedUser = await post(`/api/chats/${first.id}/messages`, { text: `Проверка ссылок ${note} https://example.test/notes`,
@@ -97,7 +104,7 @@ file = ${JSON.stringify(quotaFile)}
   await post(`/api/chats/${first.id}/messages`, { text: 'Синтетическое уведомление чата',
     clientMessageId: 'linked-chat', senderKind: 'chat', senderLabel: 'Чат «Тест»' })
   await until(async () => {
-    const { messages } = await fetch(address + `/api/chats/${first.id}/messages`).then(response => response.json())
+    const { messages } = await proxyFetch(address + `/api/chats/${first.id}/messages`).then(response => response.json())
     return messages.filter(message => message.receipt?.outcome === 'completed').length === 7
   })
   browser = await chromium.launch({ executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE || undefined,
@@ -109,10 +116,52 @@ file = ${JSON.stringify(quotaFile)}
       await page.context().grantPermissions(['clipboard-read', 'clipboard-write'])
       const consoleErrors = []
       page.on('pageerror', error => consoleErrors.push(error.message))
-      page.on('console', message => { if (message.type() === 'error') consoleErrors.push(message.text() + " " + message.location().url.replace(address, "")) })
       try {
         await page.goto(address + `/?chat=${first.id}`)
+        await page.getByRole('heading', { name: 'Вход в аккаунт' }).waitFor()
+        await page.getByLabel('Логин', { exact: true }).fill('local')
+        await page.getByLabel('Пароль', { exact: true }).fill(operatorPassword)
+        await page.getByRole('button', { name: 'Войти', exact: true }).click()
         await page.getByRole('heading', { name: 'Проверка релиза' }).waitFor()
+        page.on('console', message => {
+          if (message.type() === 'error') consoleErrors.push(message.text() + ' ' + message.location().url.replace(address, ''))
+        })
+        if (width === 390) {
+          const sidebar = page.getByRole('complementary', { name: 'Список чатов' })
+          await page.getByRole('button', { name: 'Открыть список чатов' }).click()
+          await sidebar.getByRole('button', { name: 'Пользователи' }).click()
+          const accounts = page.getByRole('dialog', { name: 'Пользователи' })
+          await accounts.getByLabel('Логин', { exact: true }).fill('smoke-viewer')
+          await accounts.getByLabel('Имя в чате').fill('Читатель теста')
+          await accounts.getByLabel('Пароль', { exact: true }).fill(operatorPassword)
+          await accounts.getByLabel('Уровень доступа').selectOption('viewer')
+          await accounts.getByLabel('Все чаты', { exact: true }).uncheck()
+          await accounts.getByLabel('Проверка релиза', { exact: true }).check()
+          await accounts.getByRole('button', { name: 'Создать пользователя' }).click()
+          await accounts.getByText('Читатель теста', { exact: true }).waitFor()
+          assert.equal(await accounts.evaluate(dialog => dialog.scrollWidth <= dialog.clientWidth), true)
+          await accounts.getByRole('button', { name: 'Закрыть' }).click()
+          await sidebar.getByRole('button', { name: 'Закрыть чаты' }).click()
+          const viewer = await browser.newPage({ viewport: { width, height }, hasTouch: true })
+          try {
+            await viewer.goto(address)
+            await viewer.getByLabel('Логин', { exact: true }).fill('smoke-viewer')
+            await viewer.getByLabel('Пароль', { exact: true }).fill('wrong fixture password')
+            await viewer.getByRole('button', { name: 'Войти' }).click()
+            await viewer.getByRole('alert').getByText('Неверный логин или пароль').waitFor()
+            await viewer.getByLabel('Пароль', { exact: true }).fill(operatorPassword)
+            await viewer.getByRole('button', { name: 'Войти' }).click()
+            await viewer.getByText('Режим только просмотра').waitFor()
+            await viewer.getByRole('heading', { name: 'Проверка релиза' }).waitFor()
+            await viewer.locator('.msg--user .msg__author').getByText('Оператор теста', { exact: true }).last().waitFor()
+            assert.equal(await viewer.getByRole('button', { name: 'Отправить сообщение' }).count(), 0)
+            await viewer.getByRole('button', { name: 'Открыть список чатов' }).click()
+            assert.equal(await viewer.getByRole('button', { name: /Заметки/ }).count(), 0)
+            assert.equal(await viewer.getByRole('button', { name: 'Пользователи' }).count(), 0)
+            await viewer.getByRole('button', { name: 'Сменить аккаунт' }).click()
+            await viewer.getByRole('heading', { name: 'Вход в аккаунт' }).waitFor()
+          } finally { await viewer.close() }
+        }
         const feed = page.getByRole('region', { name: 'Лента сообщений' })
         const initialMessage = feed.locator('.msg__text').getByText('Начальная проверка', { exact: true })
         await initialMessage.waitFor()
@@ -122,7 +171,7 @@ file = ${JSON.stringify(quotaFile)}
         })
         await page.getByRole('button', { name: '↓ Вниз к новым' }).waitFor({ state: 'hidden' })
         await until(async () => {
-          const chats = await fetch(address + '/api/chats').then(response => response.json())
+          const chats = await proxyFetch(address + '/api/chats').then(response => response.json())
           return !chats.find(chat => chat.id === first.id).unread
         })
         const model = page.getByRole('dialog', { name: 'Модель, усилие и аккаунт' })
@@ -144,7 +193,7 @@ file = ${JSON.stringify(quotaFile)}
         await verifyModelLayout()
         if (width === 390) {
           await until(async () => {
-            const chats = await fetch(address + '/api/chats').then(response => response.json())
+            const chats = await proxyFetch(address + '/api/chats').then(response => response.json())
             return chats.find(chat => chat.id === first.id)?.unread_count === 0
           })
         }
@@ -305,14 +354,14 @@ file = ${JSON.stringify(quotaFile)}
           await page.waitForFunction(() => document.querySelector('.chat-list').scrollTop > 0)
           await touch.detach()
           await page.getByRole('button', { name: 'Закрыть чаты', exact: true }).click()
-          assert.ok((await fetch(address + '/api/folders/' + mobileFolder.id, { method: 'DELETE' })).ok)
+          assert.ok((await proxyFetch(address + '/api/folders/' + mobileFolder.id, { method: 'DELETE' })).ok)
           for (const chat of scrollingChats) {
-            assert.ok((await fetch(address + '/api/chats/' + chat.id, { method: 'DELETE' })).ok)
+            assert.ok((await proxyFetch(address + '/api/chats/' + chat.id, { method: 'DELETE' })).ok)
           }
           const input = page.getByRole('textbox', { name: 'Текст сообщения' })
           await input.fill('Черновик на телефоне')
           await until(async () => {
-            const response = await fetch(address + `/api/chats/${first.id}/draft`)
+            const response = await proxyFetch(address + `/api/chats/${first.id}/draft`)
             return (await response.json()).text === 'Черновик на телефоне'
           })
           await page.reload()
@@ -508,7 +557,7 @@ file = ${JSON.stringify(quotaFile)}
           await page.getByTitle('Модель, усилие и аккаунт').click()
           await model.getByRole('button', { name: 'xhigh', exact: true }).click()
           await model.getByRole('button', { name: 'xhigh', exact: true, pressed: true }).waitFor()
-          const [current] = await fetch(address + '/api/chats').then(response => response.json())
+          const [current] = await proxyFetch(address + '/api/chats').then(response => response.json())
             .then(chats => chats.filter(chat => chat.id === first.id))
           assert.equal(current.model, 'fixture-codex')
           assert.equal(current.effort, 'xhigh')

@@ -7,8 +7,14 @@ type Entry = { draft: Draft; dirty: boolean; loaded: boolean; epoch: number; con
   saving?: Promise<Draft>; loading?: Promise<Draft>; timer?: number }
 
 export class Drafts {
+  private disposed = false
   private entries = new Map<string, Entry>()
   constructor(private readonly redraw: () => void, private readonly report: (error: unknown) => void) {}
+
+  dispose() {
+    this.disposed = true
+    for (const entry of this.entries.values()) window.clearTimeout(entry.timer)
+  }
 
   private entry(id: string) {
     let entry = this.entries.get(id)
@@ -56,12 +62,13 @@ export class Drafts {
   async save(id: string): Promise<Draft> {
     const entry = this.entry(id)
     window.clearTimeout(entry.timer)
+    if (this.disposed) return entry.draft
     if (entry.saving) {
       await entry.saving
       return this.save(id)
     }
     if (!entry.loaded) await this.load(id)
-    if (!entry.dirty || entry.conflict) return entry.draft
+    if (this.disposed || !entry.dirty || entry.conflict) return entry.draft
     const version = entry.epoch
     const snapshot = { ...entry.draft }
     entry.saving = api.saveDraft(id, snapshot).then(stored => {

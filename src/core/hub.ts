@@ -1,9 +1,10 @@
 import type { WebSocket } from '@fastify/websocket'
-import type { LiveEvent } from '../shared/protocol.js'
+import type { LiveEvent, UserAccount } from '../shared/protocol.js'
 import type { Db } from '../storage/db.js'
 
 type EventRow = { seq: number; chat_id: string; type: string; payload: string; audience: string | null; at: number }
-type Client = { socket: WebSocket; cursor: number; user: string; canRead: (chat: string, type: string) => boolean; scheduled: boolean }
+type Client = { socket: WebSocket; cursor: number; user: string; account: () => UserAccount | undefined;
+  canRead: (account: UserAccount, chat: string, type: string) => boolean; scheduled: boolean }
 const maxPending = 512 * 1024
 
 export class Hub {
@@ -25,6 +26,11 @@ export class Hub {
     setImmediate(() => {
       client.scheduled = false
       if (!this.clients.has(client) || client.socket.readyState !== 1) return
+      const account = client.account()
+      if (!account) {
+        client.socket.close(1008, 'Account changed')
+        return
+      }
       const events = this.db.prepare('SELECT * FROM events WHERE seq>? ORDER BY seq LIMIT 200')
         .all(client.cursor) as EventRow[]
       for (const row of events) {
@@ -33,7 +39,7 @@ export class Hub {
           return
         }
         client.cursor = row.seq
-        if ((row.audience !== null && row.audience !== client.user) || !client.canRead(row.chat_id, row.type)) continue
+        if ((row.audience !== null && row.audience !== client.user) || !client.canRead(account, row.chat_id, row.type)) continue
         const event: LiveEvent = { seq: row.seq, chatId: row.chat_id, type: row.type, payload: JSON.parse(row.payload), at: row.at }
         client.socket.send(JSON.stringify(event))
       }
@@ -42,15 +48,21 @@ export class Hub {
     })
   }
 
-  subscribe(socket: WebSocket, user: string, canRead: Client['canRead'], sinceSeq?: number) {
+  subscribe(socket: WebSocket, user: string, account: Client['account'], canRead: Client['canRead'], sinceSeq?: number) {
     const latest = Number(this.db.prepare('SELECT max(seq) AS seq FROM events').get()?.seq ?? 0)
     const reset = sinceSeq === undefined || sinceSeq > latest
-    const client = { socket, user, canRead, cursor: reset ? latest : sinceSeq, scheduled: false }
+    const client = { socket, user, account, canRead, cursor: reset ? latest : sinceSeq, scheduled: false }
     this.clients.add(client)
     socket.on('error', () => this.clients.delete(client))
     socket.on('close', () => this.clients.delete(client))
     socket.send(JSON.stringify({ type: reset ? 'snapshot' : 'connected', seq: client.cursor }))
     this.schedule(client)
+  }
+
+  disconnectUser(user: string) {
+    for (const client of this.clients) {
+      if (client.user === user) client.socket.close(1008, 'Account changed')
+    }
   }
 
   close() {

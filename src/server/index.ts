@@ -1,18 +1,18 @@
 import { randomUUID } from 'node:crypto'
-import Fastify, { type FastifyRequest } from 'fastify'
+import Fastify, { type FastifyReply, type FastifyRequest } from 'fastify'
 import websocket from '@fastify/websocket'
 import { createReadStream } from 'node:fs'
 import { constants } from 'node:fs'
 import { open, realpath, stat } from 'node:fs/promises'
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { openDb, transaction } from '../storage/db.js'
+import { databaseName, openDb, transaction } from '../storage/db.js'
 import { Attachments, maxAttachmentBytes } from '../storage/attachments.js'
-import { chatById, createChat, history, messageCounts, jumpMessage, quoteFor, readDraft, storeDraft, type Chat } from '../storage/history.js'
+import { canAccessChat, chatById, createChat, history, messageCounts, jumpMessage, quoteFor, readDraft, storeDraft, type Chat } from '../storage/history.js'
 import { createDrivers, modelCapabilities } from '../drivers/registry.js'
 import type { Driver } from '../drivers/types.js'
 import { HttpError } from '../core/errors.js'
-import { allowed, efforts, loadConfig, type Config } from '../core/config.js'
+import { efforts, loadConfig, type Config } from '../core/config.js'
 import { Hub } from '../core/hub.js'
 import { Scheduler } from '../core/scheduler.js'
 import { Quotas } from '../core/quotas.js'
@@ -20,7 +20,40 @@ import { Queue } from '../core/queue.js'
 import { LegacyPoller } from '../adapters/legacy-poller.js'
 import { enqueueMail, resolveSession } from '../adapters/chat-send.js'
 import { visibleMessageText } from '../storage/senders.js'
-import type { ChatSummary, Folder, Goal, Sender } from '../shared/protocol.js'
+import { Users, sessionSeconds, usernamePattern, userRoleProfile } from '../storage/users.js'
+import { absoluteFilePath, fileLinkPath, userRoles, type AllowedChats, type ChatSummary, type Folder, type Goal, type Sender, type UserAccount,
+  type UserPatch, type UserRole } from '../shared/protocol.js'
+
+type Auth = { account: UserAccount; viaProxy: boolean }
+declare module 'fastify' {
+  interface FastifyRequest { cockpitAuth: Auth | null }
+}
+
+const sessionCookie = 'cockpit_session'
+function cookieToken(request: FastifyRequest) {
+  return request.headers.cookie?.split(';').map(part => part.trim())
+    .find(part => part.startsWith(sessionCookie + '='))?.slice(sessionCookie.length + 1)
+}
+function setSessionCookie(reply: FastifyReply, secure: boolean, token = '') {
+  void reply.header('Set-Cookie',
+    `${sessionCookie}=${token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${token ? sessionSeconds : 0}${secure ? '; Secure' : ''}`)
+}
+function username(value: unknown) {
+  const name = string(value, 128).trim()
+  if (!usernamePattern.test(name)) throw new HttpError(400, 'Invalid username')
+  return name
+}
+function role(value: unknown): UserRole {
+  const result = userRoles.find(role => role === value)
+  if (!result) throw new HttpError(400, 'Invalid role')
+  return result
+}
+function chatGrants(value: unknown): AllowedChats {
+  if (value === 'all') return value
+  if (!Array.isArray(value)) throw new HttpError(400, 'Expected chat IDs or all')
+  return [...new Set(value.map(id => string(id, 200)))]
+}
+
 
 type Params = { id: string; ticket: string; schedId: string }
 type Query = { cursor?: string; after?: string; anchor?: string; limit?: string; sinceSeq?: string; refresh?: string }
@@ -90,6 +123,10 @@ const fileRealpath = async (path: string) => {
 
 export async function createServer(config: Config, driver?: Driver) {
   const db = openDb(config.dataDir)
+  const users = new Users(db)
+  if (config.mode === 'local' && config.bootstrapPassword) {
+    users.bootstrap(config.localUser, config.displayNames[config.localUser] ?? config.localUser, config.bootstrapPassword)
+  }
   const files = new Attachments(db, config.dataDir)
   const hub = new Hub(db)
   const drivers = createDrivers(config, db, driver)
@@ -99,14 +136,42 @@ export async function createServer(config: Config, driver?: Driver) {
     catch { /* doctor reports CLI contract diagnostics */ }
   }))
   const legacy = new LegacyPoller(config, db, hub, files)
-  const queue = new Queue(db, hub, files, drivers, config, id => legacy.afterSend(id))
+  const queue = new Queue(db, hub, files, drivers, config, legacy)
   const scheduler = new Scheduler(db, queue, hub, files)
   const quotas = new Quotas(config, drivers.codex)
   const app = Fastify({ logger: false, bodyLimit: 256 * 1024 })
-  app.decorateRequest('cockpitUser', '')
+  app.decorateRequest('cockpitAuth', null)
   await app.register(websocket, { options: { maxPayload: 16 * 1024, perMessageDeflate: false } })
-  const identity = (request: FastifyRequest) => (request as FastifyRequest & { cockpitUser: string }).cockpitUser
-  app.addHook('onRequest', async request => {
+  const auth = (request: FastifyRequest) => {
+    if (!request.cockpitAuth) throw new HttpError(401, 'Authentication required')
+    return request.cockpitAuth
+  }
+  const identity = (request: FastifyRequest) => auth(request).account.id
+  const writable = (request: FastifyRequest) => {
+    if (auth(request).account.role === 'viewer') throw new HttpError(403, 'Read-only account')
+  }
+  const admin = (request: FastifyRequest) => {
+    if (auth(request).account.role !== 'admin') throw new HttpError(403, 'Administrator required')
+  }
+  const trustedProxy = (request: FastifyRequest) => config.mode === 'proxy' &&
+    config.trustedProxies.includes(request.raw.socket.remoteAddress?.replace(/^::ffff:/, '') ?? '')
+  const secure = (request: FastifyRequest) => request.protocol === 'https' ||
+    (trustedProxy(request) && (request.headers['x-forwarded-proto'] === 'https' || config.origin?.startsWith('https://') === true))
+  const proxyUsername = (request: FastifyRequest) => {
+    const header = request.headers['x-cockpit-user']
+    return trustedProxy(request) && typeof header === 'string' && usernamePattern.test(header) ? header : undefined
+  }
+  const resolveAuth = (request: FastifyRequest): Auth | null => {
+    const account = users.session(cookieToken(request))
+    if (account) return { account, viaProxy: false }
+    const username = proxyUsername(request)
+    if (username) {
+      const account = users.proxy(username)
+      if (account && account.disabledAt === null) return { account, viaProxy: true }
+    }
+    return null
+  }
+  app.addHook('onRequest', async (request, reply) => {
     const isSocket = request.headers.upgrade?.toLowerCase() === 'websocket'
     const origin = request.headers.origin
     const host = request.headers.host ?? ''
@@ -114,19 +179,17 @@ export async function createServer(config: Config, driver?: Driver) {
       throw new HttpError(403, 'Invalid local host')
     }
     if (origin && (isSocket || !['GET', 'HEAD', 'OPTIONS'].includes(request.method))) {
-      const expected = config.origin ?? `${request.protocol}://${host}`
+      const expected = config.origin ?? `${secure(request) ? 'https' : 'http'}://${host}`
       if (origin !== expected) throw new HttpError(403, 'Origin mismatch')
     }
-    const mutable = request as FastifyRequest & { cockpitUser: string }
-    if (config.mode === 'local') mutable.cockpitUser = config.localUser
-    else {
-      const ip = request.raw.socket.remoteAddress?.replace(/^::ffff:/, '') ?? ''
-      if (!config.trustedProxies.includes(ip)) throw new HttpError(403, 'Trusted proxy required')
-      const user = request.headers['x-cockpit-user']
-      if (user === undefined && request.routeOptions.url === '/api/health') return
-      if (typeof user !== 'string' || !/^[\p{L}\p{N}_.@-]{1,128}$/u.test(user)) throw new HttpError(401, 'Trusted identity required')
-      mutable.cockpitUser = user
-    }
+    const url = request.routeOptions.url
+    if (!url?.startsWith('/api/') && url !== '/ws') return
+    void reply.header('Cache-Control', 'private, no-store')
+    if (url === '/api/auth/login' || url === '/api/auth/logout') return
+    request.cockpitAuth = resolveAuth(request)
+    if (url === '/api/health') return
+    auth(request)
+    if (!['GET', 'HEAD', 'OPTIONS'].includes(request.method) && url !== '/api/chats/:id/preferences') writable(request)
   })
   app.setErrorHandler((error: Error & { statusCode?: number }, _request, reply) => {
     const status = error.statusCode && error.statusCode >= 400 && error.statusCode < 500 ? error.statusCode : 500
@@ -134,25 +197,33 @@ export async function createServer(config: Config, driver?: Driver) {
       ...(error instanceof HttpError ? error.details : {}) })
   })
   app.addContentTypeParser(uploadMimes, { parseAs: 'buffer', bodyLimit: maxAttachmentBytes }, (_req, data, done) => done(null, data))
-  const canRead = (user: string, chat: Chat | undefined): chat is Chat => Boolean(chat && chat.deleted_at === null && allowed(config, user, chat))
+  const canRead = (account: UserAccount, chat: Chat | undefined): chat is Chat =>
+    Boolean(chat && chat.deleted_at === null && canAccessChat(account, chat))
   const requireChat = (request: FastifyRequest, legacy = false) => {
-    const user = identity(request)
+    const { account } = auth(request)
+    const user = account.id
     const { id } = param(request)
     const chat = legacy ? resolveSession(db, id) : chatById(db, id)
-    if (!canRead(user, chat)) throw new HttpError(404, 'Chat not found')
+    if (!canRead(account, chat)) throw new HttpError(404, 'Chat not found')
     return { user, chat }
   }
   const ownChat = (request: FastifyRequest) => {
     const { chat, user } = requireChat(request)
-    if (chat.owner !== user) throw new HttpError(403, 'Chat owner required')
+    if (chat.owner !== user) admin(request)
     return { chat, user }
+  }
+  const attribution = (request: FastifyRequest, data: Record<string, unknown>): Sender => {
+    const { account, viaProxy } = auth(request)
+    return (viaProxy ? suppliedSender(request, data) : undefined) ??
+      { senderKind: 'human', senderLabel: account.displayName }
   }
   const getGoal = (id: string) => queue.goalSnapshot(id)
   const chatCapabilities = (chat: Chat) => {
     const profile = config.profiles[chat.profile_id]
     return profile && modelCapabilities(profile, chat.selected_model ?? profile.model, capabilities.get(profile.id))
   }
-  function summary(chat: Chat, user: string): ChatSummary {
+  function summary(chat: Chat, account: UserAccount): ChatSummary {
+    const user = account.id
     const profile = config.profiles[chat.profile_id]
     const latest = db.prepare(`SELECT text,role,created_at FROM messages WHERE chat_id=? AND bridge_staging=0
       ORDER BY created_at DESC,row_id DESC LIMIT 1`).get(chat.id)
@@ -167,21 +238,70 @@ export async function createServer(config: Config, driver?: Driver) {
       model: chat.selected_model ?? profile?.model ?? null, actualModel: typeof machine?.model === 'string' ? machine.model : null, effort: chat.effort ?? profile?.effort ?? null, updatedAt: chat.updated_at,
       preview: visibleMessageText(String(latest?.text ?? '')).slice(0, 240), progress, usage: usage ?? null,
       activeGoal: getGoal(chat.id)?.status === 'active', pinned: Boolean(chat.pinned_at || prefs?.pinned),
-      folder: chat.owner === user ? chat.folder : null, sortOrder: chat.sort_order, owner: chat.owner === user, archived: Boolean(chat.archived),
+      folder: chat.owner === user ? chat.folder : null, sortOrder: chat.sort_order, owner: chat.owner === user, canManage: account.role !== 'viewer' && (chat.owner === user || account.role === 'admin'), archived: Boolean(chat.archived),
       ...queue.bridgePrefs(chat), routerLocked: Boolean(chat.router_locked), pinned_at: chat.pinned_at, unread: counts.unread_count > 0, ...counts,
       sleeping: processState === 'asleep', processState, driver: profile?.driver ?? 'agy', approvals: queue.approvals(chat.id),
       canPauseGoal: chatCapabilities(chat)?.goalPause ?? !chatCapabilities(chat)?.nativeGoal,
       images: chatCapabilities(chat)?.images ?? false }
   }
   app.get('/api/health', async request => {
-    const user = identity(request)
-    return { status: 'ok', stage: 2, ...(user ? { user, displayName: config.displayNames[user] } : {}) }
+    const account = request.cockpitAuth?.account
+    return { status: 'ok', stage: 3, ...(account && { user: account.id, displayName: account.displayName }) }
   })
-  const profilesFor = (user: string) => Object.values(config.profiles)
-    .filter(profile => !profile.users || profile.users.includes(user))
+  app.get('/api/auth/me', async request => {
+    const { account, viaProxy } = auth(request)
+    return userRoleProfile(account, viaProxy)
+  })
+  app.post('/api/auth/login', async (request, reply) => {
+    const data = body(request)
+    const { user, token } = users.login(string(data.username, 128, true).trim(), string(data.password, 1024, true))
+    users.logout(cookieToken(request))
+    hub.notify()
+    setSessionCookie(reply, secure(request), token)
+    return userRoleProfile(user, false)
+  })
+  app.post('/api/auth/logout', async (request, reply) => {
+    users.logout(cookieToken(request))
+    hub.notify()
+    setSessionCookie(reply, secure(request))
+    return { loggedOut: true, proxyAvailable: Boolean(proxyUsername(request)) }
+  })
+  app.get('/api/users', async request => {
+    admin(request)
+    return users.list()
+  })
+  app.post('/api/users', async (request, reply) => {
+    admin(request)
+    const data = body(request)
+    const user = users.create({ username: username(data.username), displayName: string(data.displayName, 160).trim(),
+      password: string(data.password, 1024), role: role(data.role), allowedChats: chatGrants(data.allowedChats ?? 'all') })
+    return reply.code(201).send(user)
+  })
+  app.patch('/api/users/:id', async request => {
+    admin(request)
+    const data = body(request)
+    const patch: UserPatch = {}
+    if (data.displayName !== undefined) patch.displayName = string(data.displayName, 160).trim()
+    if (data.role !== undefined) patch.role = role(data.role)
+    if (data.allowedChats !== undefined) patch.allowedChats = chatGrants(data.allowedChats)
+    if (data.password !== undefined) patch.password = string(data.password, 1024)
+    if (data.disabled !== undefined) patch.disabled = flag(data.disabled)
+    const user = users.update(param(request).id, patch)
+    hub.disconnectUser(user.id)
+    return user
+  })
+  app.delete('/api/users/:id', async request => {
+    admin(request)
+    const { id } = param(request)
+    users.delete(id)
+    hub.disconnectUser(id)
+    return { deleted: true }
+  })
+  const profilesFor = (account: UserAccount) => Object.values(config.profiles)
+    .filter(profile => !profile.users || profile.users.includes(account.username))
   app.get('/api/profiles', async request => {
     const user = identity(request)
-    const profiles = profilesFor(user)
+    const profiles = profilesFor(auth(request).account)
     await quotas.refresh(profiles)
     return profiles.map(profile => {
       const { id, label, driver, model, effort } = profile
@@ -195,23 +315,23 @@ export async function createServer(config: Config, driver?: Driver) {
     })
   })
   app.get('/api/chats', async request => {
-    const user = identity(request)
+    const { account } = auth(request)
     return (db.prepare('SELECT * FROM chats WHERE deleted_at IS NULL ORDER BY sort_order ASC,updated_at DESC,id').all() as Chat[])
-      .filter(chat => canRead(user, chat)).map(chat => summary(chat, user))
+      .filter(chat => canRead(account, chat)).map(chat => summary(chat, account))
   })
   app.post('/api/chats', async (request, reply) => {
     const user = identity(request)
     const data = body(request)
     const title = string(data.title, 160).trim()
     const profileId = string(data.profileId ?? 'default', 100)
-    if (!profilesFor(user).some(profile => profile.id === profileId)) throw new HttpError(404, 'Profile not found')
+    if (!profilesFor(auth(request).account).some(profile => profile.id === profileId)) throw new HttpError(404, 'Profile not found')
     const chat = transaction(db, () => {
       const chat = createChat(db, { owner: user, title, profileId })
       hub.append(chat.id, 'chat', {})
       return chat
     })
     hub.notify()
-    return reply.code(201).send(summary(chat, user))
+    return reply.code(201).send(summary(chat, auth(request).account))
   })
   app.get('/api/folders', async request => db.prepare(`SELECT id,name,sort_order AS sortOrder FROM folders
     WHERE owner=? ORDER BY sort_order ASC,updated_at DESC,id`)
@@ -247,7 +367,7 @@ export async function createServer(config: Config, driver?: Driver) {
       if (folder !== null && !ownsFolder.get(folder, user)) throw new HttpError(404, 'Folder not found')
       const requested = ids.map(id => {
         const chat = chatById(db, id)
-        if (!canRead(user, chat)) throw new HttpError(404, 'Chat not found')
+        if (!canRead(auth(request).account, chat)) throw new HttpError(404, 'Chat not found')
         if (chat.owner !== user) throw new HttpError(403, 'Chat owner required')
         return chat
       })
@@ -288,36 +408,36 @@ export async function createServer(config: Config, driver?: Driver) {
     const data = body(request)
     const title = data.title === undefined ? chat.title : string(data.title, 160).trim()
     const folder = data.folder === undefined ? chat.folder : data.folder === null ? null : string(data.folder, 100)
-    if (folder && !ownsFolder.get(folder, user)) {
+    if (folder && !ownsFolder.get(folder, chat.owner)) {
       throw new HttpError(404, 'Folder not found')
     }
     const pinnedAt = data.pinned === undefined ? chat.pinned_at : flag(data.pinned) ? chat.pinned_at ?? Date.now() : null
     const archived = data.archived === undefined ? chat.archived : Number(flag(data.archived))
     const routerLocked = data.routerLocked === undefined ? chat.router_locked : Number(flag(data.routerLocked))
     transaction(db, () => {
-      const position = folder === chat.folder ? chat.sort_order : Number(nextPosition.get(user, folder)!.position)
+      const position = folder === chat.folder ? chat.sort_order : Number(nextPosition.get(chat.owner, folder)!.position)
       db.prepare('UPDATE chats SET title=?,folder=?,sort_order=?,pinned_at=?,archived=?,router_locked=? WHERE id=?')
         .run(title, folder, position, pinnedAt, archived, routerLocked, chat.id)
       if (data.pinned !== undefined) db.prepare('UPDATE user_chats SET pinned=0 WHERE chat_id=? AND user_id=?').run(chat.id, user)
       hub.append(chat.id, 'chat', {})
     })
     hub.notify()
-    return summary(chatById(db, chat.id)!, user)
+    return summary(chatById(db, chat.id)!, auth(request).account)
   })
   app.delete('/api/chats/:id', async request => {
     const { chat } = ownChat(request)
     queue.deleteChat(chat.id)
     return { deleted: true }
   })
-  function routeSettings(user: string, data: Record<string, unknown>, chat?: Chat) {
+  function routeSettings(account: UserAccount, data: Record<string, unknown>, chat?: Chat) {
     const profileId = string(data.profileId, 100)
-    const profile = profilesFor(user).find(profile => profile.id === profileId)
+    const profile = profilesFor(account).find(profile => profile.id === profileId)
     if (!profile) throw new HttpError(404, 'Profile not found')
     const model = data.model === undefined && chat?.profile_id === profileId ? chat.selected_model
       : data.model === null || (data.model === undefined && chat) ? null : string(data.model, 160)
     if (model && model !== profile.model && model !== (chat?.profile_id === profileId ? chat.selected_model : null) &&
       !profile.models.some(entry => entry.id === model) &&
-      !config.sources.some(source => source.owner === user && source.profileId === profileId && source.model === model)) {
+      !config.sources.some(source => source.chatId === chat?.id && source.profileId === profileId && source.model === model)) {
       throw new HttpError(400, 'Unknown model')
     }
     const available = modelCapabilities(profile, model ?? profile.model, capabilities.get(profileId)).efforts
@@ -328,26 +448,27 @@ export async function createServer(config: Config, driver?: Driver) {
     return { profileId, model, effort }
   }
   app.put('/api/chats/:id/profile', async request => {
-    const { chat, user } = ownChat(request)
+    const { chat } = ownChat(request)
     const data = body(request)
-    const { profileId, model, effort } = routeSettings(user, data, chat)
+    const { profileId, model, effort } = routeSettings(auth(request).account, data, chat)
     await queue.changeProfile(chat.id, profileId, effort, model, data.carryContext === true)
-    return summary(chatById(db, chat.id)!, user)
+    return summary(chatById(db, chat.id)!, auth(request).account)
   })
   app.post('/api/models/bulk', async request => {
     const user = identity(request)
+    const { account } = auth(request)
     const data = body(request)
-    const { profileId, model, effort } = routeSettings(user, data)
+    const { profileId, model, effort } = routeSettings(account, data)
     const ids = data.chatIds === undefined ? db.prepare(`SELECT c.id FROM chats c
-      WHERE c.owner=? AND c.deleted_at IS NULL AND c.archived=0 AND c.pinned_at IS NULL AND NOT EXISTS
+      WHERE (? OR c.owner=?) AND c.deleted_at IS NULL AND c.archived=0 AND c.pinned_at IS NULL AND NOT EXISTS
       (SELECT 1 FROM user_chats p WHERE p.chat_id=c.id AND p.user_id=c.owner AND p.pinned=1)
-      ORDER BY c.id`).all(user).map(row => String(row.id)) : (() => {
+      ORDER BY c.id`).all(Number(account.role === 'admin'), user).map(row => String(row.id)) : (() => {
         if (!Array.isArray(data.chatIds)) throw new HttpError(400, 'Expected chatIds array')
         return [...new Set(data.chatIds.map(id => string(id, 200)))]
       })()
     for (const id of ids) {
       const chat = chatById(db, id)
-      if (!chat || chat.owner !== user || chat.deleted_at !== null) throw new HttpError(404, 'Chat not found')
+      if (!canRead(account, chat) || (account.role !== 'admin' && chat.owner !== user)) throw new HttpError(404, 'Chat not found')
     }
     return queue.changeProfiles(ids, profileId, effort, model, false, true)
   })
@@ -357,7 +478,7 @@ export async function createServer(config: Config, driver?: Driver) {
     return { restarted: true }
   })
   app.patch('/api/chats/:id/prefs', async request => {
-    const { chat, user } = ownChat(request)
+    const { chat } = ownChat(request)
     const value = body(request).bridgeEnabled
     const enabled = value === 0 || value === 1 ? value : Number(flag(value))
     transaction(db, () => {
@@ -365,11 +486,12 @@ export async function createServer(config: Config, driver?: Driver) {
       hub.append(chat.id, 'chat', {})
     })
     hub.notify()
-    return summary(chatById(db, chat.id)!, user)
+    return summary(chatById(db, chat.id)!, auth(request).account)
   })
   app.put('/api/chats/:id/preferences', async request => {
     const { chat, user } = requireChat(request)
     const data = body(request)
+    if (data.pinned !== undefined) writable(request)
     transaction(db, () => {
       const old = db.prepare('SELECT pinned,seen_at,last_read_seq FROM user_chats WHERE user_id=? AND chat_id=?').get(user, chat.id)
       const latest = data.seen === true && db.prepare('SELECT max(row_id) AS seq FROM messages WHERE chat_id=? AND bridge_staging=0').get(chat.id)
@@ -382,7 +504,7 @@ export async function createServer(config: Config, driver?: Driver) {
       hub.append(chat.id, 'chat', {}, user)
     })
     hub.notify()
-    return summary(chat, user)
+    return summary(chat, auth(request).account)
   })
   app.get('/api/chats/:id/questions', async request => {
     const { chat } = requireChat(request)
@@ -396,24 +518,24 @@ export async function createServer(config: Config, driver?: Driver) {
     if (mode !== 'mine' && mode !== 'questions') throw new HttpError(400, 'Invalid jump mode')
     if (direction !== 'up' && direction !== 'down') throw new HttpError(400, 'Invalid direction')
     return jumpMessage(db, chat.id, mode, direction, from === undefined ? undefined : string(from, 200),
-      before === undefined ? undefined : integer(Number(string(before, 20))))
+      before === undefined ? undefined : integer(Number(string(before, 20))), identity(request))
   })
   app.get('/api/chats/:id/queue', async request => {
     const { chat, user } = requireChat(request)
-    return queue.snapshot(chat.id, user)
+    return queue.snapshot(chat.id, user, auth(request).account.role === 'admin')
   })
   app.post('/api/chats/:id/queue/pause', async request => {
     const { chat, user } = requireChat(request)
     queue.pause(chat.id, flag(body(request).paused))
-    return queue.snapshot(chat.id, user)
+    return queue.snapshot(chat.id, user, auth(request).account.role === 'admin')
   })
   app.patch('/api/chats/:id/queue/:ticket', async request => {
     const { chat, user } = requireChat(request)
-    return queue.updateWaiting(chat.id, user, param(request).ticket, string(body(request).text, 100_000, true))
+    return queue.updateWaiting(chat.id, user, param(request).ticket, string(body(request).text, 100_000, true), auth(request).account.role === 'admin')
   })
   app.delete('/api/chats/:id/queue/:ticket', async request => {
     const { chat, user } = requireChat(request)
-    return queue.updateWaiting(chat.id, user, param(request).ticket)
+    return queue.updateWaiting(chat.id, user, param(request).ticket, undefined, auth(request).account.role === 'admin')
   })
   app.get('/api/chats/:id/scheduled', async request => {
     const { chat, user } = requireChat(request)
@@ -446,7 +568,7 @@ export async function createServer(config: Config, driver?: Driver) {
     const quoteId = data.quote && typeof data.quote === 'object' ? (data.quote as { messageId?: unknown }).messageId : data.quoteId
     const receipt = queue.enqueue(chat.id, user, { text: string(data.text ?? '', 100_000, true),
       clientMessageId: string(data.clientMessageId, 200), attachments: attachments(data.attachments),
-      attribution: suppliedSender(request, data) ?? { senderKind: 'human', senderLabel: config.displayNames[user] ?? user },
+      attribution: attribution(request, data),
       quote: quoteId ? quoteFor(db, chat.id, string(quoteId, 200)) : null,
       urgent: data.urgent === undefined ? false : flag(data.urgent),
       draftRevision: data.draftRevision === undefined ? undefined : integer(data.draftRevision) })
@@ -460,7 +582,7 @@ export async function createServer(config: Config, driver?: Driver) {
   })
   app.post('/api/chats/:id/retry/:ticket', async (request, reply) => {
     const { chat, user } = requireChat(request)
-    const receipt = queue.retry(chat.id, user, param(request).ticket, request.body ? body(request).confirm === true : false)
+    const receipt = queue.retry(chat.id, user, param(request).ticket, request.body ? body(request).confirm === true : false, auth(request).account.role === 'admin')
     return reply.code(202).send(receipt)
   })
   app.get('/api/chats/:id/draft', async request => {
@@ -486,8 +608,25 @@ export async function createServer(config: Config, driver?: Driver) {
   })
   app.get('/api/files', async (request, reply) => {
     const { path, download } = request.query as { path?: string; download?: string }
-    if (!identity(request)) throw new HttpError(401, 'Trusted identity required')
     if (typeof path !== 'string' || !isAbsolute(path) || path.includes('\0')) throw new HttpError(403, 'Absolute file path required')
+    const { account } = auth(request)
+    if (account.role !== 'admin' && account.allowedChats !== 'all') {
+      const reference = new RegExp(`file://[^\\s<>()"'\\x60]+|${absoluteFilePath.source}`, 'gu')
+      const candidates = db.prepare(`SELECT c.id,c.owner,m.text,m.sender_source AS senderSource
+        FROM messages m JOIN chats c ON c.id=m.chat_id WHERE c.deleted_at IS NULL AND m.bridge_staging=0
+        AND (instr(m.text,?)>0 OR instr(m.text,'file://')>0 OR m.sender_source=?)`)
+        .iterate(path, path) as Iterable<Pick<Chat, 'id' | 'owner'> & { text: string; senderSource: string | null }>
+      let linked = false
+      for (const chat of candidates) {
+        if (!canAccessChat(account, chat)) continue
+        if (chat.senderSource === path || Array.from(chat.text.matchAll(reference)).some(([link]) =>
+          (link.startsWith('file://') ? fileLinkPath(link) : link) === path)) {
+          linked = true
+          break
+        }
+      }
+      if (!linked) throw new HttpError(404, 'File not found')
+    }
     const canonical = await fileRealpath(path)
     if (!canonical) throw new HttpError(404, 'File not found')
     const roots = await Promise.all(config.allowedFileRoots.map(fileRealpath))
@@ -501,6 +640,11 @@ export async function createServer(config: Config, driver?: Driver) {
       // Check the actual opened file in case a parent directory changed after realpath.
       const opened = await fileRealpath(`/proc/self/fd/${handle.fd}`)
       if (!opened || !permitted(opened)) throw new HttpError(403, 'File outside allowed roots')
+      if (account.role !== 'admin') {
+        const dataRoot = await fileRealpath(config.dataDir)
+        if (dataRoot && dirname(opened) === dataRoot && [databaseName, ...['-wal', '-shm', '-journal'].map(suffix =>
+          databaseName + suffix)].includes(basename(opened))) throw new HttpError(404, 'File not found')
+      }
       const info = await handle.stat()
       if (!info.isFile()) throw new HttpError(404, 'File not found')
       const extension = extname(opened).toLowerCase()
@@ -526,11 +670,11 @@ export async function createServer(config: Config, driver?: Driver) {
   })
   app.get('/api/attachments/:id/info', async request => {
     const user = identity(request)
-    return files.info(user, param(request).id, chat => allowed(config, user, chat))
+    return files.info(user, param(request).id, chat => canAccessChat(auth(request).account, chat))
   })
   app.get('/api/attachments/:id', async (request, reply) => {
     const user = identity(request)
-    const file = await files.get(user, param(request).id, chat => allowed(config, user, chat))
+    const file = await files.get(user, param(request).id, chat => canAccessChat(auth(request).account, chat))
     if (file.name) {
       const name = encodeURIComponent(file.name).replace(/['()*]/g, char => `%${char.charCodeAt(0).toString(16)}`)
       void reply.header('Content-Disposition', `attachment; filename*=UTF-8''${name}`)
@@ -540,7 +684,7 @@ export async function createServer(config: Config, driver?: Driver) {
   })
   app.get('/api/chats/:id/goal', async request => {
     const { chat } = requireChat(request)
-    return query(request).refresh === '1' ? queue.goal(chat.id, { type: 'get' }, Boolean(chatCapabilities(chat)?.nativeGoal))
+    return query(request).refresh === '1' && auth(request).account.role !== 'viewer' ? queue.goal(chat.id, { type: 'get' }, Boolean(chatCapabilities(chat)?.nativeGoal))
       : getGoal(chat.id)
   })
   app.post('/api/chats/:id/goal', async request => {
@@ -574,17 +718,20 @@ export async function createServer(config: Config, driver?: Driver) {
     const key = request.headers['idempotency-key']
     const data = body(request)
     return reply.code(202).send(enqueueMail(queue, chat.id, user, data, typeof key === 'string' ? key : undefined,
-      value => string(value, 100_000), suppliedSender(request, data)))
+      value => string(value, 100_000), attribution(request, data)))
   })
   app.get('/ws', { websocket: true }, (socket, request) => {
-    const user = identity(request)
+    const { account, viaProxy } = auth(request)
     const value = query(request).sinceSeq
     const since = value === undefined ? undefined : Number(value)
-    hub.subscribe(socket, user, (id, type) => {
+    const currentAccount = () => {
+      const current = viaProxy ? users.get(account.id) : users.session(cookieToken(request))
+      return current?.id === account.id && current.disabledAt === null ? current : undefined
+    }
+    hub.subscribe(socket, account.id, currentAccount, (current, id, type) => {
       const chat = chatById(db, id)
-      return type === 'chat_deleted' ? Boolean(chat && allowed(config, user, chat)) : canRead(user, chat)
-    },
-      since !== undefined && Number.isSafeInteger(since) && since >= 0 ? since : undefined)
+      return type === 'chat_deleted' ? Boolean(chat && canAccessChat(current, chat)) : canRead(current, chat)
+    }, since !== undefined && Number.isSafeInteger(since) && since >= 0 ? since : undefined)
   })
   const types: Record<string, string> = { '.js': 'text/javascript', '.css': 'text/css', '.html': 'text/html',
     '.svg': 'image/svg+xml', '.png': 'image/png' }

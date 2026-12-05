@@ -1,4 +1,4 @@
-import type { Account, AttachmentInfo, BulkResult, ChatSummary, Delegate, Draft, Folder, Goal, HistoryMessage, JumpMode, QueueView, Receipt, ScheduledMessage } from '../shared/protocol'
+import type { Account, AttachmentInfo, BulkResult, ChatSummary, Delegate, Draft, Folder, Goal, HistoryMessage, JumpMode, QueueView, Receipt, ScheduledMessage, NewUser, UserAccount, UserPatch, UserProfile } from '../shared/protocol'
 
 export type Page = { messages: HistoryMessage[]; cursor: string | null; nextCursor: string | null }
 export type Profile = { id: string; label: string; model: string | null; effort: string | null; driver: string; account: Account | null
@@ -14,13 +14,22 @@ async function request<T>(path: string, method = 'GET', body?: unknown, signal?:
     headers: body === undefined ? undefined : { 'Content-Type': blob ? 'application/octet-stream' : 'application/json' },
     body: body === undefined ? undefined : blob ? body : JSON.stringify(body) })
   const data = await response.json()
-  if (!response.ok) throw new ApiError(response.status, data)
+  if (!response.ok) {
+    if (response.status === 401 && !path.startsWith('/api/auth/')) window.dispatchEvent(new Event('cockpit:unauthorized'))
+    throw new ApiError(response.status, data)
+  }
   return data as T
 }
 const chat = (id: string) => `/api/chats/${encodeURIComponent(id)}`
 export const imageUrl = (id: string) => `/api/attachments/${encodeURIComponent(id)}`
 export const api = {
-  health: () => request<{ user: string; displayName?: string }>('/api/health'),
+  me: () => request<UserProfile>('/api/auth/me'),
+  login: (username: string, password: string) => request<UserProfile>('/api/auth/login', 'POST', { username, password }),
+  logout: () => request<{ loggedOut: boolean; proxyAvailable: boolean }>('/api/auth/logout', 'POST'),
+  users: () => request<UserAccount[]>('/api/users'),
+  createUser: (input: NewUser) => request<UserAccount>('/api/users', 'POST', input),
+  updateUser: (id: string, input: UserPatch) => request<UserAccount>('/api/users/' + encodeURIComponent(id), 'PATCH', input),
+  deleteUser: (id: string) => request('/api/users/' + encodeURIComponent(id), 'DELETE'),
   chats: () => request<ChatSummary[]>('/api/chats'),
   folders: () => request<Folder[]>('/api/folders'),
   reorderChats: (folderId: string | null, orderedIds: string[]) =>

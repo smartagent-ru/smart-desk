@@ -1,10 +1,15 @@
 import { randomUUID } from 'node:crypto'
 import type { Db } from './db.js'
-import type { AttachmentInfo, Draft, HistoryMessage, JumpMode, Quote, QueueStatus, Receipt, Sender, TurnOutcome } from '../shared/protocol.js'
+import type { AttachmentInfo, Draft, HistoryMessage, JumpMode, Quote, QueueStatus, Receipt, Sender, TurnOutcome, UserAccount } from '../shared/protocol.js'
 import { classifySender, visibleMessageText } from './senders.js'
 import { HttpError } from '../core/errors.js'
 
 export type Chat = { id: string; title: string; owner: string; profile_id: string; updated_at: number; effort: string | null; selected_model: string | null; folder: string | null; sort_order: number; pinned_at: number | null; archived: number; deleted_at: number | null; queue_paused: number; router_locked: number; cwd: string | null; bridge_enabled: number | null }
+export function canAccessChat(user: UserAccount, chat: { id: string; owner: string }) {
+  return user.disabledAt === null && (user.role === 'admin' || user.allowedChats === 'all' ||
+    (user.role === 'member' && chat.owner === user.id) || user.allowedChats.includes(chat.id))
+}
+
 export type QueueRow = {
   ticket: string; chat_id: string; author: string; client_id: string; message_id: string; input_hash: string
   bridge_source: string | null; status: QueueStatus; outcome: TurnOutcome; native_id: string | null; attempt: number; started_at: number | null
@@ -118,18 +123,18 @@ export function messageCounts(db: Db, chatId: string, lastReadSeq: number) {
     .get(chatId, lastReadSeq, chatId) as { unread_count: number; question_count: number }
 }
 
-export function jumpMessage(db: Db, chatId: string, mode: JumpMode, direction: 'up' | 'down', from?: string, before?: number) {
+export function jumpMessage(db: Db, chatId: string, mode: JumpMode, direction: 'up' | 'down', from?: string, before?: number, user?: string) {
   const anchor = from !== undefined
     ? db.prepare('SELECT created_at,row_id FROM messages WHERE chat_id=? AND bridge_staging=0 AND id=?').get(chatId, from)
     : before !== undefined && db.prepare('SELECT created_at,row_id FROM messages WHERE chat_id=? AND bridge_staging=0 AND row_id=?').get(chatId, before)
   if ((from !== undefined || before !== undefined) && !anchor) throw new HttpError(404, 'Message not found')
   const order = direction === 'up' ? 'DESC' : 'ASC'
   const comparison = direction === 'up' ? '<' : '>'
-  const filter = mode === 'questions' ? 'needs_answer=1' : "role='user' AND (sender_kind='human' OR sender_kind IS NULL)"
+  const filter = mode === 'questions' ? 'needs_answer=1' : "role='user' AND (sender_kind='human' OR sender_kind IS NULL) AND (author=? OR author IS NULL)"
   const rows = db.prepare(`SELECT id, sender_kind, CASE WHEN sender_kind IS NULL THEN text END AS text
     FROM messages WHERE chat_id=? AND bridge_staging=0 AND ${filter} ${anchor ? `AND (created_at,row_id)${comparison}(?,?)` : ''}
     ORDER BY created_at ${order},row_id ${order} ${mode === 'questions' ? 'LIMIT 1' : ''}`)
-    .iterate(chatId, ...(anchor ? [anchor.created_at, anchor.row_id] : []))
+    .iterate(chatId, ...(mode === 'mine' ? [user ?? null] : []), ...(anchor ? [anchor.created_at, anchor.row_id] : []))
   for (const row of rows) {
     if (mode === 'questions' || row.sender_kind === 'human' || classifySender('user', String(row.text)).senderKind === 'human') {
       return { messageId: String(row.id) }

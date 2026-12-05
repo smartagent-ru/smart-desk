@@ -12,7 +12,6 @@ import { answerPrefix, type HistoryMessage, type Receipt } from '../src/shared/p
 import { fixture, png, scratch, until } from './helpers.mjs'
 
 const alice = { 'x-cockpit-user': 'alice' }
-const bob = { 'x-cockpit-user': 'bob' }
 type Inject = { method?: 'GET' | 'PUT' | 'POST' | 'PATCH' | 'DELETE'; url: string; headers?: Record<string, string>; payload?: string | Buffer | object }
 
 async function fixtureConfig(directory: string, env: NodeJS.ProcessEnv = {}) {
@@ -30,6 +29,15 @@ async function setup(t: TestContext, env: NodeJS.ProcessEnv = {}) {
   const server = await createServer(config)
   t.after(() => server.app.close())
   const call = (options: Inject) => server.app.inject({ ...options, headers: { ...alice, ...options.headers } })
+  const createdBob = await call({ method: 'POST', url: '/api/users',
+    payload: { username: 'bob', displayName: 'Bob', password: 'synthetic-bob', role: 'member', allowedChats: [] } })
+  assert.equal(createdBob.statusCode, 201)
+  const bobId = createdBob.json().id as string
+  const loggedIn = await call({ method: 'POST', url: '/api/auth/login', payload: { username: 'bob', password: 'synthetic-bob' } })
+  const bob = { cookie: String(loggedIn.headers['set-cookie']).split(';')[0] }
+  async function allowBob(chat: string) {
+    await call({ method: 'PATCH', url: '/api/users/' + bobId, payload: { allowedChats: [chat] } })
+  }
   async function create(title = 'Fixture chat') {
     const response = await call({ method: 'POST', url: '/api/chats', payload: { title } })
     assert.equal(response.statusCode, 201)
@@ -44,7 +52,7 @@ async function setup(t: TestContext, env: NodeJS.ProcessEnv = {}) {
     return call({ method: 'POST', url: `/api/chats/${chat}/messages`, payload: { text, clientMessageId, ...extra } })
   }
   const inputs = async () => (await readFile(log, 'utf8')).trim().split('\n').map(line => JSON.parse(line))
-  return { ...server, create, call, messages, send, log, inputs, directory, config }
+  return { ...server, create, call, messages, send, log, inputs, directory, config, bob, bobId, allowBob }
 }
 
 test('FIFO, persisted receipts and idempotency are scoped to clientMessageId', async t => {
@@ -80,21 +88,21 @@ test('SQLite restart resumes queued items and keeps interrupted dispatch uncerta
       VALUES (?,'restart-chat','local',?,?,?, ?,?)`).run(id, id, id, 'fixture', status, id === 'a' ? at : null)
   }
   first.close()
-  const config = await fixtureConfig(directory)
+  const config = await fixtureConfig(directory, { COCKPIT_AUTH_MODE: 'proxy' })
   const { app, db } = await createServer(config)
   t.after(() => app.close())
   await until(() => db.prepare("SELECT 1 FROM queue_items WHERE ticket='b' AND outcome='completed'").get())
   assert.equal(db.prepare("SELECT status FROM queue_items WHERE ticket='a'").get()?.status, 'uncertain')
-  const retry = await app.inject({ method: 'POST', url: '/api/chats/restart-chat/retry/a', payload: {} })
+  const retry = await app.inject({ method: 'POST', headers: { 'x-cockpit-user': 'local' }, url: '/api/chats/restart-chat/retry/a', payload: {} })
   assert.equal(retry.statusCode, 409)
-  const replay = await app.inject({ method: 'POST', url: '/api/chats/restart-chat/retry/a', payload: { confirm: true } })
+  const replay = await app.inject({ method: 'POST', headers: { 'x-cockpit-user': 'local' }, url: '/api/chats/restart-chat/retry/a', payload: { confirm: true } })
   assert.equal(replay.json().ticket, 'a')
   await until(() => db.prepare("SELECT 1 FROM queue_items WHERE ticket='a' AND outcome='completed'").get())
   assert.equal(db.prepare("SELECT count(*) AS n FROM messages WHERE role='user'").get()?.n, 2)
 })
 
 test('attachment access, image-only input and traversal 404', async t => {
-  const { create, call, send, messages, config } = await setup(t)
+  const { create, call, send, messages, bob, allowBob } = await setup(t)
   const chat = await create()
   const upload = await call({ method: 'POST', url: '/api/attachments', headers: { 'content-type': 'image/png' }, payload: png })
   assert.equal(upload.statusCode, 201)
@@ -106,7 +114,7 @@ test('attachment access, image-only input and traversal 404', async t => {
   assert.equal((await call({ url: '/api/attachments/..%5cconfig.toml' })).statusCode, 404)
   assert.equal((await send(chat, '', 'image', { attachments: [id] })).statusCode, 202)
   await until(async () => (await messages(chat)).some(row => row.text.startsWith('Изображение прочитано')))
-  config.acl.bob = [chat]
+  await allowBob(chat)
   assert.deepEqual((await call({ url, headers: bob })).rawPayload, png)
   const unauthorizedReuse = await call({ method: 'POST', url: `/api/chats/${chat}/messages`,
     headers: bob, payload: { clientMessageId: 'borrowed-image', text: '', attachments: [id] } })
@@ -114,18 +122,18 @@ test('attachment access, image-only input and traversal 404', async t => {
 })
 
 test('two users: chat ACL, isolated draft revisions and conditional clear', async t => {
-  const { app, create, call, config, send } = await setup(t)
+  const { app, create, call, send, bob, allowBob } = await setup(t)
   const health = await app.inject({ url: '/api/health', remoteAddress: '127.0.0.1' })
   assert.equal(health.statusCode, 200)
-  assert.deepEqual(health.json(), { status: 'ok', stage: 2 })
-  assert.equal((await app.inject({ url: '/api/health', remoteAddress: '192.0.2.1' })).statusCode, 403)
+  assert.deepEqual(health.json(), { status: 'ok', stage: 3 })
+  assert.equal((await app.inject({ url: '/api/health', remoteAddress: '192.0.2.1' })).statusCode, 200)
   assert.equal((await call({ url: '/api/health' })).json().user, 'alice')
   assert.equal((await app.inject({ url: '/api/chats' })).statusCode, 401)
   const chat = await create()
   const path = `/api/chats/${chat}/draft`
   assert.equal((await call({ url: path, headers: bob })).statusCode, 404)
   assert.deepEqual((await call({ url: '/api/chats', headers: bob })).json(), [])
-  config.acl.bob = [chat]
+  await allowBob(chat)
   assert.equal((await call({ method: 'PUT', url: path, payload: { text: 'Alice', revision: 0 } })).json().revision, 1)
   assert.equal((await call({ url: path, headers: bob })).json().text, '')
   await call({ method: 'PUT', url: path, headers: bob, payload: { text: 'Bob', revision: 0 } })
@@ -203,7 +211,7 @@ test('stop matches the current ticket, respected without autoreplay', async t =>
 })
 
 test('chat-send resolves historical alias and returns an idempotent machine receipt', async t => {
-  const { db, create, call, messages } = await setup(t)
+  const { db, create, call, messages, bob } = await setup(t)
   const chat = await create()
   db.prepare('INSERT INTO chat_aliases VALUES (?,?)').run('legacy', chat)
   const request = { method: 'POST' as const, url: '/api/sessions/legacy/queue',
@@ -221,10 +229,10 @@ test('chat-send resolves historical alias and returns an idempotent machine rece
 })
 
 test('WebSocket catches up with monotonic seq and filters shared chat drafts', async t => {
-  const { app, config, create, call, send, db } = await setup(t)
+  const { app, create, call, send, db, bob, allowBob } = await setup(t)
   const chat = await create()
   const other = await create('Private chat')
-  config.acl.bob = [chat]
+  await allowBob(chat)
   const origin = await app.listen({ host: '127.0.0.1', port: 0 })
   await call({ method: 'PUT', url: `/api/chats/${chat}/draft`, payload: { text: 'Alice only', revision: 0 } })
   await send(other, 'private', 'private')
@@ -271,7 +279,7 @@ test('history anchors and cursor pagination, delegates and goal lifecycle', asyn
 })
 
 test('Wave 1: personal folders, pinning, rename, archive, and delete', async t => {
-  const { call, config, create, db } = await setup(t)
+  const { call, create, db, bob, allowBob } = await setup(t)
   const older = await create('Original')
   const newer = await create('Recent')
   db.prepare('UPDATE chats SET updated_at=1 WHERE id=?').run(older)
@@ -283,7 +291,7 @@ test('Wave 1: personal folders, pinning, rename, archive, and delete', async t =
   assert.deepEqual((await call({ url: '/api/folders' })).json(), [folder])
   assert.deepEqual((await call({ url: '/api/folders', headers: bob })).json(), [])
   assert.equal((await call({ method: 'DELETE', url: '/api/folders/' + folder.id, headers: bob })).statusCode, 404)
-  config.acl.bob = [older]
+  await allowBob(older)
   assert.equal((await call({ method: 'PATCH', url: route, headers: bob, payload: { title: 'Denied' } })).statusCode, 403)
   const change = await call({ method: 'PATCH', url: route, payload: { title: 'Renamed', folder: folder.id, pinned: true } })
   assert.equal(change.statusCode, 200)
@@ -305,14 +313,13 @@ test('Wave 1: personal folders, pinning, rename, archive, and delete', async t =
 })
 
 test('Chat reorder moves between folders atomically and persists positions', async t => {
-  const { call, config, create, directory, db } = await setup(t)
+  const { call, create, directory, db, bob, bobId } = await setup(t)
   const first = await create()
   const second = await create()
   const moved = await create()
   const unfiled = await create()
-  const foreign = createChat(db, { title: 'Shared fixture', owner: 'bob', profileId: 'default' }).id
-  config.acl.alice = [foreign]
-  const folder = async (name: string, headers = alice) =>
+  const foreign = createChat(db, { title: 'Shared fixture', owner: bobId, profileId: 'default' }).id
+  const folder = async (name: string, headers: Record<string, string> = alice) =>
     (await call({ method: 'POST', url: '/api/folders', headers, payload: { name } })).json().id
   const destination = await folder('Z destination')
   const origin = await folder('A origin')
@@ -347,9 +354,9 @@ test('Chat reorder moves between folders atomically and persists positions', asy
 })
 
 test('Wave 1: exact unread sequence and prefix navigation across history pages', async t => {
-  const { call, config, create, db } = await setup(t)
+  const { call, create, db, bob, allowBob } = await setup(t)
   const chat = await create()
-  config.acl.bob = [chat]
+  await allowBob(chat)
   const route = `/api/chats/${chat}`
   const insert = db.prepare('INSERT INTO messages(id,chat_id,role,text,created_at) VALUES (?,?,?,?,?)')
   insert.run('first', chat, 'assistant', answerPrefix + ' first', 10)
@@ -373,10 +380,10 @@ test('Wave 1: exact unread sequence and prefix navigation across history pages',
 })
 
 test('Wave 1: durable paused queue lets urgent work overtake, edit and cancel', async t => {
-  const { call, config, create, db, inputs, messages, send } = await setup(t)
+  const { call, create, db, inputs, messages, send, bob, allowBob } = await setup(t)
   const chat = await create()
   const route = `/api/chats/${chat}`
-  config.acl.bob = [chat]
+  await allowBob(chat)
   const pause = async (paused: boolean) => {
     const response = await call({ method: 'POST', url: route + '/queue/pause', payload: { paused } })
     assert.equal(response.statusCode, 200)
@@ -410,7 +417,7 @@ test('Wave 1: durable paused queue lets urgent work overtake, edit and cancel', 
 })
 
 test('Wave 1: document attachment uses a private stored path and a downloadable name', async t => {
-  const { call, create, directory, messages, send } = await setup(t)
+  const { call, create, directory, messages, send, bob } = await setup(t)
   const chat = await create()
   const bytes = Buffer.from('synthetic document')
   const upload = (name: string, payload = bytes) => call({
@@ -456,9 +463,9 @@ test('Wave 1: concise thinking and tool summaries survive reopening SQLite', asy
 })
 
 test('Wave 2: scheduled messages survive restart and enter the regular queue once', async t => {
-  const { app, config, db, create, call, messages, scheduler } = await setup(t)
+  const { app, config, db, create, call, messages, scheduler, bob, allowBob } = await setup(t)
   const chat = await create()
-  config.acl.bob = [chat]
+  await allowBob(chat)
   const url = `/api/chats/${chat}/scheduled`
   const queueUrl = `/api/chats/${chat}/queue`
   assert.equal((await call({ method: 'POST', url: queueUrl + '/pause', payload: { paused: true } })).statusCode, 200)

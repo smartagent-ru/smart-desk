@@ -12,6 +12,7 @@ type FileState = {
 }
 
 export class LegacyPoller {
+  private readonly sending = new Set<string>()
   private readonly paths = new Map<string, FileState>()
   private readonly timers = new Set<NodeJS.Timeout>()
   private periodic?: NodeJS.Timeout
@@ -40,7 +41,15 @@ export class LegacyPoller {
     void poll()
   }
 
-  afterSend(sourceId: string) {
+  async beforeSend(sourceId: string) {
+    this.sending.add(sourceId)
+    const source = this.config.sources.find(entry => entry.id === sourceId)
+    if (source) await this.paths.get(source.file)?.inFlight
+  }
+
+  afterSend(sourceId: string, accepted: boolean) {
+    this.sending.delete(sourceId)
+    if (!accepted) return
     const source = this.config.sources.find(source => source.id === sourceId)
     if (this.closed || !source) return
     const state = this.paths.get(source.file)!
@@ -67,6 +76,7 @@ export class LegacyPoller {
     const stamp = [info.dev, info.ino, info.size, info.mtimeMs].join(':')
     for (const source of state.sources) {
       if (this.closed) break
+      if (this.sending.has(source.id)) continue
       if (source.id !== forcedSource && state.stamps.get(source.id) === stamp) continue
       try {
         const readers = new Set([source.owner])

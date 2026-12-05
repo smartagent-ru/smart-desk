@@ -113,7 +113,10 @@ ${legacySource(transcript, 'bridge_send_command = ' +
   assert.deepEqual([delivered.ticket, delivered.status, delivered.nativeId, delivered.outcome],
     [queued.ticket, 'delivered', 'fixture-native', 'pending'])
   await until(async () => (await get()).some(row => row.text === 'Bridge reply'))
-  assert.deepEqual((await get()).map(row => row.text), ['Archive', text, 'Bridge reply'])
+  const history = await get()
+  assert.deepEqual(history.map(row => row.text), ['Archive', text, 'Bridge reply'])
+  assert.deepEqual([history[1].id, history[1].senderKind, history[1].senderLabel], [queued.messageId, 'human', 'alice'])
+  assert.equal(db.prepare('SELECT author FROM messages WHERE id=?').get(queued.messageId)?.author, 'alice')
   assert.deepEqual(JSON.parse((await readFile(bridgeLog, 'utf8')).trim()), ['id=fixture-native', text, 6])
   await assert.rejects(readFile(directLog), { code: 'ENOENT' })
 

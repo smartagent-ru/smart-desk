@@ -82,7 +82,7 @@ export function ChatControls({ anchor, chat, folders, close, changed, copy, copy
       <button class="icon-btn" aria-label="Закрыть" title="Закрыть" onClick={dismiss}><Icon name="close" /></button>
     </div>
     <div class="chat-actions-list">
-      {chat.owner && <>
+      {chat.canManage && <>
         <button disabled={busy} onClick={() => {
           setTitle(chat.title)
           setEditing(editing === 'title' ? null : 'title')
@@ -95,7 +95,7 @@ export function ChatControls({ anchor, chat, folders, close, changed, copy, copy
             onInput={event => setTitle(event.currentTarget.value)} />
           <button class="btn-primary" disabled={busy || !title.trim() || title === chat.title}>Переименовать</button>
         </form>}
-        <button disabled={busy} onClick={() => setEditing(editing === 'folder' ? null : 'folder')}>Назначить папку</button>
+        {chat.owner && <button disabled={busy} onClick={() => setEditing(editing === 'folder' ? null : 'folder')}>Назначить папку</button>}
         {editing === 'folder' && <label class="wave-field">Папка чата
           <select value={chat.folder ?? ''} disabled={busy} onChange={event => {
             const folder = event.currentTarget.value || null
@@ -120,7 +120,7 @@ export function ChatControls({ anchor, chat, folders, close, changed, copy, copy
       <button onClick={() => { copy(chat.id); dismiss() }}>Скопировать ID</button>
       <button onClick={() => { copyLink(); dismiss() }}>Копировать ссылку на чат</button>
       <button disabled={busy} onClick={() => change(compact)}>Сжать контекст (/compact)</button>
-      {chat.owner && <>
+      {chat.canManage && <>
         <button disabled={busy} onClick={() => change(() => api.restart(chat.id), () => { restarted(); dismiss() })}>
           Перезапустить процесс чата
         </button>
@@ -192,7 +192,7 @@ export function BulkModels({ chats, profiles, close, done, report }: {
   chats: ChatSummary[]; profiles: Profile[]; close: () => void; done: (value: BulkResult) => Promise<unknown>;
   report: (error: unknown) => void
 }) {
-  const candidates = chats.filter(chat => chat.owner && !chat.archived)
+  const candidates = chats.filter(chat => chat.canManage && !chat.archived)
   const choices = profiles.flatMap(profile => profile.models.map(model =>
     ({ profile, model, key: JSON.stringify([profile.id, model.id]) })))
   const [key, setKey] = useState('')

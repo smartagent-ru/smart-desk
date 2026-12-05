@@ -1,5 +1,6 @@
 import { Marked } from 'marked'
 import { useLayoutEffect, useRef, useState } from 'preact/hooks'
+import { absoluteFilePath, fileLinkPath } from '../shared/protocol'
 import type { AttachmentInfo, HistoryMessage, Progress, Receipt } from '../shared/protocol'
 import { imageUrl } from './api'
 
@@ -66,8 +67,7 @@ export const duration = (ms: number) => {
 }
 const escape = (text: string) => text.replace(/[&<>"']/g, char =>
   ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[char] ?? char)
-const absolutePath = /(?<![\p{L}\p{N}_:/.-])\/(?:var|tmp|etc|opt|srv|home|root|usr)\/[^\s<>()"'\x60]+/u
-const plainLink = new RegExp(`https?://[^\\s<>()"'\\x60]+|${absolutePath.source}`, 'gu')
+const plainLink = new RegExp(`https?://[^\\s<>()"'\\x60]+|${absoluteFilePath.source}`, 'gu')
 const fileUrl = (path: string) => '/api/files?' + new URLSearchParams({ path })
 function fileReference(path: string, label: string) {
   const url = escape(fileUrl(path))
@@ -98,10 +98,10 @@ function plainText(value: string) {
 const markdown = new Marked({
   extensions: [{
     name: 'absolutePath', level: 'inline',
-    start(src) { return src.search(absolutePath) },
+    start(src) { return src.search(absoluteFilePath) },
     tokenizer(src) {
       if (this.lexer.state.inLink) return
-      const match = absolutePath.exec(src)
+      const match = absoluteFilePath.exec(src)
       if (match?.index === 0) return { type: 'absolutePath', raw: match[0] }
     },
     renderer(token) { return fileReference(token.raw, escape(token.raw)) }
@@ -113,9 +113,8 @@ const markdown = new Marked({
       const title = this.parser.parseInline(token.tokens)
       try {
         const url = new URL(token.href)
-        if (url.protocol === 'file:' && !url.host) {
-          let path = url.pathname
-          try { path = decodeURIComponent(path) } catch { /* keep the original encoding */ }
+        const path = fileLinkPath(url.href)
+        if (path) {
           const name = path.split('/').filter(Boolean).at(-1) ?? path
           return fileReference(path, escape(name))
         }
@@ -173,7 +172,7 @@ function MessageBody({ entry, copy, expanded, toggleExpanded }: {
   </>
 }
 
-function ReceiptView({ receipt, retry }: { receipt: Receipt; retry: (receipt: Receipt) => void }) {
+function ReceiptView({ receipt, retry }: { receipt: Receipt; retry?: (receipt: Receipt) => void }) {
   const delivered = receipt.status === 'delivered'
   const finished = receipt.outcome !== 'pending'
   const labels = {
@@ -188,7 +187,7 @@ function ReceiptView({ receipt, retry }: { receipt: Receipt; retry: (receipt: Re
       {delivered && receipt.outcome === 'interrupted' && ' · Ход прерван'}
       {delivered && receipt.outcome === 'failed' && ' · Ошибка хода'}
     </span>
-    {receipt.status === 'uncertain' && <button class="retry-btn" onClick={() => retry(receipt)}>Повторить</button>}
+    {receipt.status === 'uncertain' && retry && <button class="retry-btn" onClick={() => retry(receipt)}>Повторить</button>}
   </>
 }
 export function isImageId(id: string) { return /\.(?:png|jpe?g|gif|webp)$/i.test(id) }
@@ -198,8 +197,8 @@ export function fileLabel(id: string, info?: AttachmentInfo) {
 }
 
 export function Message({ entry, jump, reply, retry, showImage, copy, copyLink, expanded, toggleExpanded }: {
-  entry: HistoryMessage; jump: (id: string) => void; reply: (entry: HistoryMessage) => void
-  retry: (entry: Receipt) => void; showImage: (id: string) => void; copy: (text: string) => void; copyLink: (id: string) => void
+  entry: HistoryMessage; jump: (id: string) => void; reply?: (entry: HistoryMessage) => void
+  retry?: (entry: Receipt) => void; showImage: (id: string) => void; copy: (text: string) => void; copyLink: (id: string) => void
   expanded: boolean; toggleExpanded: () => void
 }) {
   const kind = entry.senderKind
@@ -234,7 +233,7 @@ export function Message({ entry, jump, reply, retry, showImage, copy, copyLink, 
     <div class="msg__footer">
       {entry.receipt && <ReceiptView receipt={entry.receipt} retry={retry} />}
       <div class="msg-actions">
-        <button class="msg-action-btn" onClick={() => reply(entry)}>Ответить</button>
+        {reply && <button class="msg-action-btn" onClick={() => reply(entry)}>Ответить</button>}
         {entry.text && <button class="msg-action-btn" onClick={() => copy(entry.text)}>Копировать</button>}
         <button class="msg-action-btn" onClick={() => copyLink(entry.id)}>Копировать ссылку</button>
       </div>
@@ -242,7 +241,7 @@ export function Message({ entry, jump, reply, retry, showImage, copy, copyLink, 
   </article>
 }
 
-export function ProgressBar({ value, now, stop }: { value: Progress; now: number; stop: () => void }) {
+export function ProgressBar({ value, now, stop }: { value: Progress; now: number; stop?: () => void }) {
   return <div class="live-progress" role="status">
     <div class="live-progress__main"><span class="pulse-dot" aria-hidden="true" />
       <div class="live-progress__text"><span class="live-progress__action">{value.action}</span>
@@ -253,6 +252,6 @@ export function ProgressBar({ value, now, stop }: { value: Progress; now: number
         </span>
       </div>
     </div>
-    <button class="stop-btn" onClick={stop} aria-label="Остановить текущий ход"><span aria-hidden="true">■</span> Стоп</button>
+    {stop && <button class="stop-btn" onClick={stop} aria-label="Остановить текущий ход"><span aria-hidden="true">■</span> Стоп</button>}
   </div>
 }

@@ -9,14 +9,12 @@ idle_minutes = 5
 
 [auth]
 mode = "local"
+# Set COCKPIT_BOOTSTRAP_PASSWORD in the local environment for the first login.
 local_user = "local"
 trusted_proxies = ["127.0.0.1", "::1"]
 # display_names = { local = "Local operator" }
 
-# In proxy mode the authenticated user owns the chats they create.
-# Other users get explicit access per canonical chat ID.
-# [auth.users]
-# reviewer = ["example-chat"]
+# Configure roles and chat access in the Users dialog.
 
 [cli]
 agy = "agy"

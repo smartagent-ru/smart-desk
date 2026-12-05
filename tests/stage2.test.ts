@@ -47,7 +47,7 @@ stream_usage = true
 context_tokens = 128
 ` : ''}`
   await writeFile(configPath, toml)
-  const config = loadConfig({ COCKPIT_CONFIG: configPath, COCKPIT_DATA_DIR: directory, COCKPIT_AGY_BIN: fixture,
+  const config = loadConfig({ COCKPIT_AUTH_MODE: 'proxy', COCKPIT_CONFIG: configPath, COCKPIT_DATA_DIR: directory, COCKPIT_AGY_BIN: fixture,
     COCKPIT_CODEX_BIN: resolve('tests/fixtures/fake-codex.mjs'),
     COCKPIT_CLAUDE_BIN: resolve('tests/fixtures/fake-claude.mjs'), COCKPIT_IDLE_MINUTES: String(options.idleMinutes ?? 5) })
   server = await createServer(config)
@@ -59,7 +59,7 @@ context_tokens = 128
 
   async function request<T>(url: string, method: 'GET' | 'POST' | 'PUT' = 'GET', payload?: object,
     expected = 200): Promise<T> {
-    const response = await server!.app.inject({ url, method, payload })
+    const response = await server!.app.inject({ url, method, payload, headers: { 'x-cockpit-user': 'local' } })
     assert.equal(response.statusCode, expected, `${method} ${url}: ${response.body}`)
     return response.json()
   }

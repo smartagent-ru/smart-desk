@@ -149,6 +149,18 @@ const migrations: (string | ((db: DatabaseSync) => void))[] = [`
   ALTER TABLE chats ADD COLUMN bridge_enabled INTEGER;
   ALTER TABLE queue_items ADD COLUMN bridge_source TEXT;
   ALTER TABLE messages ADD COLUMN bridge_staging INTEGER NOT NULL DEFAULT 0;
+`, `
+  CREATE TABLE IF NOT EXISTS users (
+    id TEXT PRIMARY KEY, username TEXT NOT NULL UNIQUE, display_name TEXT NOT NULL,
+    password_hash TEXT NOT NULL, role TEXT NOT NULL CHECK(role IN ('admin','member','viewer')),
+    allowed_chats TEXT NOT NULL DEFAULT 'all', created_at INTEGER NOT NULL, disabled_at INTEGER
+  );
+  CREATE TABLE IF NOT EXISTS user_sessions (
+    token_hash TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS user_sessions_user ON user_sessions(user_id);
+  CREATE INDEX IF NOT EXISTS user_sessions_expiry ON user_sessions(expires_at);
 `]
 
 export function transaction<T>(db: DatabaseSync, run: () => T): T {
@@ -162,9 +174,10 @@ export function transaction<T>(db: DatabaseSync, run: () => T): T {
     throw error
   }
 }
+export const databaseName = 'cockpit.db'
 export function openDb(dataDir: string) {
   if (dataDir !== ':memory:') mkdirSync(dataDir, { recursive: true, mode: 0o700 })
-  return openDbFile(dataDir === ':memory:' ? dataDir : join(dataDir, 'cockpit.db'))
+  return openDbFile(dataDir === ':memory:' ? dataDir : join(dataDir, databaseName))
 }
 
 export function openDbFile(path: string) {
