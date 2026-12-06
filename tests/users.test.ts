@@ -209,3 +209,41 @@ test('local bootstrap, user updates, session revocation and last active admin de
   assert.equal(db.prepare('SELECT 1 FROM user_sessions WHERE user_id=?').get(id), undefined)
   assert.equal((await app.inject({ method: 'DELETE', url: '/api/users/local', headers })).statusCode, 409)
 })
+
+test('unread_count ignores script/chat background turns and empty tool turns, keeping human replies and questions', async t => {
+  const { app, db, get } = await setup(t)
+  const { id } = createChat(db, { owner: 'operator', title: 'Filtered unread fixture', profileId: 'default' })
+  const path = '/api/chats/' + id
+  const insert = db.prepare(`INSERT INTO messages(id,chat_id,role,text,created_at,sender_kind,sender_label)
+    VALUES (?,?,?,?,?,?,?)`)
+  const seenSeq = Number(insert.run('seen-0', id, 'assistant', 'Initial answer', 1, 'agent', 'Агент').lastInsertRowid)
+  await app.inject({ method: 'PUT', url: path + '/preferences', headers: proxy, payload: { seen: true } })
+
+  // Script prompt + agent reply -> background work, must NOT count as unread
+  insert.run('script-u', id, 'user', '🤖 Служба «watch»', 2, 'script', 'watch')
+  insert.run('script-a', id, 'assistant', 'Принято, перезапустил службу', 3, 'agent', 'Агент')
+  // Another chat prompt + agent reply -> background work, must NOT count as unread
+  insert.run('chat-u', id, 'user', '✉️ От чата «Маркетинг»', 4, 'chat', 'Маркетинг')
+  insert.run('chat-a', id, 'assistant', 'Передал статус', 5, 'agent', 'Агент')
+  // Human prompt + empty tool-only assistant turn -> must NOT count as unread
+  insert.run('human-u', id, 'user', 'Как дела?', 6, 'human', 'Вы')
+  insert.run('human-empty', id, 'assistant', '   ', 7, 'agent', 'Агент')
+
+  const summary = async () => (await get('/api/chats', proxy)).json<ChatSummary[]>().find(chat => chat.id === id)!
+  assert.equal((await summary()).unread_count, 0)
+  assert.equal((await summary()).unread, false)
+
+  // Real answer to human -> MUST count as unread
+  insert.run('human-a', id, 'assistant', 'Всё хорошо, готово', 8, 'agent', 'Агент')
+  assert.equal((await summary()).unread_count, 1)
+  assert.equal((await summary()).unread, true)
+
+  // Script prompt -> agent escalates with question to CEO -> MUST count as unread
+  insert.run('script-u2', id, 'user', '🤖 Служба «watch»', 9, 'script', 'watch')
+  insert.run('script-q', id, 'assistant', '❓ Нужен ваш ответ: перезапускать базу?', 10, 'agent', 'Агент')
+  assert.equal((await summary()).unread_count, 2)
+
+  // Opening unread history anchors on the first human-addressed reply, skipping earlier script traffic
+  const around = (await get(`${path}/messages?afterSeq=${seenSeq}&limit=10`, proxy)).json<HistoryPage>()
+  assert.equal(around.anchorId, 'human-a')
+})

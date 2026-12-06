@@ -83,7 +83,17 @@ export function seenSequence(db: Db, user: string, chatId: string) {
   return Number(db.prepare('SELECT last_read_seq FROM user_chats WHERE user_id=? AND chat_id=?').get(user, chatId)?.last_read_seq ?? 0)
 }
 
+const humanUnreadCondition = `m.chat_id=? AND m.bridge_staging<>${bridgeStage.hidden} AND m.role='assistant' AND trim(m.text)!='' AND m.row_id>? AND (
+  m.needs_answer=1 OR COALESCE((
+    SELECT u.sender_kind FROM messages u
+    WHERE u.chat_id=m.chat_id AND u.bridge_staging<>${bridgeStage.hidden} AND u.role='user' AND u.row_id<m.row_id
+    ORDER BY u.row_id DESC LIMIT 1
+  ), 'human')='human'
+)`
+
 export function firstMessageAfter(db: Db, chatId: string, seq: number) {
+  const unread = db.prepare(`SELECT m.id FROM messages m WHERE ${humanUnreadCondition} ORDER BY m.row_id LIMIT 1`).get(chatId, seq)
+  if (unread) return String(unread.id)
   const row = db.prepare(`SELECT id FROM messages WHERE chat_id=? AND bridge_staging<>${bridgeStage.hidden}
     AND row_id>? ORDER BY row_id LIMIT 1`).get(chatId, seq)
   return row ? String(row.id) : undefined
@@ -143,7 +153,7 @@ export function storeDraft(db: Db, user: string, chatId: string, draft: Draft) {
 
 export function messageCounts(db: Db, chatId: string, lastReadSeq: number) {
   return db.prepare(`SELECT
-    (SELECT count(*) FROM messages WHERE chat_id=? AND bridge_staging<>${bridgeStage.hidden} AND role='assistant' AND row_id>?) AS unread_count,
+    (SELECT count(*) FROM messages m WHERE ${humanUnreadCondition}) AS unread_count,
     (SELECT count(*) FROM messages WHERE chat_id=? AND bridge_staging<>${bridgeStage.hidden} AND needs_answer=1
       AND row_id > COALESCE((
         SELECT MAX(h.row_id) FROM messages h WHERE h.chat_id=?
