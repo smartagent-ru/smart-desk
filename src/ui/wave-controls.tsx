@@ -61,10 +61,10 @@ export function AnchoredPopover({ anchor, title, close, children, className = ''
     }}>{children}</div>
 }
 
-export function ChatControls({ anchor, chat, folders, close, changed, copy, copyLink, compact, openSchedule, restarted, report }: {
+export function ChatControls({ anchor, chat, folders, close, changed, copy, copyLink, compact, resumeQueue, openSchedule, restarted, report }: {
   anchor: HTMLElement; chat: ChatSummary; folders: Folder[]; close: () => void; changed: () => Promise<unknown>;
   copy: (value: string) => void; copyLink: () => void; compact: () => Promise<unknown>; openSchedule: () => void; restarted: () => void;
-  report: (error: unknown) => void
+  resumeQueue?: () => Promise<void>; report: (error: unknown) => void
 }) {
   const [title, setTitle] = useState(chat.title)
   const [editing, setEditing] = useState<'title' | 'folder' | 'remove' | null>(null)
@@ -120,6 +120,7 @@ export function ChatControls({ anchor, chat, folders, close, changed, copy, copy
       <button onClick={() => { copy(chat.id); dismiss() }}>Скопировать ID</button>
       <button onClick={() => { copyLink(); dismiss() }}>Копировать ссылку на чат</button>
       <button disabled={busy} onClick={() => change(compact)}>Сжать контекст (/compact)</button>
+      {resumeQueue && <button disabled={busy} onClick={() => change(resumeQueue)}>Возобновить очередь</button>}
       <button onClick={openSchedule}>Отложенная отправка</button>
       {chat.canManage && <>
         <button disabled={busy} onClick={() => change(() => api.restart(chat.id), () => { restarted(); dismiss() })}>
@@ -311,43 +312,45 @@ export function FolderControls({ folders, close, reload, report }: {
   </Modal>
 }
 
-export function WaitingQueue({ id, value, refresh, report }: {
-  id: string; value: QueueView; refresh: () => Promise<unknown>; report: (error: unknown) => void
+export function WaitingQueue({ value, controls }: {
+  value: QueueView
+  controls?: { id: string; refresh: () => Promise<unknown>; report: (error: unknown) => void }
 }) {
   const [edit, setEdit] = useState<{ ticket: string; text: string } | null>(null)
   const [busy, setBusy] = useState(false)
   const selected = value.items.find(item => item.ticket === edit?.ticket)
-  async function change(action: () => Promise<unknown>) {
+  async function change(action: (id: string) => Promise<unknown>) {
+    if (!controls) return
     setBusy(true)
-    try { await action(); await refresh(); setEdit(null) }
-    catch (error) { report(error) }
+    try { await action(controls.id); await controls.refresh(); setEdit(null) }
+    catch (error) { controls.report(error) }
     finally { setBusy(false) }
   }
-  if (value.items.length === 0 && !value.paused) return null
+  if (value.items.length === 0) return null
 
   return <section class="waiting-queue" aria-label="Очередь сообщений">
     <div class="wave-list-row">
       <strong>Очередь ({value.items.length}){value.paused && ' · На паузе'}</strong>
-      <button class="text-btn" disabled={busy}
-        onClick={() => { void change(() => api.pauseQueue(id, !value.paused)) }}>
+      {controls && <button class="text-btn" disabled={busy}
+        onClick={() => { void change(id => api.pauseQueue(id, !value.paused)) }}>
         {value.paused ? 'Возобновить очередь' : 'Пауза очереди'}
-      </button>
+      </button>}
     </div>
-    {value.items.length > 0 && <ol class="waiting-queue__items">
+    <ol class="waiting-queue__items">
       {value.items.map(item => <li key={item.ticket} class="wave-list-row">
         <span title={item.text}>{item.urgent && '⚡ '}{item.text || 'Вложение'}</span>
-        {item.editable && <div class="wave-actions">
+        {controls && item.editable && <div class="wave-actions">
           <button class="icon-btn" aria-label="Редактировать ожидающее сообщение" title="Редактировать" disabled={busy}
             onClick={() => setEdit({ ticket: item.ticket, text: item.text })}>✎</button>
           <button class="icon-btn" aria-label="Отменить ожидающее сообщение" title="Отменить" disabled={busy}
-            onClick={() => { void change(() => api.cancelQueued(id, item.ticket)) }}><Icon name="close" /></button>
+            onClick={() => { void change(id => api.cancelQueued(id, item.ticket)) }}><Icon name="close" /></button>
         </div>}
       </li>)}
-    </ol>}
+    </ol>
     {edit && selected && <Modal title="Редактировать ожидающее сообщение" close={() => setEdit(null)}>
       <form class="wave-dialog__body" onSubmit={event => {
         event.preventDefault()
-        void change(() => api.editQueued(id, edit.ticket, edit.text))
+        void change(id => api.editQueued(id, edit.ticket, edit.text))
       }}>
         <textarea autoFocus aria-label="Текст ожидающего сообщения" rows={6} maxLength={100000} value={edit.text}
           onInput={event => setEdit({ ...edit, text: event.currentTarget.value })} />

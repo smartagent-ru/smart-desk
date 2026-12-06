@@ -68,7 +68,8 @@ export type Progress = { ticket: string; startedAt: number; action: string; step
 export type Usage = { used: number; limit: number | null; updatedAt: number }
 export type ProcessState = 'warm' | 'closing' | 'asleep' | 'starting'
 export type LiveStatus = { state: 'running' | 'idle' | 'stopped'; label: string; action?: string; startedAt?: number
-  stepCount?: number; activeToolCount?: number; delegates?: number; delegateItems?: DelegateItem[] }
+  stepCount?: number; activeToolCount?: number; delegates?: number; delegateItems?: DelegateItem[]
+  queuedItems?: { id: string; text: string; createdAt?: number }[]; queuePaused?: boolean }
 export type Approval = { requestId: string; action: string }
 export type QuotaWindow = { label?: string; usedPercent: number; remainingPercent?: number; windowMinutes?: number; resetsAt?: string }
 export type Account = { type: string; login?: string; plan?: string; status?: string; updatedAt: number; quotaAt?: number; quota?: QuotaWindow[] }

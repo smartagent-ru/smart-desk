@@ -71,6 +71,36 @@ ${command}
 `
 const chatPath = '/api/chats/imported-chat'
 
+test('chat summaries expose the legacy queue while synchronization is enabled', async t => {
+  const { directory, clean } = await scratch()
+  t.after(clean)
+  const transcript = join(directory, 'legacy.jsonl')
+  const snapshot = join(directory, 'status.json')
+  const queuedItems = [
+    { id: 'legacy-1', text: 'First queued message', createdAt: 123 },
+    { id: 'legacy-2', text: 'Second queued message' }
+  ]
+  await Promise.all([
+    writeFile(transcript, line({ id: 'initial', role: 'assistant', text: 'Fixture', createdAt: 1 })),
+    writeFile(snapshot, JSON.stringify({
+      'fixture-native': { state: 'running', label: 'Working', queuedItems, queuePaused: true }
+    }))
+  ])
+  const { call } = await environment(t, directory, `
+[legacy]
+status_command = ${JSON.stringify([process.execPath, '-e', 'process.stdout.write(require("node:fs").readFileSync(process.argv[1]))', snapshot])}
+${legacySource(transcript, 'bridge_send_command = ["true"]')}
+`)
+  const status = async () => (await call('/api/chats')).json<ChatSummary[]>()
+    .find(chat => chat.id === 'imported-chat')?.liveStatus
+  await until(async () => (await status())?.queuedItems?.length)
+  assert.deepEqual(await status(), { state: 'running', label: 'Working', queuedItems, queuePaused: true })
+
+  assert.equal((await call(chatPath + '/prefs', { bridgeEnabled: false }, 'PATCH')).statusCode, 200)
+  assert.equal((await status())?.queuedItems, undefined)
+  assert.equal((await status())?.queuePaused, undefined)
+})
+
 test('external delegate metadata merges with SQLite runs and links logs for chat readers', async t => {
   const { directory, clean } = await scratch()
   t.after(clean)

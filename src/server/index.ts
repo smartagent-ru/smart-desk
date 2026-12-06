@@ -156,7 +156,8 @@ export async function createServer(config: Config, driver?: Driver) {
         if (JSON.stringify(before?.delegateItems) !== JSON.stringify(after?.delegateItems)) delegateChanges.add(id)
         return delegateChanges.has(id) || before?.state !== after?.state || before?.label !== after?.label ||
           before?.action !== after?.action || before?.startedAt !== after?.startedAt || before?.delegates !== after?.delegates ||
-          before?.stepCount !== after?.stepCount || before?.activeToolCount !== after?.activeToolCount
+          before?.stepCount !== after?.stepCount || before?.activeToolCount !== after?.activeToolCount ||
+          before?.queuePaused !== after?.queuePaused || JSON.stringify(before?.queuedItems) !== JSON.stringify(after?.queuedItems)
       })
       if (!changed.length) return
       const changedIds = new Set(changed)
@@ -306,6 +307,8 @@ export async function createServer(config: Config, driver?: Driver) {
       activeGoal: getGoal(chat.id)?.status === 'active', pinned: Boolean(chat.pinned_at || prefs?.pinned),
       folder: chat.owner === user ? chat.folder : null, sortOrder: chat.sort_order, owner: chat.owner === user, canManage: account.role !== 'viewer' && (chat.owner === user || account.role === 'admin'), archived: Boolean(chat.archived),
       bridgeAvailable, bridgeEnabled, liveStatus: { ...liveStatus,
+        ...(bridgeEnabled && external?.queuedItems && { queuedItems: external.queuedItems }),
+        ...(bridgeEnabled && external?.queuePaused !== undefined && { queuePaused: external.queuePaused }),
         ...((delegates > 0 || external?.delegates !== undefined) && { delegates }), ...(delegateItems && { delegateItems }) },
       routerLocked: Boolean(chat.router_locked), pinned_at: chat.pinned_at, seenSeq, unread: counts.unread_count > 0, ...counts,
       sleeping: processState === 'asleep', processState, driver: profile?.driver ?? 'agy', approvals: queue.approvals(chat.id),

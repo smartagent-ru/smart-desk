@@ -201,6 +201,7 @@ function Workspace({ account, signOut, refreshAccount }: {
   const dividerIndex = sessionDivider?.chatId === id
     ? page.messages.findIndex(entry => entry.seq > sessionDivider.afterSeq) : -1
   const activeQueue = queue?.chatId === id ? queue.value : undefined
+  const syncedQueue = chat?.liveStatus?.queuedItems
   const belowCount = belowInDom + (page.afterCount ?? 0)
   const pillText = belowCount > 0
     ? `↓ ниже: ${belowCount}${page.total > 0 ? ` / ${page.total}` : ''}`
@@ -1218,8 +1219,15 @@ function Workspace({ account, signOut, refreshAccount }: {
         </button>}
         </div>
 
-        {canWrite && chat && activeQueue && <WaitingQueue key={id} id={id} value={activeQueue}
-          refresh={() => refreshQueue(id)} report={report} />}
+        {activeQueue?.items.length
+          ? canWrite && <WaitingQueue key={id} value={activeQueue}
+            controls={{ id, refresh: () => refreshQueue(id), report }} />
+          : syncedQueue?.length ? <WaitingQueue key={id + ':sync'} value={{
+            paused: chat?.liveStatus?.queuePaused === true,
+            items: syncedQueue.map(({ id: ticket, text }) => ({
+              ticket, text, urgent: false, editable: false, hasAttachments: false
+            }))
+          }} /> : null}
         {activity && <ProgressBar key={`${progress?.ticket ?? id}:${activity.startedAt ?? ''}`} activity={activity} now={now}
           stop={canWrite && progress ? () => { void api.stop(id, progress.ticket).catch(report) } : undefined} />}
         {canWrite ? <footer class="composer-wrap"><div class="composer">
@@ -1344,6 +1352,10 @@ function Workspace({ account, signOut, refreshAccount }: {
     {chatMenu && chat && <ChatControls key={id} anchor={chatMenu} chat={chat} folders={folders}
       close={() => setChatMenu(null)} changed={refreshList} copy={copy} copyLink={() => copyLink()}
       compact={() => api.send(id, { clientMessageId: crypto.randomUUID(), text: '/compact', attachments: [] })}
+      resumeQueue={activeQueue?.paused && !activeQueue.items.length ? async () => {
+        await api.pauseQueue(id, false)
+        await refreshQueue(id)
+      } : undefined}
       openSchedule={() => { setScheduleMenu(chatMenu); setChatMenu(null) }}
       restarted={() => toast('Процесс будет запущен заново при обработке очереди')} report={report} />}
     {scheduleMenu && chat && <ScheduleControls key={id} anchor={scheduleMenu} close={() => setScheduleMenu(null)}

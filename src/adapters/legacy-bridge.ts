@@ -28,6 +28,17 @@ function readDelegateItems(rows: unknown): DelegateItem[] | undefined {
   return [...items.values()]
 }
 
+function readQueuedItems(rows: unknown): LiveStatus['queuedItems'] {
+  if (!Array.isArray(rows)) return
+  const items: NonNullable<LiveStatus['queuedItems']> = []
+  for (const row of rows) {
+    if (!row || typeof row.id !== 'string' || typeof row.text !== 'string') continue
+    const createdAt = readCount(row.createdAt)
+    items.push({ id: row.id, text: row.text, ...(createdAt !== undefined && { createdAt }) })
+  }
+  return items
+}
+
 export async function readLegacyStatuses([command, ...args]: string[], signal: AbortSignal) {
   const { stdout } = await exec(command, args, { timeout: 4000, signal, shell: false })
   const snapshot = JSON.parse(stdout)
@@ -35,12 +46,13 @@ export async function readLegacyStatuses([command, ...args]: string[], signal: A
   const statuses = new Map<string, LiveStatus>()
   for (const [id, value] of Object.entries(snapshot)) {
     if (!value || typeof value !== 'object') continue
-    const { state, label, action, startedAt, ...counts } = value as Record<string, unknown>
+    const { state, label, action, startedAt, queuePaused, ...counts } = value as Record<string, unknown>
     if ((state !== 'running' && state !== 'delegate' && state !== 'idle' && state !== 'stopped') || typeof label !== 'string') continue
     const delegateItems = readDelegateItems(counts.delegateItems)
     const delegates = delegateItems?.filter(item => item.status === 'running').length ?? readCount(counts.delegates)
     const stepCount = readCount(counts.stepCount)
     const activeToolCount = readCount(counts.activeToolCount)
+    const queuedItems = readQueuedItems(counts.queuedItems)
     statuses.set(id, {
       state: state === 'delegate' ? 'idle' : state,
       label,
@@ -48,6 +60,8 @@ export async function readLegacyStatuses([command, ...args]: string[], signal: A
       ...(typeof startedAt === 'number' && Number.isSafeInteger(startedAt) && startedAt > 0 && { startedAt }),
       ...(stepCount !== undefined && { stepCount }),
       ...(activeToolCount !== undefined && { activeToolCount }),
+      ...(queuedItems && { queuedItems }),
+      ...(typeof queuePaused === 'boolean' && { queuePaused }),
       ...(delegateItems && { delegateItems }),
       ...(state === 'delegate' && !delegateItems ? { delegates: Math.max(1, delegates ?? 0) } : delegates !== undefined && { delegates })
     })
