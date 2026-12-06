@@ -48,6 +48,23 @@ cwd = "."
 # effort = "medium"
 # pass_env = ["CLAUDE_CONFIG_DIR"]
 
+# [profiles.deepseek]
+# label = "DeepSeek Direct"
+# driver = "openai-compat"
+# cwd = "."
+# base_url = "https://api.deepseek.com/v1"
+# api_key_env = "DEEPSEEK_API_KEY"
+# stream_usage = true
+# model = "deepseek-chat"
+#
+# [profiles.deepseek.models."deepseek-chat"]
+# context_tokens = 128000
+# images = false
+#
+# [profiles.deepseek.models."deepseek-reasoner"]
+# context_tokens = 128000
+# images = false
+
 # [profiles.api]
 # label = "OpenAI-compatible"
 # driver = "openai-compat"
