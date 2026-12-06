@@ -1182,26 +1182,26 @@ textarea:focus-visible,
 }
 
 .msg--user .msg__bubble {
-  max-width: min(100%, 92%);
+  max-width: min(100%, 86%);
   background: var(--bg-user-bubble);
   border-bottom-right-radius: 6px;
 }
 
 .msg--assistant .msg__bubble {
-  width: 100%;
+  max-width: min(100%, 90%);
   background: var(--bg-subtle);
   border-bottom-left-radius: 6px;
 }
 
 .msg--script .msg__bubble {
-  width: 100%;
+  max-width: min(100%, 90%);
   background: var(--status-warn-bg);
   border-inline-start: 3px solid var(--status-warn);
   border-bottom-left-radius: 6px;
 }
 
 .msg--chat .msg__bubble {
-  width: 100%;
+  max-width: min(100%, 90%);
   background: color-mix(in srgb, #23a8b8 15%, var(--bg-surface));
   border-bottom-left-radius: 6px;
 }
