@@ -228,18 +228,19 @@ export async function importJsonl(db: Db, source: ImportSource, hub?: Hub, files
         const matchBridge = bridgeCommand && db.prepare(`SELECT m.id FROM queue_items q
           JOIN messages m ON m.id=q.message_id
           WHERE q.chat_id=? AND q.bridge_source=? AND q.status='delivered' AND m.bridge_staging<>0
-          AND (m.id=? OR (?=1 AND m.text=? AND q.started_at<=?)) ORDER BY m.id=? DESC,q.position LIMIT 1`)
+          AND (m.id=? OR (?=1 AND trim(m.text)=? AND q.started_at<=?)) ORDER BY m.id=? DESC,q.position LIMIT 1`)
         let lastInserted = 0
         for (const { value, key, ids, at } of records) {
           const id = randomUUID()
           const body = visibleMessageText(value.text) || '[Изображение]'
           if (value.role === 'user' && matchBridge) {
             const explicitId = value.key ?? ''
-            const staged = matchBridge.get(source.chatId, source.id, explicitId, Number(fallback), body,
-              at + (claude ? 999 : 0), explicitId)
+            const cleanBody = body.replace(/\s*\n+Код письма:\s*[0-9a-f-]+\s*$/i, '').trim()
+            const staged = matchBridge.get(source.chatId, source.id, explicitId, Number(fallback), cleanBody,
+              at + 5000, explicitId)
             if (staged && !db.prepare('SELECT 1 FROM messages WHERE chat_id=? AND source_key=?').get(source.chatId, key)) {
               const row = db.prepare(`UPDATE messages SET bridge_staging=0,segment_id=?,source_key=?,created_at=?,text=?
-                WHERE id=? RETURNING row_id`).get(segment, key, at, body, staged.id)
+                WHERE id=? RETURNING row_id`).get(segment, key, at, cleanBody || body, staged.id)
               ids.forEach((attachment, index) => db.prepare('INSERT OR IGNORE INTO message_attachments VALUES (?,?,?)')
                 .run(staged.id, attachment, index))
               inserted++
