@@ -161,6 +161,13 @@ const migrations: (string | ((db: DatabaseSync) => void))[] = [`
   );
   CREATE INDEX IF NOT EXISTS user_sessions_user ON user_sessions(user_id);
   CREATE INDEX IF NOT EXISTS user_sessions_expiry ON user_sessions(expires_at);
+`, `
+  CREATE TABLE IF NOT EXISTS tts_providers (
+    id TEXT PRIMARY KEY, name TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK(kind IN ('elevenlabs','openai-compat','browser')),
+    base_url TEXT, api_key TEXT, model TEXT, voice TEXT, speed REAL DEFAULT 1.0,
+    is_default INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL
+  );
 `]
 
 export function transaction<T>(db: DatabaseSync, run: () => T): T {

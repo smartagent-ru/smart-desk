@@ -1,6 +1,13 @@
 import { readFileSync } from 'node:fs'
 import { resolve, sep } from 'node:path'
 import { parse } from 'smol-toml'
+import { ttsKinds, type TtsProviderInput } from '../shared/tts.js'
+
+export type TtsProviderConfig = Omit<TtsProviderInput, 'apiKey'> & {
+  id: string
+  apiKeyEnv?: string
+  apiKeyFiles: string[]
+}
 
 export type Identity = { id: string; displayName?: string }
 export const driverNames = ['agy', 'codex', 'claude', 'openai-compat'] as const
@@ -89,6 +96,21 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env) {
   const server = object(raw.server)
   const auth = object(raw.auth)
   const cli = object(raw.cli)
+  const tts = object(raw.tts)
+  if (tts.providers !== undefined && !Array.isArray(tts.providers)) throw new Error('Expected tts.providers array')
+  const ttsProviders = (tts.providers ?? []).map((entry: unknown): TtsProviderConfig => {
+    const provider = object(entry)
+    const kind = ttsKinds.find(value => value === provider.kind)
+    if (!kind) throw new Error('Unknown TTS provider kind')
+    const { speed, default: isDefault } = provider
+    if (speed !== undefined && (typeof speed !== 'number' || !Number.isFinite(speed) || speed <= 0)) {
+      throw new Error('Expected a positive TTS speed')
+    }
+    if (isDefault !== undefined && typeof isDefault !== 'boolean') throw new Error('Expected a boolean TTS default')
+    return { id: string(provider.id), name: string(provider.name), kind, baseUrl: optional(provider.base_url),
+      apiKeyEnv: optional(provider.api_key_env), apiKeyFiles: strings(provider.api_key_files).map(file => resolve(file)),
+      model: optional(provider.model), voice: optional(provider.voice), speed, default: isDefault }
+  })
   const binary = (value: unknown, fallback: string) => {
     const name = string(value, fallback)
     return name.includes(sep) ? resolve(name) : name
@@ -197,7 +219,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env) {
       codex: binary(env.COCKPIT_CODEX_BIN ?? cli.codex, 'codex'),
       claude: binary(env.COCKPIT_CLAUDE_BIN ?? cli.claude, 'claude')
     },
-    profiles, acl, sources, quotaSources,
+    profiles, acl, sources, quotaSources, ttsProviders, ttsEnv: (name: string) => env[name],
     legacyPollIntervalMs: pollInterval ? Math.max(1000, pollInterval) : 0,
     legacyStatusCommand: legacyStatusCommand.length ? legacyStatusCommand : undefined
   }

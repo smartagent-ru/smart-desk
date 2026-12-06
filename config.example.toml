@@ -117,3 +117,16 @@ cwd = "."
 # [[quotas.sources]]
 # file = "./var/accounts-snapshot.json"
 # format = "accounts-snapshot"
+
+# Text-to-speech. Configured services appear alongside those added in the UI.
+# [[tts.providers]]
+# id = "tts-example"
+# name = "Пример сервиса озвучки"
+# kind = "openai-compat"  # elevenlabs | openai-compat | browser
+# base_url = "https://api.openai.com/v1"
+# api_key_env = "OPENAI_API_KEY"
+# api_key_files = ["./var/tts-primary.key", "./var/tts-fallback.key"]
+# model = "tts-1"
+# voice = "alloy"
+# speed = 1.0
+# default = true

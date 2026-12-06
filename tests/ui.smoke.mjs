@@ -8,6 +8,22 @@ import { test } from 'node:test'
 import { chromium } from 'playwright'
 import { fixture, png, scratch, until } from './helpers.mjs'
 
+function mockSpeech() {
+  const calls = []
+  window.ttsCalls = calls
+  Object.defineProperty(window, 'speechSynthesis', { value: {
+    paused: false,
+    getVoices: () => [],
+    speak(utterance) {
+      calls.push({ text: utterance.text, rate: utterance.rate })
+      queueMicrotask(() => utterance.onstart?.())
+    },
+    pause() { this.paused = true },
+    resume() { this.paused = false },
+    cancel() { this.paused = false }
+  } })
+}
+
 test('release RSS and responsive real REST/WS UI', { timeout: 90_000 }, async t => {
   const { directory, clean } = await scratch()
   const config = join(directory, 'smoke.toml')
@@ -196,6 +212,7 @@ bridge_send_command = ${JSON.stringify([process.execPath, bridgeScript, bridgeTr
         assert.equal(seen.status, 200)
       }
       const page = await browser.newPage({ viewport: { width, height }, colorScheme: 'light', reducedMotion: 'reduce', hasTouch: width < 1000 })
+      await page.addInitScript(mockSpeech)
       await page.context().grantPermissions(['clipboard-read', 'clipboard-write'])
       const consoleErrors = []
       page.on('pageerror', error => consoleErrors.push(error.message))
@@ -767,7 +784,45 @@ bridge_send_command = ${JSON.stringify([process.execPath, bridgeScript, bridgeTr
         }
         await page.keyboard.press('Escape')
         await menu.waitFor({ state: 'hidden' })
+        await menuTrigger.click()
+        await menu.getByRole('button', { name: 'Озвучка (TTS)' }).click()
+        const speechSettings = page.getByRole('dialog', { name: 'Озвучка (TTS)' })
+        await speechSettings.getByRole('radio', { name: /Браузер/ }).waitFor()
+        assert.ok(await speechSettings.getByRole('radio', { name: /Браузер/ }).isChecked())
+        assert.ok(await speechSettings.evaluate(element => element.scrollWidth <= element.clientWidth))
+        if (width === 1440) {
+          await speechSettings.getByText('Добавить сервис озвучки').click()
+          await speechSettings.getByLabel('Тип', { exact: true }).selectOption('openai-compat')
+          await speechSettings.getByLabel('Название', { exact: true }).fill('Синтетический голос')
+          await speechSettings.getByLabel('API-ключ', { exact: true }).fill('synthetic-tts-key')
+          await speechSettings.getByLabel('URL API', { exact: true }).fill('https://example.test/v1')
+          await speechSettings.getByRole('button', { name: 'Сохранить', exact: true }).click()
+          const provider = speechSettings.locator('.tts-provider').filter({ hasText: 'Синтетический голос' })
+          await provider.getByText('OpenAI API · Ключ настроен', { exact: true }).waitFor()
+          await provider.getByRole('button', { name: 'Изменить', exact: true }).click()
+          assert.equal(await provider.getByLabel('API-ключ', { exact: true }).inputValue(), '')
+          await provider.getByRole('button', { name: 'Удалить', exact: true }).click()
+          await provider.waitFor({ state: 'hidden' })
+        }
+        await speechSettings.getByLabel('Скорость', { exact: true }).selectOption('1.25')
+        await speechSettings.getByRole('button', { name: 'Проверить голос' }).click()
+        await speechSettings.getByText('Читает…').waitFor()
+        assert.deepEqual(await page.evaluate(() => window.ttsCalls[0]),
+          { text: 'Здравствуйте! Так звучит голос в Пульте.', rate: 1.25 })
+        await speechSettings.getByRole('button', { name: 'Остановить озвучку', exact: true }).click()
+        await speechSettings.getByRole('button', { name: 'Закрыть', exact: true }).click()
         if (width === 390) await closeChats()
+        const speak = feed.getByRole('button', { name: 'Озвучить сообщение', exact: true }).last()
+        await speak.click()
+        const player = page.locator('.tts-player')
+        await player.getByText('Читает…').waitFor()
+        await player.getByRole('button', { name: 'Пауза', exact: true }).click()
+        await player.getByRole('button', { name: 'Продолжить', exact: true }).click()
+        await player.getByLabel('Скорость мини-плеера').selectOption('1.5')
+        assert.equal(await page.evaluate(() => window.ttsCalls.at(-1).rate), 1.5)
+        const stopMessage = feed.getByRole('button', { name: 'Остановить озвучку сообщения', exact: true })
+        await stopMessage.click()
+        await player.waitFor({ state: 'hidden' })
         await page.locator('html[data-theme=dark]').waitFor()
         await assertCollapsed()
         await editor()
@@ -849,6 +904,30 @@ bridge_send_command = ${JSON.stringify([process.execPath, bridgeScript, bridgeTr
       } finally { await page.close() }
     })
   }
+  await t.test('TTS autoplay reads new agent messages in the open chat', async () => {
+    const active = await post('/api/chats', { title: 'Проверка автоозвучки' })
+    const path = `/api/chats/${active.id}/messages`
+    await post(path, { text: 'Ранее загруженное сообщение', clientMessageId: 'tts-history-fixture' })
+    await until(async () => {
+      const { messages } = await proxyFetch(address + path).then(response => response.json())
+      return messages.some(message => message.role === 'assistant')
+    })
+    const page = await browser.newPage()
+    try {
+      await page.addInitScript(mockSpeech)
+      await page.addInitScript(() => localStorage.setItem('cockpit.tts:local', JSON.stringify({ autoplay: true })))
+      await page.goto(address + `/?chat=${active.id}`)
+      await page.getByLabel('Логин', { exact: true }).fill('local')
+      await page.getByLabel('Пароль', { exact: true }).fill(operatorPassword)
+      await page.getByRole('button', { name: 'Войти', exact: true }).click()
+      await page.getByRole('button', { name: 'Озвучить сообщение', exact: true }).waitFor()
+      assert.deepEqual(await page.evaluate(() => window.ttsCalls), [])
+      await post(path, { text: 'Новый ответ озвучки', clientMessageId: 'tts-live-fixture' })
+      await page.locator('.tts-player').getByText('Читает…').waitFor()
+      assert.equal(await page.evaluate(() => window.ttsCalls.length), 1)
+      assert.match(await page.evaluate(() => window.ttsCalls[0].text), /Новый ответ озвучки/)
+    } finally { await page.close() }
+  })
   await t.test('live statuses move chats through the working filter without reloading', async () => {
     const page = await browser.newPage({ viewport: { width: 800, height: 860 } })
     try {

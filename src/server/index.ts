@@ -22,6 +22,9 @@ import { readLegacyStatuses } from '../adapters/legacy-bridge.js'
 import { enqueueMail, resolveSession } from '../adapters/chat-send.js'
 import { visibleMessageText } from '../storage/senders.js'
 import { Users, sessionSeconds, usernamePattern, userRoleProfile } from '../storage/users.js'
+import { TtsStorage } from '../storage/tts.js'
+import { Tts } from '../core/tts.js'
+import { ttsKinds, type TtsProviderInput } from '../shared/tts.js'
 import { absoluteFilePath, fileLinkPath, userRoles, type AllowedChats, type ChatSummary, type Folder, type Goal, type Sender, type UserAccount,
   type Delegate, type DelegateRun, type HistoryPage, type LiveStatus, type UserPatch, type UserRole } from '../shared/protocol.js'
 
@@ -77,6 +80,25 @@ function flag(value: unknown) {
   if (typeof value !== 'boolean') throw new HttpError(400, 'Invalid boolean field')
   return value
 }
+function ttsSpeed(value: unknown): number {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) throw new HttpError(400, 'Invalid TTS speed')
+  return value
+}
+function ttsFields(data: Record<string, unknown>) {
+  const patch: Partial<TtsProviderInput> = {}
+  if ('name' in data) patch.name = string(data.name, 200).trim()
+  if ('kind' in data) {
+    const kind = ttsKinds.find(kind => kind === data.kind)
+    if (!kind) throw new HttpError(400, 'Unknown TTS provider kind')
+    patch.kind = kind
+  }
+  for (const field of ['apiKey', 'baseUrl', 'model', 'voice'] as const) {
+    if (field in data) patch[field] = data[field] === null ? null : string(data[field], 4096, true).trim() || null
+  }
+  if ('speed' in data) patch.speed = ttsSpeed(data.speed)
+  if ('default' in data) patch.default = flag(data.default)
+  return patch
+}
 function integer(value: unknown, max = Number.MAX_SAFE_INTEGER) {
   if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0 || value > max) {
     throw new HttpError(400, 'Invalid number field')
@@ -125,6 +147,8 @@ const fileRealpath = async (path: string) => {
 export async function createServer(config: Config, driver?: Driver) {
   const db = openDb(config.dataDir)
   const users = new Users(db)
+  const ttsStorage = new TtsStorage(db)
+  const tts = new Tts(ttsStorage, config)
   if (config.mode === 'local' && config.bootstrapPassword) {
     users.bootstrap(config.localUser, config.displayNames[config.localUser] ?? config.localUser, config.bootstrapPassword)
   }
@@ -225,10 +249,11 @@ export async function createServer(config: Config, driver?: Driver) {
     request.cockpitAuth = resolveAuth(request)
     if (url === '/api/health') return
     auth(request)
-    if (!['GET', 'HEAD', 'OPTIONS'].includes(request.method) && url !== '/api/chats/:id/preferences') writable(request)
+    if (!['GET', 'HEAD', 'OPTIONS'].includes(request.method) && url !== '/api/chats/:id/preferences' && url !== '/api/tts/speak') writable(request)
   })
   app.setErrorHandler((error: Error & { statusCode?: number }, _request, reply) => {
-    const status = error.statusCode && error.statusCode >= 400 && error.statusCode < 500 ? error.statusCode : 500
+    const status = error instanceof HttpError ? error.statusCode
+      : error.statusCode && error.statusCode >= 400 && error.statusCode < 500 ? error.statusCode : 500
     void reply.code(status).send({ error: status === 500 ? 'Internal server error' : error.message,
       ...(error instanceof HttpError ? error.details : {}) })
   })
@@ -318,6 +343,40 @@ export async function createServer(config: Config, driver?: Driver) {
   app.get('/api/health', async request => {
     const account = request.cockpitAuth?.account
     return { status: 'ok', stage: 3, ...(account && { user: account.id, displayName: account.displayName }) }
+  })
+  app.get('/api/tts/providers', async () => tts.list())
+  app.post('/api/tts/providers', async (request, reply) => {
+    admin(request)
+    const fields = ttsFields(body(request))
+    if (!fields.name || !fields.kind) throw new HttpError(400, 'Specify a TTS provider name and kind')
+    const provider = ttsStorage.create({ ...fields, name: fields.name, kind: fields.kind })
+    return reply.code(201).send(await tts.info(provider))
+  })
+  app.patch('/api/tts/providers/:id', async request => {
+    admin(request)
+    const { id } = param(request)
+    if (tts.isConfigured(id)) throw new HttpError(403, 'Сервис задан в конфигурации')
+    const provider = ttsStorage.update(id, ttsFields(body(request)))
+    if (!provider) throw new HttpError(404, 'Сервис озвучки не найден')
+    return tts.info(provider)
+  })
+  app.delete('/api/tts/providers/:id', async request => {
+    admin(request)
+    const { id } = param(request)
+    if (tts.isConfigured(id)) throw new HttpError(403, 'Сервис задан в конфигурации')
+    if (!ttsStorage.delete(id)) throw new HttpError(404, 'Сервис озвучки не найден')
+    return { deleted: true }
+  })
+  app.post('/api/tts/speak', async (request, reply) => {
+    const data = body(request)
+    const speech = await tts.speak({
+      text: string(data.text, 256 * 1024),
+      providerId: data.providerId === undefined ? undefined : string(data.providerId, 4096),
+      voice: data.voice === undefined ? undefined : string(data.voice, 4096).trim(),
+      speed: data.speed === undefined ? undefined : ttsSpeed(data.speed)
+    }, request.signal)
+    if (speech.kind === 'browser') return speech
+    return reply.type('audio/mpeg').send(speech.audio)
   })
   app.get('/api/auth/me', async request => {
     const { account, viaProxy } = auth(request)

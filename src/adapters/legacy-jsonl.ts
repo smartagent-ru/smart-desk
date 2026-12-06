@@ -6,7 +6,7 @@ import { setImmediate } from 'node:timers/promises'
 import type { ImportSource, Profile } from '../core/config.js'
 import type { Hub } from '../core/hub.js'
 import { transaction, type Db } from '../storage/db.js'
-import { chatById, contextLimit, createChat, markImportedArchiveRead, storeChatUsage, updateChatFromHistory } from '../storage/history.js'
+import { chatById, contextLimit, createChat, markImportedArchiveRead, messageById, storeChatUsage, updateChatFromHistory } from '../storage/history.js'
 import { maxImageBytes, type Attachments } from '../storage/attachments.js'
 
 const blockSize = 64 * 1024
@@ -150,6 +150,7 @@ export async function importJsonl(db: Db, source: ImportSource, hub?: Hub, files
     const hasWritable = () => db.prepare(`SELECT 1 FROM session_segments
       WHERE chat_id=? AND source_id IS NULL AND writable=1 LIMIT 1`).get(source.chatId)
     let initialReadSeq = saved ? saved.initial_read_seq as number | null : hasWritable() ? null : 0
+    const liveAppend = saved?.inode === inode && offset === Number(saved.offset) && initialReadSeq === null && replayOffset == null
     let lastTimestamp = offset ? saved?.last_timestamp as number | null : null
     const fallbackTime = Math.trunc(info.mtimeMs)
     let inserted = 0
@@ -259,6 +260,7 @@ export async function importJsonl(db: Db, source: ImportSource, hub?: Hub, files
               sender.senderKind, sender.senderLabel ?? null, sender.senderSource ?? null)
           if (!row.changes) continue
           ids.forEach((attachment, index) => db.prepare('INSERT INTO message_attachments VALUES (?,?,?)').run(id, attachment, index))
+          if (liveAppend && value.role === 'assistant') hub?.append(source.chatId, 'message', messageById(db, id))
           inserted++
           lastInserted = Math.max(lastInserted, Number(row.lastInsertRowid))
         }

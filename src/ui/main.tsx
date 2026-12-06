@@ -7,6 +7,7 @@ import { Drafts, emptyDraft } from './drafts'
 import { AccountQuotas, AnchoredPopover, BulkModels, ChatControls, FolderControls, Modal, ScheduleControls, WaitingQueue } from './wave-controls'
 import { Login, roleLabels, UserManager } from './accounts'
 import { autoSeen } from './seen'
+import { TtsPlayer, TtsSettings, useTts } from './tts'
 import './styles.css'
 
 type Theme = 'auto' | 'light' | 'dark'
@@ -101,6 +102,7 @@ function Workspace({ account, signOut, refreshAccount }: {
   const unreadLanding = useRef<{ scrollTop?: number }>()
   const [holdingUnread, setHoldingUnread] = useState(false)
   const openingHistory = useRef(false)
+  const openedForTts = useRef(false)
   const historyCache = useRef(new Map<string, HistoryPage>())
   const pageRef = useRef(page)
   const pagedCountsRequest = useRef(0)
@@ -125,6 +127,7 @@ function Workspace({ account, signOut, refreshAccount }: {
   const [waveDialog, setWaveDialog] = useState<'bulk' | 'folders' | 'editor' | null>(null)
   const [chatMenu, setChatMenu] = useState<HTMLElement | null>(null)
   const [sidebarMenu, setSidebarMenu] = useState<HTMLElement | null>(null)
+  const [ttsSettings, setTtsSettings] = useState(false)
   const [scheduleMenu, setScheduleMenu] = useState<HTMLElement | null>(null)
   const [scheduled, setScheduled] = useState<{ chatId: string; items: ScheduledMessage[] }>()
   const scheduledRequest = useRef(0)
@@ -175,6 +178,7 @@ function Workspace({ account, signOut, refreshAccount }: {
   const touch = useRef<{ x: number; y: number }>()
   const noticeTimer = useRef<number>()
   const historyRequest = useRef<AbortController>()
+  const tts = useTts(user, report)
   void draftVersion
 
   function toast(message: string) {
@@ -348,7 +352,11 @@ function Workspace({ account, signOut, refreshAccount }: {
       if (historyCache.current.size > 12) historyCache.current.delete(historyCache.current.keys().next().value!)
       if (canWrite) void book.save(selected.current).catch(report)
     }
-    if (selected.current !== chatId) openingHistory.current = Boolean(chatId)
+    if (selected.current !== chatId) {
+      openingHistory.current = Boolean(chatId)
+      openedForTts.current = false
+      tts.stop()
+    }
     selected.current = chatId
     setId(chatId)
     setDrawer(false)
@@ -494,7 +502,9 @@ function Workspace({ account, signOut, refreshAccount }: {
         return jump(decodeURIComponent(location.hash.slice(5)))
       }
     }
-    void openHistory().catch(error => {
+    void openHistory().then(() => {
+      if (!closed && selected.current === id) openedForTts.current = true
+    }).catch(error => {
       if (!closed && selected.current === id) releaseUnreadLanding()
       report(error)
     }).finally(() => {
@@ -580,6 +590,10 @@ function Workspace({ account, signOut, refreshAccount }: {
     } else if (frame.type === 'message') {
       const message = frame.payload as HistoryMessage
       if (active) {
+        if (message.role === 'assistant' && message.text && openedForTts.current &&
+          !pageRef.current.messages.some(known => known.id === message.id)) {
+          tts.autoRead(message.id, message.text)
+        }
         if (pageRef.current.nextCursor) void loadLatest(frame.chatId, undefined, true).catch(report)
         else append(message)
         if (message.role === 'user') void refreshQueue(frame.chatId).catch(report)
@@ -991,6 +1005,7 @@ function Workspace({ account, signOut, refreshAccount }: {
                   void refreshFolders().catch(report)
                 }}>Новая папка</button>}
                 {account.isAdmin && <button onClick={() => { closeSidebarMenu(); setUserManager(true) }}>Пользователи</button>}
+                <button onClick={() => { closeSidebarMenu(); setTtsSettings(true) }}>Озвучка (TTS)</button>
                 {canWrite && <button onClick={() => {
                   closeSidebarMenu()
                   setWaveDialog('bulk')
@@ -1188,6 +1203,7 @@ function Workspace({ account, signOut, refreshAccount }: {
                 {index === dividerIndex && <div class="unread-divider" role="separator" aria-label="Новые сообщения"
                   title={`Непрочитанных при открытии: ${sessionDivider!.count}`}>Новые сообщения</div>}
                 <Message entry={entry} {...actions} read={entry.seq > 0 && entry.seq <= currentSeenSeq}
+                  speaking={tts.player?.id === entry.id} speak={() => tts.toggle(entry.id, entry.text)}
                   expanded={expandedMessages.has(entry.id)} toggleExpanded={() => {
                   setExpandedMessages(current => {
                     const next = new Set(current)
@@ -1230,6 +1246,7 @@ function Workspace({ account, signOut, refreshAccount }: {
           }} /> : null}
         {activity && <ProgressBar key={`${progress?.ticket ?? id}:${activity.startedAt ?? ''}`} activity={activity} now={now}
           stop={canWrite && progress ? () => { void api.stop(id, progress.ticket).catch(report) } : undefined} />}
+        <TtsPlayer tts={tts} />
         {canWrite ? <footer class="composer-wrap"><div class="composer">
           {id && book.conflicted(id) && <div class="banner banner--offline" role="status">
             Черновик изменён на другом устройстве.
@@ -1349,6 +1366,7 @@ function Workspace({ account, signOut, refreshAccount }: {
     </div></div>
 
     {userManager && account.isAdmin && <UserManager chats={chats} close={() => setUserManager(false)} />}
+    {ttsSettings && <TtsSettings tts={tts} isAdmin={account.isAdmin} close={() => setTtsSettings(false)} />}
     {chatMenu && chat && <ChatControls key={id} anchor={chatMenu} chat={chat} folders={folders}
       close={() => setChatMenu(null)} changed={refreshList} copy={copy} copyLink={() => copyLink()}
       compact={() => api.send(id, { clientMessageId: crypto.randomUUID(), text: '/compact', attachments: [] })}

@@ -197,10 +197,10 @@ export function fileLabel(id: string, info?: AttachmentInfo) {
   return info?.name ?? `Документ · ${id.split('.').at(-1)?.toUpperCase()}`
 }
 
-export function Message({ entry, jump, reply, retry, showImage, copy, copyLink, read, expanded, toggleExpanded }: {
+export function Message({ entry, jump, reply, retry, showImage, copy, copyLink, read, expanded, toggleExpanded, speak, speaking }: {
   entry: HistoryMessage; jump: (id: string) => void; reply?: (entry: HistoryMessage) => void
   retry?: (entry: Receipt) => void; showImage: (id: string) => void; copy: (text: string) => void; copyLink: (id: string) => void
-  read: boolean; expanded: boolean; toggleExpanded: () => void
+  read: boolean; expanded: boolean; toggleExpanded: () => void; speak: () => void; speaking: boolean
 }) {
   const kind = entry.senderKind
   const label = {
@@ -239,6 +239,10 @@ export function Message({ entry, jump, reply, retry, showImage, copy, copyLink, 
       {reply && <button class="msg-action-btn" onClick={() => reply(entry)}>Ответить</button>}
       {entry.text && <button class="msg-action-btn" onClick={() => copy(entry.text)}>Копировать</button>}
       <button class="msg-action-btn" aria-label="Копировать ссылку" onClick={() => copyLink(entry.id)}>Ссылка</button>
+      {kind === 'agent' && entry.text && <button class="msg-action-btn msg-action-btn--tts"
+        aria-label={speaking ? 'Остановить озвучку сообщения' : 'Озвучить сообщение'}
+        title={speaking ? 'Остановить озвучку сообщения' : 'Озвучить сообщение'}
+        aria-pressed={speaking} onClick={speak}>{speaking ? '■' : '🔊'}</button>}
     </div>
   </article>
 }

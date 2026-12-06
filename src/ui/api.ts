@@ -1,4 +1,5 @@
 import type { Account, AttachmentInfo, BulkResult, ChatSummary, DelegateRun, Draft, Folder, Goal, HistoryMessage, HistoryPage, JumpMode, QueueView, Receipt, ScheduledMessage, NewUser, UserAccount, UserPatch, UserProfile } from '../shared/protocol'
+import type { TtsProviderInfo, TtsProviderInput, TtsSpeech } from '../shared/tts'
 
 export type Profile = { id: string; label: string; model: string | null; effort: string | null; driver: string; account: Account | null
   models: { id: string | null; capabilities: { images: boolean; contextUsage: boolean; efforts: string[] } }[] }
@@ -8,21 +9,32 @@ export class ApiError extends Error {
   }
 }
 async function request<T>(path: string, method = 'GET', body?: unknown, signal?: AbortSignal): Promise<T> {
+  const response = await responseFor(path, method, body, signal)
+  return await response.json() as T
+}
+async function responseFor(path: string, method: string, body?: unknown, signal?: AbortSignal) {
   const blob = body instanceof Blob
   const response = await fetch(path, { method, signal, cache: 'no-store',
     headers: body === undefined ? undefined : { 'Content-Type': blob ? 'application/octet-stream' : 'application/json' },
     body: body === undefined ? undefined : blob ? body : JSON.stringify(body) })
-  const data = await response.json()
   if (!response.ok) {
     if (response.status === 401 && !path.startsWith('/api/auth/')) window.dispatchEvent(new Event('cockpit:unauthorized'))
-    throw new ApiError(response.status, data)
+    throw new ApiError(response.status, await response.json().catch(() => ({})))
   }
-  return data as T
+  return response
 }
 const chat = (id: string) => `/api/chats/${encodeURIComponent(id)}`
+const ttsProviders = '/api/tts/providers'
 export const imageUrl = (id: string) => `/api/attachments/${encodeURIComponent(id)}`
 export const api = {
   me: () => request<UserProfile>('/api/auth/me'),
+  ttsProviders: () => request<TtsProviderInfo[]>(ttsProviders),
+  addTtsProvider: (input: TtsProviderInput) => request<TtsProviderInfo>(ttsProviders, 'POST', input),
+  updateTtsProvider: (id: string, input: Partial<TtsProviderInput>) =>
+    request<TtsProviderInfo>(ttsProviders + '/' + encodeURIComponent(id), 'PATCH', input),
+  deleteTtsProvider: (id: string) => request(ttsProviders + '/' + encodeURIComponent(id), 'DELETE'),
+  speak: async (input: TtsSpeech, signal: AbortSignal) =>
+    (await responseFor('/api/tts/speak', 'POST', input, signal)).blob(),
   login: (username: string, password: string) => request<UserProfile>('/api/auth/login', 'POST', { username, password }),
   logout: () => request<{ loggedOut: boolean; proxyAvailable: boolean }>('/api/auth/logout', 'POST'),
   users: () => request<UserAccount[]>('/api/users'),

@@ -3025,3 +3025,69 @@ textarea:focus-visible,
   color: var(--text-secondary);
   font-size: 13px;
 }
+
+.msg-action-btn--tts { min-width: 24px; }
+.msg-action-btn--tts[aria-pressed="true"] { color: var(--accent); background: var(--accent-soft); }
+
+.tts-player {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--sp-1);
+  flex-shrink: 0;
+  margin: 0 var(--sp-4) var(--sp-2);
+  padding: 2px var(--sp-2);
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  background: var(--bg-subtle);
+  color: var(--text-secondary);
+  font-size: 13px;
+}
+.tts-player__controls { display: flex; align-items: center; gap: var(--sp-1); }
+.tts-player .icon-btn { width: 30px; min-width: 30px; }
+.tts-player select, .tts-settings select, .tts-form input:not([type="checkbox"]) {
+  min-width: 0;
+  padding: var(--sp-1) var(--sp-2);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--r-sm);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  font: inherit;
+}
+
+.tts-dialog.wave-dialog { width: min(520px, calc(100% - 24px)); }
+.tts-settings, .tts-providers, .tts-preferences, .tts-form {
+  display: grid;
+  min-width: 0;
+  gap: var(--sp-2);
+}
+.tts-settings { gap: var(--sp-4); padding: var(--sp-3); font-size: 14px; }
+.tts-providers { margin: 0; padding: 0; border: 0; }
+.tts-providers legend { padding: 0 0 var(--sp-2); font-weight: 600; }
+.tts-provider {
+  padding: var(--sp-2);
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+}
+.tts-provider:has(input[type="radio"]:checked) { border-color: var(--accent); }
+.tts-provider__row, .tts-provider__actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-2); }
+.tts-provider__row { justify-content: space-between; }
+.tts-provider__row label { display: flex; flex: 1 1 14rem; gap: var(--sp-2); align-items: center; cursor: pointer; }
+.tts-provider__row label span { min-width: 0; overflow-wrap: anywhere; }
+.tts-provider__row small { display: block; color: var(--text-secondary); }
+.tts-settings input[type="radio"], .tts-settings input[type="checkbox"] { accent-color: var(--accent); }
+.tts-form { margin-top: var(--sp-2); }
+.tts-form label { display: grid; gap: var(--sp-1); }
+.tts-settings .tts-check { display: flex; align-items: center; gap: var(--sp-1); cursor: pointer; }
+.tts-settings .tts-player { margin: 0; }
+.tts-preferences > button, .tts-form > button { justify-self: start; }
+.tts-settings summary { cursor: pointer; font-weight: 600; }
+.tts-error { color: var(--status-err); }
+
+@media (max-width: 1199px), (pointer: coarse) {
+  .msg-action-btn--tts, .tts-player .icon-btn { min-width: 44px; }
+  .msg-action-btn--tts, .tts-settings :is(.text-btn, select, summary, label:has(input[type="radio"]), .tts-check),
+  .tts-player :is(button, select) { min-height: 44px; }
+  .tts-settings summary { align-content: center; }
+}
