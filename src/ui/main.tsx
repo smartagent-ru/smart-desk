@@ -1,4 +1,5 @@
 import { Fragment, render, type JSX } from 'preact'
+import { createPortal } from 'preact/compat'
 import { useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks'
 import type { Approval, AttachmentInfo, ChatSummary, DelegateRun, Draft, Folder, Goal, HistoryMessage, HistoryPage, JumpMode, LiveEvent, ProcessState, Progress, QueueView, Receipt, ScheduledMessage, Usage, UserProfile } from '../shared/protocol'
 import { api, ApiError, imageUrl, type Profile } from './api'
@@ -169,6 +170,8 @@ function Workspace({ account, signOut, refreshAccount }: {
   const [newProfile, setNewProfile] = useState('default')
   const [draftVersion, setDraftVersion] = useState(0)
   const feed = useRef<HTMLElement>(null)
+  const [selectionQuote, setSelectionQuote] = useState<{ chatId: string; text: string; rect: DOMRect } | null>(null)
+  const quoteButton = useRef<HTMLButtonElement>(null)
   const modelList = useRef<HTMLDivElement>(null)
   const input = useRef<HTMLTextAreaElement>(null)
   const picker = useRef<HTMLInputElement>(null)
@@ -209,6 +212,73 @@ function Workspace({ account, signOut, refreshAccount }: {
   const book = drafts.current
   const draft = id ? book.get(id) : emptyDraft
   const chat = chats.find(chat => chat.id === id)
+
+  function updateSelectionQuote() {
+    const selection = window.getSelection()
+    const element = feed.current
+    const messageBubble = (node: Node | null) => {
+      const target = node instanceof Element ? node : node?.parentElement
+      return element?.contains(node) && target?.closest('[data-msg-id] .msg__bubble')
+    }
+    const text = selection?.toString() ?? ''
+    if (!canWrite || !id || !element || !selection?.rangeCount || text.trim().length < 2 ||
+      !messageBubble(selection.anchorNode) || !messageBubble(selection.focusNode)) {
+      setSelectionQuote(null)
+      return
+    }
+    const rect = selection.getRangeAt(0).getBoundingClientRect()
+    const bounds = element.getBoundingClientRect()
+    setSelectionQuote(rect.bottom <= bounds.top || rect.top >= bounds.bottom ? null : { chatId: id, text, rect })
+  }
+
+  useEffect(() => {
+    setSelectionQuote(null)
+    if (!canWrite || !id) return
+    document.addEventListener('selectionchange', updateSelectionQuote)
+    window.addEventListener('resize', updateSelectionQuote)
+    const viewport = window.visualViewport
+    viewport?.addEventListener('resize', updateSelectionQuote)
+    viewport?.addEventListener('scroll', updateSelectionQuote)
+    return () => {
+      document.removeEventListener('selectionchange', updateSelectionQuote)
+      window.removeEventListener('resize', updateSelectionQuote)
+      viewport?.removeEventListener('resize', updateSelectionQuote)
+      viewport?.removeEventListener('scroll', updateSelectionQuote)
+    }
+  }, [canWrite, id])
+
+  useLayoutEffect(() => {
+    const button = quoteButton.current
+    if (!button || !selectionQuote) return
+    const { rect } = selectionQuote
+    const viewport = window.visualViewport
+    const left = viewport?.offsetLeft ?? 0
+    const top = viewport?.offsetTop ?? 0
+    const right = left + (viewport?.width ?? window.innerWidth)
+    const bottom = top + (viewport?.height ?? window.innerHeight)
+    const margin = 8
+    const { offsetWidth: width, offsetHeight: height } = button
+    const below = rect.bottom + margin
+    const y = below + height <= bottom - margin ? below : rect.top - margin - height
+    button.style.left = `${Math.max(left + margin, Math.min(rect.left, right - margin - width))}px`
+    button.style.top = `${Math.max(top + margin, Math.min(y, bottom - margin - height))}px`
+  }, [selectionQuote])
+
+  function insertSelectionQuote() {
+    if (!selectionQuote || selectionQuote.chatId !== id) return
+    const quoted = selectionQuote.text.split(/\r?\n/).map(line => '> ' + line).join('\n')
+    const existing = book.get(id).text
+    book.update(id, { text: (existing ? existing + '\n\n' : '') + quoted + '\n\n' })
+    window.getSelection()?.removeAllRanges()
+    setSelectionQuote(null)
+    input.current?.focus()
+    requestAnimationFrame(() => {
+      const textarea = input.current
+      if (!textarea || selected.current !== id) return
+      textarea.setSelectionRange(textarea.value.length, textarea.value.length)
+    })
+  }
+
   const progress = chat?.progress ?? null
   const legacyProgress = chat?.liveStatus?.state === 'running' ? chat.liveStatus : undefined
   const activity = progress ?? (legacyProgress && { ...legacyProgress, action: legacyProgress.action || legacyProgress.label })
@@ -834,9 +904,8 @@ function Workspace({ account, signOut, refreshAccount }: {
     if (!value.text.trim() && !value.attachments.length) return
     setSending(true)
     try {
-      const saved = await book.save(chatId)
-      const command = saved.text.trim().match(/^\/goal(?:\s+(.*))?$/s)
-      if (command && !saved.attachments.length) {
+      const command = value.text.trim().match(/^\/goal(?:\s+(.*))?$/s)
+      if (command && !value.attachments.length) {
         if (command[1]) await setCurrentGoal(command[1])
         else {
           const value = await api.goal(chatId, true)
@@ -847,18 +916,24 @@ function Workspace({ account, signOut, refreshAccount }: {
         await book.save(chatId)
         return
       }
+      book.cancelTimer(chatId)
       const slot = `cockpit.outbox:${user}:${chatId}`
       const fingerprint = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(
-        JSON.stringify([saved.text, saved.quote?.messageId, saved.attachments, ...(urgent ? [true] : [])])))
+        JSON.stringify([value.text, value.quote?.messageId, value.attachments, ...(urgent ? [true] : [])])))
       if (!mounted.current) return
       const key = Array.from(new Uint8Array(fingerprint)).map(byte => byte.toString(16).padStart(2, '0')).join('')
       const pending = sessionStorage.getItem(slot)?.split(':')
       const clientMessageId = pending?.[0] === key ? pending[1] : crypto.randomUUID()
       sessionStorage.setItem(slot, `${key}:${clientMessageId}`)
-      const receipt = await api.send(chatId, { clientMessageId, text: saved.text, attachments: saved.attachments,
-        quoteId: saved.quote?.messageId, urgent, draftRevision: book.conflicted(chatId) ? undefined : saved.revision })
+      const receipt = await api.send(chatId, { clientMessageId, text: value.text, attachments: value.attachments,
+        quoteId: value.quote?.messageId, urgent, draftRevision: book.conflicted(chatId) ? undefined : value.revision
+      }).catch(error => {
+        book.resumeSave(chatId)
+        throw error
+      })
       sessionStorage.removeItem(slot)
       if (!mounted.current) return
+      void book.sent(chatId, value).catch(report)
       if (selected.current === chatId) {
         setUrgent(false)
         if (waveDialog === 'editor') setWaveDialog(null)
@@ -867,11 +942,10 @@ function Workspace({ account, signOut, refreshAccount }: {
       if (selected.current === chatId && !pageRef.current.messages.some(message => message.id === receipt.messageId)) {
         if (receipt.message) append(receipt.message)
         else if (!receipt.bridged) append({ id: receipt.messageId, seq: 0, role: 'user', senderKind: 'human', senderLabel: account.displayName,
-          text: saved.text, attachments: saved.attachments,
-          quote: saved.quote, receipt, attachmentInfo: saved.attachments.map(file => attachmentInfo[file]).filter(Boolean), createdAt: Date.now() })
+          text: value.text, attachments: value.attachments,
+          quote: value.quote, receipt, attachmentInfo: value.attachments.map(file => attachmentInfo[file]).filter(Boolean), createdAt: Date.now() })
       }
       if (receipt.bridged && selected.current === chatId) void jumpBottom().catch(report)
-      await book.sent(chatId, saved)
     } finally { setSending(false) }
   }
 
@@ -1184,13 +1258,14 @@ function Workspace({ account, signOut, refreshAccount }: {
         {offline && <div class="status-banners"><div class="banner banner--offline" role="status">◷ Восстанавливаем соединение</div></div>}
 
         <div class="feed-window"><section ref={feed} class="feed" aria-label="Лента сообщений" tabIndex={0}
-          onScroll={feedScrolled} onWheel={event => {
+          onMouseUp={updateSelectionQuote} onScroll={() => { feedScrolled(); updateSelectionQuote() }} onWheel={event => {
             if (event.deltaY > 0 && atHistoryEnd()) releaseUnreadLanding()
           }} onKeyDown={event => {
             if (['End', 'PageDown', 'ArrowDown'].includes(event.key) && atHistoryEnd()) releaseUnreadLanding()
           }} onTouchStart={event => {
           touch.current = { x: event.touches[0].clientX, y: event.touches[0].clientY }
         }} onTouchEnd={event => {
+          updateSelectionQuote()
           const start = touch.current
           const end = event.changedTouches[0]
           if (start && start.y - end.clientY > 24 && atHistoryEnd()) releaseUnreadLanding()
@@ -1239,6 +1314,8 @@ function Workspace({ account, signOut, refreshAccount }: {
             </div>}
           </div>
         </section>
+        {selectionQuote?.chatId === id && createPortal(<button ref={quoteButton} class="selection-quote" type="button"
+          onMouseDown={event => event.preventDefault()} onClick={insertSelectionQuote}>❝ Цитировать</button>, document.body)}
         {chat && (awayFromBottom || page.nextCursor || (holdingUnread && atBottom)) && <button class="btn-secondary jump-bottom" type="button"
           data-progress={pillPct} data-below={belowCount} title="Перейти к концу истории"
           style={{ '--jump-clip': `${100 - pillPct}%` }}

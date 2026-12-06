@@ -1043,6 +1043,24 @@ textarea:focus-visible,
   min-width: 0;
 }
 
+.selection-quote {
+  position: fixed;
+  z-index: 20;
+  min-height: 44px;
+  padding: 0 var(--sp-3);
+  border: 0;
+  border-radius: var(--r-md);
+  background: var(--accent);
+  color: var(--accent-on);
+  font: inherit;
+  font-weight: 600;
+  box-shadow: var(--shadow-md);
+  cursor: pointer;
+  user-select: none;
+}
+
+.selection-quote:hover { background: var(--accent-hover); }
+
 .day-divider {
   display: flex;
   align-items: center;

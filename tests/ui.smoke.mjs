@@ -31,7 +31,7 @@ function mockSpeech() {
   } })
 }
 
-test('release RSS and responsive real REST/WS UI', { timeout: 90_000 }, async t => {
+test('release RSS and responsive real REST/WS UI', { timeout: 150_000 }, async t => {
   const { directory, clean } = await scratch()
   const config = join(directory, 'smoke.toml')
   const quotaFile = join(directory, 'quotas.json')
@@ -299,6 +299,39 @@ bridge_send_command = ${JSON.stringify([process.execPath, bridgeScript, bridgeTr
         }), true)
         const composerText = page.getByRole('textbox', { name: 'Текст сообщения' })
         const clearText = page.getByRole('button', { name: 'Очистить текст' })
+        const quoteButton = page.getByRole('button', { name: '❝ Цитировать', exact: true })
+        const source = feed.locator('.msg__text p').filter({ hasText: 'Строка для прокрутки.' }).first()
+        const excerpt = longText.split('\n').slice(0, 2).join('\n')
+        const selectExcerpt = () => source.evaluate((element, length) => {
+          element.scrollIntoView({ block: 'start', behavior: 'instant' })
+          const range = document.createRange()
+          range.setStart(element.firstChild, 0)
+          range.setEnd(element.firstChild, length)
+          const selection = window.getSelection()
+          selection.removeAllRanges()
+          selection.addRange(range)
+          return selection.toString()
+        }, excerpt.length)
+        assert.equal(await selectExcerpt(), excerpt)
+        await quoteButton.waitFor()
+        assert.ok(await quoteButton.evaluate(button => {
+          const box = button.getBoundingClientRect()
+          return box.height >= 44 && box.left >= 0 && box.right <= innerWidth && box.top >= 0 && box.bottom <= innerHeight
+        }))
+        await page.evaluate(() => getSelection().removeAllRanges())
+        await quoteButton.waitFor({ state: 'hidden' })
+        await composerText.fill('Ответ')
+        await selectExcerpt()
+        if (width < 1000) await quoteButton.tap()
+        else await quoteButton.click()
+        await quoteButton.waitFor({ state: 'hidden' })
+        await page.waitForFunction(() => {
+          const input = document.querySelector('.composer__textarea')
+          return input === document.activeElement && input.selectionStart === input.value.length &&
+            input.selectionEnd === input.value.length && getSelection().isCollapsed
+        }, undefined, { timeout: 5000 })
+        assert.equal(await composerText.inputValue(), 'Ответ\n\n> Строка для прокрутки.\n> Строка для прокрутки.\n\n')
+        await feed.evaluate(element => element.scrollTo({ top: element.scrollHeight, behavior: 'instant' }))
         await composerText.fill('Черновик для очистки')
         const savedText = async () => (await (await proxyFetch(address + `/api/chats/${first.id}/draft`)).json()).text
         await until(async () => await savedText() === 'Черновик для очистки')
@@ -1276,6 +1309,79 @@ bridge_send_command = ${JSON.stringify([process.execPath, bridgeScript, bridgeTr
       } finally { await page.close() }
     })
   }
+  await t.test('message enqueue and composer clear are independent of draft requests', async () => {
+    const chat = await post('/api/chats', { title: 'Проверка отправки без ожидания' })
+    const path = `/api/chats/${chat.id}`
+    await post(path + '/queue/pause', { paused: true })
+    const page = await browser.newPage()
+    const draftUrl = address + path + '/draft'
+    const savedText = async () => (await proxyFetch(draftUrl).then(response => response.json())).text
+    const delayedRead = Promise.withResolvers()
+    const delayedWrite = Promise.withResolvers()
+    try {
+      await page.routeWebSocket('**/ws*', socket => socket.close({ code: 1013 }))
+      await page.goto(address + `/?chat=${chat.id}`)
+      await page.getByLabel('Логин', { exact: true }).fill('local')
+      await page.getByLabel('Пароль', { exact: true }).fill(operatorPassword)
+      const loaded = page.waitForResponse(draftUrl)
+      await page.getByRole('button', { name: 'Войти', exact: true }).click()
+      assert.equal((await loaded).status(), 200)
+
+      const requests = []
+      const messagesUrl = address + path + '/messages'
+      page.on('request', request => {
+        if (request.url() === draftUrl || request.url() === messagesUrl) requests.push(request.method())
+      })
+      await page.route(draftUrl, async route => {
+        if (route.request().method() === 'GET') await delayedRead.promise
+        if (route.request().method() === 'PUT' && route.request().postDataJSON().text === 'Сохранение уже началось') {
+          const response = await route.fetch()
+          await delayedWrite.promise
+          return route.fulfill({ response })
+        }
+        await route.continue()
+      })
+      const input = page.getByRole('textbox', { name: 'Текст сообщения' })
+      const send = page.getByRole('button', { name: 'Отправить сообщение' })
+      const feed = page.getByRole('region', { name: 'Лента сообщений' })
+      const sendMessage = async (text, fill = true) => {
+        if (fill) await input.fill(text)
+        const accepted = page.waitForResponse(response => response.url() === messagesUrl && response.request().method() === 'POST',
+          { timeout: 5000 })
+        await input.press('Control+Enter')
+        assert.equal((await accepted).status(), 202)
+        await feed.getByText(text, { exact: true }).waitFor({ timeout: 5000 })
+        assert.equal(await input.inputValue(), '')
+      }
+
+      await sendMessage('Отправка без предварительного сохранения')
+      assert.equal(requests[0], 'POST')
+      await until(() => requests.includes('GET'))
+      await input.fill('Сохранение уже началось')
+      assert.equal(await send.isEnabled(), true)
+      const refreshed = page.waitForResponse(draftUrl)
+      delayedRead.resolve()
+      await refreshed
+      await until(async () => await savedText() === 'Сохранение уже началось')
+      await sendMessage('Сохранение уже началось', false)
+      assert.equal(await savedText(), 'Сохранение уже началось')
+      delayedWrite.resolve()
+      await until(async () => await savedText() === '')
+
+      await page.route(messagesUrl, route => route.fulfill({ status: 503, json: { error: 'Ошибка тестовой отправки' } }))
+      await input.fill('Черновик после ошибки')
+      await send.click()
+      await page.getByText('Ошибка тестовой отправки', { exact: true }).waitFor()
+      assert.equal(await input.inputValue(), 'Черновик после ошибки')
+      assert.equal(await send.isEnabled(), true)
+      await until(async () => await savedText() === 'Черновик после ошибки')
+    } finally {
+      delayedRead.resolve()
+      delayedWrite.resolve()
+      await page.close()
+    }
+  })
+
   await t.test('bridge send appears during WebSocket reconnect and merges the legacy echo', async () => {
     const page = await browser.newPage()
     try {
