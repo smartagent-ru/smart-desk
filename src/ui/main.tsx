@@ -1378,6 +1378,18 @@ function Workspace({ account, signOut, refreshAccount }: {
         {chat?.usage ? <><div>{chat.usage.used.toLocaleString('ru')} токенов
           {chat.usage.limit ? ` / ${chat.usage.limit.toLocaleString('ru')} · ${pct}%` : ' · Лимит неизвестен'}</div>
           <div>Источник {drivers[chat.driver]} · {time(chat.usage.updatedAt)}</div></> : 'Нет данных телеметрии'}
+        {chat && canWrite && <div style={{ display: 'flex', gap: '6px', marginTop: '10px', flexWrap: 'wrap' }}>
+          <button type="button" class="btn-secondary" onClick={() => {
+            setContext(false)
+            void api.send(id, { clientMessageId: crypto.randomUUID(), text: '/compact', attachments: [] })
+              .then(() => { toast('Команда /compact отправлена'); void refreshList() }).catch(report)
+          }}>Сжать контекст (/compact)</button>
+          <button type="button" class="btn-secondary" onClick={() => {
+            setContext(false)
+            void api.send(id, { clientMessageId: crypto.randomUUID(), text: '/clear', attachments: [] })
+              .then(() => { toast('Команда /clear отправлена'); void refreshList() }).catch(report)
+          }}>Новый сеанс (/clear)</button>
+        </div>}
       </div>
     </div>}
 

@@ -225,9 +225,9 @@ export async function importJsonl(db: Db, source: ImportSource, hub?: Hub, files
       transaction(db, () => {
         const bridgeCommand = source.bridgeSendCommand
         const fallback = bridgeCommand?.every(arg => !arg.includes('{message_id}'))
-        const matchBridge = bridgeCommand && db.prepare(`SELECT m.id FROM queue_items q
+        const matchBridge = bridgeCommand && db.prepare(`SELECT m.id, q.position, q.status FROM queue_items q
           JOIN messages m ON m.id=q.message_id
-          WHERE q.chat_id=? AND q.bridge_source=? AND q.status='delivered' AND m.bridge_staging<>0
+          WHERE q.chat_id=? AND q.bridge_source=? AND q.status IN ('delivered','uncertain','dispatching') AND m.bridge_staging<>0
           AND (m.id=? OR (?=1 AND trim(m.text)=? AND q.started_at<=?)) ORDER BY m.id=? DESC,q.position LIMIT 1`)
         let lastInserted = 0
         for (const { value, key, ids, at } of records) {
@@ -241,6 +241,10 @@ export async function importJsonl(db: Db, source: ImportSource, hub?: Hub, files
             if (staged && !db.prepare('SELECT 1 FROM messages WHERE chat_id=? AND source_key=?').get(source.chatId, key)) {
               const row = db.prepare(`UPDATE messages SET bridge_staging=0,segment_id=?,source_key=?,created_at=?,text=?
                 WHERE id=? RETURNING row_id`).get(segment, key, at, cleanBody || body, staged.id)
+              if (staged.status !== 'delivered') {
+                db.prepare(`UPDATE queue_items SET status='delivered',outcome='completed',finished_at=coalesce(finished_at,?)
+                  WHERE position=?`).run(at, staged.position)
+              }
               ids.forEach((attachment, index) => db.prepare('INSERT OR IGNORE INTO message_attachments VALUES (?,?,?)')
                 .run(staged.id, attachment, index))
               inserted++
