@@ -69,7 +69,9 @@ class AgySession implements DriverSession {
     const args = ['--output-format', 'stream-json', '--input-format', 'stream-json']
     if (this.nativeId) args.push('--conversation', this.nativeId)
     if (this.spec.model) args.push('--model', this.spec.model)
-    if (this.spec.effort) args.push('--effort', this.spec.effort)
+    if (this.spec.effort && !/(?:^|-)(?:low|medium|high|xhigh|max)$/i.test(this.spec.model ?? '')) {
+      args.push('--effort', this.spec.effort)
+    }
     args.push(...this.spec.profile.args)
     const child = spawn(this.binary, args, { cwd: this.spec.cwd, env: cliEnv(this.spec.profile), detached: globalThis.process.platform !== 'win32' })
     let notifyClose!: () => void
