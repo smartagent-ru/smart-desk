@@ -1094,6 +1094,22 @@ function Workspace({ account, signOut, refreshAccount }: {
     finally { setLeaving(false) }
   }
 
+  async function reloadSmartDesk() {
+    closeSidebarMenu()
+    try {
+      if (canWrite && selected.current) await book.save(selected.current).catch(() => {})
+      if ('caches' in window) {
+        const names = await caches.keys()
+        await Promise.all(names.map(name => caches.delete(name)))
+      }
+      if ('serviceWorker' in navigator) {
+        const registrations = await navigator.serviceWorker.getRegistrations()
+        await Promise.all(registrations.map(registration => registration.unregister()))
+      }
+    } catch { /* ignore cleanup errors before reloading */ }
+    location.reload()
+  }
+
   return <>
     <div class="app-stage"><div class={`app-shell${sidebarCollapsed ? ' is-sidebar-collapsed' : ''}`}
       style={sidebarWidth ? { '--sidebar-resized-w': `${sidebarWidth}px` } : undefined}>
@@ -1132,6 +1148,7 @@ function Workspace({ account, signOut, refreshAccount }: {
                   {themes.map(([value, label]) => <button key={value} class={`theme-switch__btn${value === theme ? ' is-active' : ''}`}
                     aria-pressed={value === theme} onClick={() => setTheme(value)}>{label}</button>)}
                 </div>
+                <button onClick={() => { void reloadSmartDesk() }}>Перезагрузить Smart Desk (сбросить кэш)</button>
                 <button disabled={leaving} onClick={() => { void leaveAccount() }}>
                   {account.viaProxy ? 'Войти' : 'Выйти'}</button>
                 <button disabled={leaving} onClick={() => { void leaveAccount() }}>Сменить аккаунт</button>
