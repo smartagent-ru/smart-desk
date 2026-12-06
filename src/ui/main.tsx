@@ -1,7 +1,7 @@
 import { Fragment, render, type JSX } from 'preact'
 import { createPortal } from 'preact/compat'
 import { useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks'
-import type { Approval, AttachmentInfo, ChatSummary, DelegateRun, Draft, Folder, Goal, HistoryMessage, HistoryPage, JumpMode, LiveEvent, ProcessState, Progress, QueueView, Receipt, ScheduledMessage, Usage, UserProfile } from '../shared/protocol'
+import type { Approval, AttachmentInfo, ChatSummary, DelegateRun, Draft, Folder, Goal, HistoryMessage, HistoryPage, JumpMode, LiveEvent, ProcessState, Progress, QueueView, QuotaWindow, Receipt, ScheduledMessage, Usage, UserProfile } from '../shared/protocol'
 import { api, ApiError, imageUrl, type Profile } from './api'
 import { chatTime, date, DelegateGear, duration, fileLabel, fileUrl, Icon, isImageId, Message, MiniProgress, ProgressBar, time } from './components'
 import { Drafts, emptyDraft } from './drafts'
@@ -36,6 +36,22 @@ function statusLabel(chat: ChatSummary) {
 }
 const isRunning = (chat: ChatSummary) => Boolean(chat.progress) || chat.liveStatus?.state === 'running'
 const liveAction = (chat: ChatSummary) => chat.progress?.action || chat.liveStatus?.action || 'Думает…'
+
+function shortModelLabel(model?: string | null): string | null {
+  const name = model?.trim().replace(/^[^:]+:\s*/, '').replace(/^(deepinfra-|claude-)/, '')
+  return name?.replace(/^gemini-4-neon-medium$/, 'gemini-4-neon · med') || null
+}
+
+function quotaRemaining(quota: QuotaWindow[], minutes: number, label: RegExp, family?: RegExp) {
+  const windows = quota.filter(window => window.windowMinutes === minutes || label.test(window.label ?? ''))
+  const window = family
+    ? windows.find(window => family.test(window.label ?? '')) ??
+      windows.find(window => !/^(Gemini|Claude\/3P)\b/i.test(window.label ?? ''))
+    : windows[0]
+  if (!window) return
+  const remaining = window.remainingPercent ?? 100 - window.usedPercent
+  return Number.isFinite(remaining) ? Math.min(100, Math.max(0, remaining)) : undefined
+}
 
 function DelegateBadge({ count }: { count: number }) {
   if (!count) return null
@@ -987,6 +1003,20 @@ function Workspace({ account, signOut, refreshAccount }: {
 
   const scheduledItems = scheduled?.chatId === id ? scheduled.items : []
   const currentProfile = profiles.find(profile => profile.id === chat?.profileId)
+  const quota = currentProfile?.account?.quota ?? []
+  const model = chat?.model ?? chat?.actualModel
+  const quotaFamily = chat?.driver === 'agy'
+    ? (/^(?:[^:]+:)?claude-/i.test(model ?? '') ? /^Claude\/3P\b/i : /^Gemini\b/i)
+    : undefined
+  const fiveHourPct = quotaRemaining(quota, 300, /5(?:ч|h)/i, quotaFamily)
+  const weeklyPct = quotaRemaining(quota, 10080, /Нед|week/i, quotaFamily)
+  const modelQuotas = [
+    { label: '5ч', remaining: fiveHourPct },
+    { label: 'Неделя', remaining: weeklyPct }
+  ].flatMap(({ label, remaining }) => remaining === undefined ? [] : [{ label, remaining }])
+  const modelTitle = modelQuotas.length
+    ? 'Модель · ' + modelQuotas.map(({ label, remaining }) => `${label}: ${remaining}%`).join(', ')
+    : 'Сменить модель'
   const efforts = currentProfile?.models.find(model => model.id === chat?.model)?.capabilities.efforts ?? []
   const availableDrivers = Object.entries(drivers).filter(([driver]) => profiles.some(profile => profile.driver === driver))
   async function goalAction(action: 'clear' | 'pause' | 'resume') {
@@ -1132,6 +1162,7 @@ function Workspace({ account, signOut, refreshAccount }: {
               </button>
               {!collapsed && group.entries.length > 0 && <div class="chat-group__list" role="list">
                 {group.entries.map(entry => {
+                  const modelLabel = shortModelLabel(entry.model ?? entry.actualModel)
                   const draggable = canWrite && entry.owner && !group.archive
                   const marker = dropTarget?.row === entry.id ? dropTarget.after ? ' is-drop-after' : ' is-drop-before' : ''
                   const active = isRunning(entry)
@@ -1170,6 +1201,7 @@ function Workspace({ account, signOut, refreshAccount }: {
                           title={active ? action : delegateAction}>
                           {active ? action : delegateAction || entry.preview || 'История пока пуста'}
                         </span>
+                        {modelLabel && <span class="chat-item__model" title={modelLabel}>{modelLabel}</span>}
                         <time class="chat-item__time" dateTime={new Date(entry.updatedAt).toISOString()}>{chatTime(entry.updatedAt)}</time>
                       </span>
                     </button>
@@ -1400,13 +1432,19 @@ function Workspace({ account, signOut, refreshAccount }: {
             </div>
             {chat && <div class="composer__toolbar-right">
               <button class="model-pill" aria-haspopup="dialog" aria-expanded={dialog === 'model'}
-                title="Сменить модель" onClick={() => {
+                title={modelTitle} onClick={() => {
                   setCarryContext(false)
                   setModelDriver('all')
                   setDialog('model')
                 }}>
-                <span class="model-pill__dot" /><span class="model-pill__text">{chat.model ?? chat.actualModel ?? drivers[chat.driver]}
+                <span class="model-pill__dot" /><span class="model-pill__text">{model ?? drivers[chat.driver]}
                   {chat.effort && ` · ${chat.effort}`}</span><Icon name="down" size={14} />
+                {modelQuotas.length > 0 && <span class="model-pill__quotas" aria-hidden="true">
+                  {modelQuotas.map(({ label, remaining }) => <span class="model-pill__quota" key={label}>
+                    <span class="model-pill__quota-fill" style={{ width: `${remaining}%`,
+                      background: `var(--status-${remaining > 40 ? 'ok' : remaining >= 15 ? 'warn' : 'err'})` }} />
+                  </span>)}
+                </span>}
               </button>
               {urgentButton}
               <button class="send-btn" aria-label="Отправить сообщение" title={sendTitle} disabled={sendDisabled}

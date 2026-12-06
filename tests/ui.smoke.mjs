@@ -35,6 +35,7 @@ test('release RSS and responsive real REST/WS UI', { timeout: 150_000 }, async t
   const { directory, clean } = await scratch()
   const config = join(directory, 'smoke.toml')
   const quotaFile = join(directory, 'quotas.json')
+  const accountQuotaFile = join(directory, 'account-quotas.json')
   const note = join(directory, 'notes.md')
   const noteUrl = '/api/files?' + new URLSearchParams({ path: note })
   const delegateLog = join(directory, 'worker.out')
@@ -56,6 +57,9 @@ await appendFile(file, [
 ].map(row => JSON.stringify(row) + '\\n').join(''))
 `)
   await writeFile(quotaFile, JSON.stringify({ fiveHour: 12, weekly: 35 }))
+  await writeFile(accountQuotaFile, JSON.stringify({ accounts: [{ provider: 'google', nick: 'agy-work',
+    quota_cache: { 'gemini-5h': { remaining_pct: 94 }, 'gemini-weekly': { remaining_pct: 4 },
+      '3p-5h': { remaining_pct: 40 }, '3p-weekly': { remaining_pct: 0 } } }] }))
   const codexLog = JSON.stringify(join(directory, 'codex.ndjson'))
   await writeFile(config, `
 [profiles.default]
@@ -65,7 +69,7 @@ env = { FAKE_LINK_PATH = ${JSON.stringify(note)} }
 [profiles.agy-work]
 driver = "agy"
 label = "Рабочий профиль"
-models = { "fixture-agy-pro" = {}, "fixture-agy-fast" = {}, "fixture-agy-lite" = {} }
+models = { "fixture-agy-pro" = {}, "fixture-agy-fast" = {}, "fixture-agy-lite" = {}, "gemini-4-neon-medium" = {}, "claude-sonnet-4-6" = {} }
 
 [profiles.agy-lab]
 driver = "agy"
@@ -81,6 +85,11 @@ env = { FAKE_CODEX_LOG = ${codexLog}, FAKE_CODEX_QUOTAS = "1" }
 [[quotas.sources]]
 profile = "default"
 file = ${JSON.stringify(quotaFile)}
+
+[[quotas.sources]]
+profile = "agy-work"
+format = "accounts-snapshot"
+file = ${JSON.stringify(accountQuotaFile)}
 
 [legacy]
 status_command = ${JSON.stringify([process.execPath, '-e', 'process.stdout.write(require("node:fs").readFileSync(process.argv[1]))', bridgeStatus])}
@@ -245,8 +254,14 @@ bridge_send_command = ${JSON.stringify([process.execPath, bridgeScript, bridgeTr
         assert.equal(await initialArticle.locator('.msg__footer .receipt').count(), 0)
         const toolbar = page.locator('.composer__toolbar')
         await toolbar.getByRole('button', { name: 'Озвучить ответы агента' }).waitFor()
-        const modelPill = toolbar.getByTitle('Сменить модель', { exact: true })
+        const modelPill = toolbar.locator('.model-pill')
         await modelPill.waitFor()
+        await toolbar.getByTitle('Модель · 5ч: 88%, Неделя: 65%', { exact: true }).waitFor()
+        const quotaTracks = modelPill.locator('.model-pill__quotas > .model-pill__quota')
+        assert.deepEqual(await quotaTracks.evaluateAll(tracks => tracks.map(track => [
+          track.offsetHeight, track.offsetTop, track.offsetWidth === track.parentElement.parentElement.clientWidth,
+          track.firstElementChild.style.width, track.firstElementChild.style.background
+        ])), [[2, 0, true, '88%', 'var(--status-ok)'], [2, 3, true, '65%', 'var(--status-ok)']])
         assert.equal(await page.locator('.model-pill').count(), 1)
         assert.equal(await header.locator('.model-pill').count(), 0)
         assert.equal(await toolbar.getByRole('button', { name: 'Настройки композера' }).count(), 0)
@@ -349,6 +364,9 @@ bridge_send_command = ${JSON.stringify([process.execPath, bridgeScript, bridgeTr
         })
         const sidebar = page.getByRole('complementary', { name: 'Список чатов' })
         if (width === 390) await page.getByRole('button', { name: 'Открыть список чатов' }).click()
+        const releaseModel = sidebar.locator('.chat-item').filter({ hasText: 'Проверка релиза' }).locator('.chat-item__model')
+        await releaseModel.waitFor()
+        assert.equal(await releaseModel.textContent(), 'fixture-model')
         const sidebarHeader = sidebar.locator('.sidebar__header')
         const searchField = sidebarHeader.getByRole('searchbox', { name: 'Поиск по чатам' })
         await searchField.waitFor()
@@ -594,6 +612,7 @@ bridge_send_command = ${JSON.stringify([process.execPath, bridgeScript, bridgeTr
           assert.equal(await page.evaluate(() => document.querySelector('.app-shell').scrollWidth <= innerWidth), true)
           await separator.press('Home')
           await page.waitForFunction(() => document.getElementById('chat-sidebar').offsetWidth === 136)
+          assert.equal(await releaseModel.evaluate(element => getComputedStyle(element).display), 'none')
         }
         await page.getByRole('button', { name: 'Заполненность контекста' }).click()
         await page.getByRole('dialog', { name: 'Информация о контексте' }).waitFor()
@@ -960,6 +979,22 @@ bridge_send_command = ${JSON.stringify([process.execPath, bridgeScript, bridgeTr
           await page.getByRole('button', { name: 'Управление чатом', exact: true }).click()
           await menu.getByRole('button', { name: 'Перезапустить процесс чата' }).click()
           await menu.waitFor({ state: 'hidden' })
+
+          await page.getByRole('separator', { name: 'Ширина списка чатов' }).press('End')
+          await notes(unfiled).locator('.chat-item').click()
+          for (const [modelId, shortLabel, fiveHour, weekly, fiveHourColor] of [
+            ['gemini-4-neon-medium', 'gemini-4-neon · med', 94, 4, 'ok'],
+            ['claude-sonnet-4-6', 'sonnet-4-6', 40, 0, 'warn']
+          ]) {
+            await openModel()
+            await model.getByRole('button', { name: new RegExp(`^${modelId}`) }).click()
+            await model.waitFor({ state: 'hidden' })
+            await toolbar.getByTitle(`Модель · 5ч: ${fiveHour}%, Неделя: ${weekly}%`, { exact: true }).waitFor()
+            await notes(unfiled).locator('.chat-item__model').getByText(shortLabel, { exact: true }).waitFor()
+            assert.deepEqual(await quotaTracks.evaluateAll(tracks => tracks.map(({ firstElementChild: fill }) =>
+              [fill.style.width, fill.style.background])),
+            [[`${fiveHour}%`, `var(--status-${fiveHourColor})`], [`${weekly}%`, 'var(--status-err)']])
+          }
         }
         assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth &&
           document.querySelector('.app-shell').scrollWidth <= innerWidth), true)

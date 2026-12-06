@@ -647,6 +647,26 @@ textarea:focus-visible,
   text-overflow: ellipsis;
 }
 
+.chat-item__model {
+  font-size: 10px;
+  color: var(--text-muted);
+  opacity: 0.72;
+  background: var(--bg-subtle);
+  padding: 1px 5px;
+  border-radius: 999px;
+  white-space: nowrap;
+  flex-shrink: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 112px;
+  line-height: 13px;
+}
+
+@container (max-width: 210px) {
+  .chat-item__model { display: none; }
+}
+
 .chat-item__time {
   font-size: 11.5px;
   color: var(--text-muted);
@@ -930,6 +950,8 @@ textarea:focus-visible,
 }
 
 .model-pill {
+  position: relative;
+  overflow: hidden;
   display: inline-flex;
   align-items: center;
   gap: 6px;
@@ -962,6 +984,24 @@ textarea:focus-visible,
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+.model-pill__quotas {
+  position: absolute;
+  inset: auto 0 0;
+  display: grid;
+  gap: 1px;
+  pointer-events: none;
+}
+
+.model-pill__quota {
+  height: 2px;
+  background: rgba(128, 128, 128, 0.16);
+}
+
+.model-pill__quota-fill {
+  display: block;
+  height: 100%;
 }
 
 /* Системные баннеры (пробуждение, обрыв, офлайн) */
