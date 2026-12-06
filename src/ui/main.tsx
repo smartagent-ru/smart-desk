@@ -1132,21 +1132,30 @@ function Workspace({ account, signOut, refreshAccount }: {
               }}><Icon name="menu" /></button>
             {sidebarMenu && <AnchoredPopover anchor={sidebarMenu} title="Меню" className="sidebar-menu-popover"
               close={() => setSidebarMenu(null)}>
-              <div class="sidebar-account__identity"><strong title={account.displayName}>{account.displayName}</strong>
-                <span class="account-role">{roleLabels[account.role]}</span></div>
-              <div class="chat-actions-list">
+              <div class="sidebar-account__card">
+                <span class="sidebar-account__avatar" aria-hidden="true">{(account.displayName || 'U').slice(0, 1).toUpperCase()}</span>
+                <div class="sidebar-account__identity">
+                  <strong title={account.displayName}>{account.displayName}</strong>
+                  <span class="account-role">{roleLabels[account.role]}</span>
+                </div>
+              </div>
+              <div class="chat-actions-list sidebar-menu__list">
                 {canWrite && <button onClick={() => {
                   closeSidebarMenu()
                   setWaveDialog('folders')
                   void refreshFolders().catch(report)
-                }}>Новая папка</button>}
-                {account.isAdmin && <button onClick={() => { closeSidebarMenu(); setUserManager(true) }}>Пользователи</button>}
-                <button onClick={() => { closeSidebarMenu(); setTtsSettings(true) }}>Озвучка (TTS)</button>
+                }}><span class="menu-item__icon"><Icon name="folder" size={16} /></span><span>Новая папка</span></button>}
+                {account.isAdmin && <button onClick={() => { closeSidebarMenu(); setUserManager(true) }}>
+                  <span class="menu-item__icon"><Icon name="users" size={16} /></span><span>Пользователи</span></button>}
+                <button onClick={() => { closeSidebarMenu(); setTtsSettings(true) }}>
+                  <span class="menu-item__icon"><Icon name="volume" size={16} /></span><span>Озвучка (TTS)</span></button>
                 {canWrite && <button onClick={() => {
                   closeSidebarMenu()
                   setWaveDialog('bulk')
                   void api.profiles().then(setProfiles).catch(report)
-                }}>Массовая смена модели</button>}
+                }}><span class="menu-item__icon"><Icon name="layers" size={16} /></span><span>Массовая смена модели</span></button>}
+                <div class="sidebar-menu__divider" role="separator" />
+                <div class="sidebar-menu__section-label">Тема оформления</div>
                 <div class="theme-switch" role="group" aria-label="Тема оформления">
                   {themes.map(([value, label]) => <button key={value} class={`theme-switch__btn${value === theme ? ' is-active' : ''}`}
                     aria-pressed={value === theme} onClick={() => setTheme(value)}>{label}</button>)}
@@ -1157,12 +1166,16 @@ function Workspace({ account, signOut, refreshAccount }: {
                   localStorage.setItem(filterBarHiddenKey, String(next))
                   if (next) setFilter('all')
                   closeSidebarMenu()
-                }}>{filterBarHidden ? 'Показать фильтры чатов' : 'Скрыть фильтры чатов'}</button>
-                <button onClick={() => { void reloadSmartDesk() }}>Перезагрузить Smart Desk (сбросить кэш)</button>
+                }}><span class="menu-item__icon"><Icon name="filter" size={16} /></span><span>{filterBarHidden ? 'Показать фильтры чатов' : 'Скрыть фильтры чатов'}</span></button>
+                <button onClick={() => { void reloadSmartDesk() }}>
+                  <span class="menu-item__icon"><Icon name="refresh" size={16} /></span><span>Перезагрузить Smart Desk (сбросить кэш)</span></button>
+                <div class="sidebar-menu__divider" role="separator" />
                 <button disabled={leaving} onClick={() => { void leaveAccount() }}>
-                  {account.viaProxy ? 'Войти' : 'Выйти'}</button>
-                <button disabled={leaving} onClick={() => { void leaveAccount() }}>Сменить аккаунт</button>
-                <button class="mobile-only" onClick={() => { setSidebarMenu(null); closeDrawer() }}>Закрыть чаты</button>
+                  <span class="menu-item__icon"><Icon name="swap" size={16} /></span><span>Сменить аккаунт</span></button>
+                <button class={!account.viaProxy ? 'menu-item--danger' : undefined} disabled={leaving} onClick={() => { void leaveAccount() }}>
+                  <span class="menu-item__icon"><Icon name="logout" size={16} /></span><span>{account.viaProxy ? 'Войти' : 'Выйти'}</span></button>
+                <button class="mobile-only" onClick={() => { setSidebarMenu(null); closeDrawer() }}>
+                  <span class="menu-item__icon"><Icon name="close" size={16} /></span><span>Закрыть чаты</span></button>
               </div>
             </AnchoredPopover>}
           </div>

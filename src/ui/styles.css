@@ -406,7 +406,99 @@ textarea:focus-visible,
 
 .sidebar__header-actions { display: flex; align-items: center; flex-shrink: 0; }
 .sidebar__header-actions .icon-btn { width: 28px; min-width: 28px; height: 28px; min-height: 28px; }
-.sidebar-menu-popover.anchored-popover { width: min(250px, calc(100vw - 24px)); }
+.sidebar-menu-popover.anchored-popover {
+  width: min(276px, calc(100vw - 24px));
+  padding: var(--sp-2);
+}
+.sidebar-account__card {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  padding: 8px 10px;
+  margin-bottom: var(--sp-2);
+  border-radius: var(--r-md);
+  background: var(--bg-subtle);
+  border: 1px solid var(--border);
+}
+.sidebar-account__avatar {
+  width: 32px;
+  height: 32px;
+  border-radius: var(--r-pill);
+  background: var(--accent);
+  color: var(--accent-on);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 13px;
+  font-weight: 700;
+  flex-shrink: 0;
+}
+.sidebar-account__card .sidebar-account__identity {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  gap: 1px;
+  padding: 0;
+  border: none;
+  margin: 0;
+}
+.sidebar-account__card .sidebar-account__identity strong {
+  font-size: 13px;
+  line-height: 1.2;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.sidebar-account__card .account-role {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+.sidebar-menu__list > button {
+  min-height: 36px;
+  padding: 6px 9px;
+  border-radius: var(--r-md);
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--text-primary);
+  text-align: left;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+.sidebar-menu__list > button:hover {
+  background: var(--bg-subtle);
+}
+.sidebar-menu__list > button:hover .menu-item__icon {
+  color: var(--accent);
+}
+.menu-item__icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  color: var(--text-muted);
+  flex-shrink: 0;
+  transition: color 0.12s ease;
+}
+.sidebar-menu__list > button.menu-item--danger:hover,
+.sidebar-menu__list > button.menu-item--danger:hover .menu-item__icon {
+  color: var(--status-err);
+  background: var(--status-err-bg);
+}
+.sidebar-menu__divider {
+  height: 1px;
+  background: var(--border);
+  margin: 4px 2px;
+}
+.sidebar-menu__section-label {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-muted);
+  padding: 2px 8px 3px;
+  letter-spacing: 0.02em;
+}
+.sidebar-menu__list .theme-switch {
+  margin: 0 2px 4px;
+}
 
 .brand {
   display: flex;
