@@ -396,16 +396,16 @@ textarea:focus-visible,
 }
 
 .sidebar__header {
-  padding: var(--sp-2) var(--sp-3);
+  padding: 4px var(--sp-2);
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: var(--sp-2);
+  gap: var(--sp-1);
   flex-shrink: 0;
 }
 
 .sidebar__header-actions { display: flex; align-items: center; flex-shrink: 0; }
-.sidebar__header-actions .icon-btn { width: 36px; min-width: 36px; }
+.sidebar__header-actions .icon-btn { width: 28px; min-width: 28px; height: 28px; min-height: 28px; }
 .sidebar-menu-popover.anchored-popover { width: min(250px, calc(100vw - 24px)); }
 
 .brand {
@@ -435,10 +435,10 @@ textarea:focus-visible,
 }
 
 .sidebar__controls {
-  padding: 0 var(--sp-3) var(--sp-3);
+  padding: 0 var(--sp-2) 5px;
   display: flex;
   flex-direction: column;
-  gap: var(--sp-2);
+  gap: var(--sp-1);
   flex-shrink: 0;
   border-bottom: 1px solid var(--border);
 }
@@ -453,19 +453,19 @@ textarea:focus-visible,
 
 .search-field__icon {
   position: absolute;
-  left: 11px;
+  left: 8px;
   color: var(--text-muted);
   pointer-events: none;
 }
 
 .search-field input {
   width: 100%;
-  height: 38px;
-  padding: 0 var(--sp-3) 0 34px;
+  height: 28px;
+  padding: 0 var(--sp-2) 0 28px;
   border-radius: var(--r-md);
   border: 1px solid var(--border);
   background: var(--bg-surface);
-  font-size: 13px;
+  font-size: 12px;
   color: var(--text-primary);
   transition: border-color 0.15s ease;
 }
@@ -1573,7 +1573,7 @@ textarea:focus-visible,
 .live-progress {
   position: relative;
   overflow: hidden;
-  padding: 2px 12px 5px;
+  padding: 1px 10px 4px;
   border-radius: var(--r-lg) var(--r-lg) 0 0;
   border: 1px solid var(--border);
   border-bottom: none;
@@ -1581,7 +1581,7 @@ textarea:focus-visible,
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: var(--sp-3);
+  gap: var(--sp-2);
   width: 100%;
   max-width: none;
   align-self: center;
@@ -1640,7 +1640,8 @@ textarea:focus-visible,
 }
 
 .live-progress__action {
-  font-size: 12.5px;
+  font-size: 11.5px;
+  line-height: 1.25;
   font-weight: 500;
   color: var(--text-primary);
   white-space: nowrap;
@@ -1650,7 +1651,7 @@ textarea:focus-visible,
 }
 
 .live-progress__meta {
-  font-size: 12px;
+  font-size: 11px;
   color: var(--text-muted);
   display: inline-flex;
   align-items: center;
@@ -1662,14 +1663,14 @@ textarea:focus-visible,
 .stop-btn {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
-  min-height: 30px;
+  gap: 4px;
+  min-height: 20px;
   justify-content: center;
-  padding: 6px 11px;
-  border-radius: var(--r-md);
+  padding: 2px 8px;
+  border-radius: var(--r-sm);
   background: var(--status-err-bg);
   color: var(--status-err);
-  font-size: 12px;
+  font-size: 11px;
   font-weight: 600;
   flex-shrink: 0;
   transition: opacity 0.15s ease;
@@ -2811,9 +2812,9 @@ textarea:focus-visible,
 }
 @media (max-width: 719px), (pointer: coarse) {
   .chat-row__handle { display: none !important; }
-  .sidebar__header-actions .icon-btn { width: 44px; height: 44px; min-width: 44px; }
-  .sidebar__header .search-field input { height: 44px; }
-  .live-progress .stop-btn { min-height: 44px; }
+  .sidebar__header-actions .icon-btn { width: 30px; height: 30px; min-width: 30px; min-height: 30px; }
+  .sidebar__header .search-field input { height: 30px; }
+  .live-progress .stop-btn { min-height: 22px; padding: 2px 8px; }
   .agent-steps summary { padding-block: 12px; }
 }
 @media (max-width: 719px) {
