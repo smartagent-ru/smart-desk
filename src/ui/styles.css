@@ -1691,34 +1691,39 @@ textarea:focus-visible,
 
 .live-progress__track {
   position: absolute;
-  inset: auto 0 0;
-  height: 3px;
-  background: var(--status-ok-bg);
+  inset: 0;
+  height: 100%;
+  background: transparent;
+  pointer-events: none;
+  z-index: 0;
 }
 
 .live-progress__bar {
   height: 100%;
   overflow: hidden;
-  border-radius: var(--r-pill);
-  background: var(--ok);
+  border-radius: 0;
+  background: color-mix(in srgb, var(--text-primary) 10%, transparent);
+  border-bottom: 2px solid color-mix(in srgb, var(--ok) 70%, transparent);
   transition: width 0.45s ease-out;
 }
 
 .live-progress__bar::after {
   content: "";
   display: block;
-  width: 40%;
+  width: 35%;
   height: 100%;
-  background: linear-gradient(90deg, transparent, rgb(255 255 255 / 55%), transparent);
-  animation: progress-shimmer 1.8s linear infinite;
+  background: linear-gradient(90deg, transparent, color-mix(in srgb, var(--text-primary) 8%, transparent), transparent);
+  animation: progress-shimmer 2.4s linear infinite;
 }
 
 @keyframes progress-shimmer {
   from { transform: translateX(-100%); }
-  to { transform: translateX(250%); }
+  to { transform: translateX(300%); }
 }
 
 .live-progress__main {
+  position: relative;
+  z-index: 1;
   display: flex;
   align-items: center;
   gap: var(--sp-2);
@@ -1752,6 +1757,8 @@ textarea:focus-visible,
 }
 
 .live-progress__meta {
+  position: relative;
+  z-index: 1;
   font-size: 11px;
   color: var(--text-muted);
   display: inline-flex;
@@ -1762,6 +1769,8 @@ textarea:focus-visible,
 }
 
 .stop-btn {
+  position: relative;
+  z-index: 1;
   display: inline-flex;
   align-items: center;
   gap: 4px;

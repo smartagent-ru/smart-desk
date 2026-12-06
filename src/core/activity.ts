@@ -44,8 +44,11 @@ export function formatToolActivity(name: string, input?: ToolInput, full = false
 export function estimateProgress({ elapsedMs, stepCount = 0, action }: {
   elapsedMs: number; stepCount?: number; action: string
 }): number {
-  const elapsed = 1 - Math.exp(-Math.max(0, elapsedMs) / 45_000)
-  const estimate = 6 + 59 * elapsed + Math.min(24, Math.max(0, stepCount) * 4)
+  const safeElapsed = Math.max(0, elapsedMs)
+  const safeSteps = Math.max(0, stepCount)
+  const elapsed = 1 - Math.exp(-safeElapsed / 55_000)
+  const steps = 1 - Math.exp(-safeSteps / 8)
+  const estimate = 6 + 52 * elapsed + 31 * steps
   const answer = action.startsWith('Пишет ответ') ? 82 + 14 * elapsed : 6
   return Math.min(96, Math.round(Math.max(estimate, answer)))
 }

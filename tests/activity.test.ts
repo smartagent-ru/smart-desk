@@ -37,7 +37,8 @@ test('progress estimate grows with time and steps and stays within the running r
   assert.equal(at(0, 0, 'Пишет ответ…'), 82)
   assert.ok(at(45_000) > at(1_000))
   assert.ok(at(1_000, 3) > at(1_000, 2))
-  assert.equal(at(45_000, 6), at(45_000, 20))
+  assert.ok(at(45_000, 20) > at(45_000, 6))
+  assert.ok(at(45_000, 20) <= 96)
   assert.ok(at(45_000, 3, 'Пишет ответ…') > at(1_000, 3, 'Пишет ответ…'))
   assert.equal(at(600_000, 20, 'Пишет ответ…'), 96)
 
