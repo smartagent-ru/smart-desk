@@ -1225,7 +1225,7 @@ textarea:focus-visible,
 }
 
 .msg__body.is-collapsed {
-  max-height: 520px;
+  max-height: 720px;
   overflow: hidden;
   mask-image: linear-gradient(to bottom, #000 calc(100% - 32px), transparent);
 }

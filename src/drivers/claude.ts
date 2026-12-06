@@ -108,6 +108,11 @@ class ClaudeSession implements DriverSession {
       this.output.emit({ type: 'ready', nativeId: this.nativeId, model: frame.model })
     }
     if (!turn.initialized || (frame.session_id && frame.session_id !== this.nativeId)) return
+    if (frame.type === 'system' && frame.subtype === 'status' && frame.status === 'compacting') {
+      this.step(turn, 'compact:start', 'thinking', 'Сжимаем контекст…')
+    } else if (frame.type === 'system' && frame.subtype === 'compact_boundary') {
+      this.step(turn, 'compact:done', 'thinking', 'Контекст сжат')
+    }
     if (frame.type === 'stream_event') {
       const event = frame.event
       if (event?.type === 'message_start') {

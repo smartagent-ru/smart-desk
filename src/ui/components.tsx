@@ -142,6 +142,9 @@ function LinkedText({ value, copy, rich = false, path = false }: {
     rich ? markdown.parse(value, { async: false }) : plainText(value) }} />
 }
 
+const collapseMinChars = 3500
+const collapseMinHeight = 1100
+
 function MessageBody({ entry, copy, expanded, toggleExpanded }: {
   entry: HistoryMessage; copy: (text: string) => void; expanded: boolean; toggleExpanded: () => void
 }) {
@@ -149,12 +152,12 @@ function MessageBody({ entry, copy, expanded, toggleExpanded }: {
   const [long, setLong] = useState(false)
   useLayoutEffect(() => {
     const element = content.current!
-    const measure = () => setLong(element.getBoundingClientRect().height > 760)
+    const measure = () => setLong(entry.text.length > collapseMinChars && element.getBoundingClientRect().height > collapseMinHeight)
     measure()
     const observer = new ResizeObserver(measure)
     observer.observe(element)
     return () => observer.disconnect()
-  }, [])
+  }, [entry.text])
   const collapsed = long && !expanded
   const bodyId = `msg-body-${entry.id}`
   return <>

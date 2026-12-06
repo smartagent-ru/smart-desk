@@ -196,7 +196,7 @@ bridge_send_command = ${JSON.stringify([process.execPath, bridgeScript, bridgeTr
     const { messages } = await proxyFetch(address + `/api/chats/${first.id}/messages`).then(response => response.json())
     return messages.some(message => message.role === 'assistant')
   })
-  const longText = 'Строка для прокрутки.\n'.repeat(40).trimEnd()
+  const longText = 'Строка для прокрутки.\n'.repeat(180).trimEnd()
   await post(`/api/chats/${first.id}/messages`, { text: longText, clientMessageId: 'smoke-scroll' })
   const linkedUser = await post(`/api/chats/${first.id}/messages`, { text: `Проверка ссылок ${note} https://example.test/notes`,
     clientMessageId: 'linked-user' })
@@ -493,8 +493,8 @@ bridge_send_command = ${JSON.stringify([process.execPath, bridgeScript, bridgeTr
         const assertCollapsed = async () => {
           await expand.waitFor()
           assert.equal(await expand.getAttribute('aria-expanded'), 'false')
-          assert.ok(await body.evaluate(element => element.clientHeight === 520 &&
-            element.scrollHeight > 760 && getComputedStyle(element).maskImage.startsWith('linear-gradient')))
+          assert.ok(await body.evaluate(element => element.clientHeight === 720 &&
+            element.scrollHeight > 1100 && getComputedStyle(element).maskImage.startsWith('linear-gradient')))
         }
         await assertCollapsed()
         assert.ok((await expand.boundingBox()).height >= 44)
@@ -502,7 +502,7 @@ bridge_send_command = ${JSON.stringify([process.execPath, bridgeScript, bridgeTr
         await expand.click()
         await collapse.waitFor()
         assert.equal(await collapse.getAttribute('aria-expanded'), 'true')
-        assert.ok(await body.evaluate(element => element.clientHeight > 760 && element.clientHeight === element.scrollHeight))
+        assert.ok(await body.evaluate(element => element.clientHeight > 1100 && element.clientHeight === element.scrollHeight))
         assert.equal(await body.locator('p').textContent(), longText)
         const composer = page.getByRole('textbox', { name: 'Текст сообщения' })
         await composer.fill('Проверка перерисовки')
@@ -1187,7 +1187,8 @@ bridge_send_command = ${JSON.stringify([process.execPath, bridgeScript, bridgeTr
       await publish({ ...tool, queuedItems, queuePaused: true })
       await queue.getByText('Очередь (2) · На паузе').waitFor()
       assert.deepEqual(await queue.getByRole('listitem').allTextContents(), queuedItems.map(item => item.text))
-      assert.equal(await queue.getByRole('button').count(), 0)
+      assert.equal(await queue.getByRole('button').count(), 1)
+      assert.equal(await queue.getByRole('button', { name: /Очередь \(2\)/ }).getAttribute('aria-expanded'), 'true')
       for (const [width, height] of [[390, 844], [800, 860], [1440, 900]]) {
         await page.setViewportSize({ width, height })
         assert.ok(await queue.evaluate(element => element.scrollWidth <= element.clientWidth))

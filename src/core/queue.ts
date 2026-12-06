@@ -535,7 +535,9 @@ export class Queue {
         await this.dispatchBridge(row)
         continue
       }
-      const progress = { ticket: row.ticket, startedAt: row.started_at!, action: 'Думает…',
+      const inputMessage = messageById(this.db, row.message_id)
+      const isCompact = inputMessage?.text.trim() === '/compact'
+      const progress = { ticket: row.ticket, startedAt: row.started_at!, action: isCompact ? 'Сжимаем контекст…' : 'Думает…',
         stepCount: 0, activeToolCount: 0 }
       const segment = this.segment(chatId)
       this.db.prepare('UPDATE messages SET segment_id=? WHERE id=?').run(segment.id, row.message_id)
@@ -575,7 +577,8 @@ export class Queue {
         const status = item.status === 'delivered' ? 'delivered' : 'uncertain'
         this.db.prepare('UPDATE queue_items SET status=?,outcome=?,finished_at=?,retry_safe=? WHERE ticket=?')
           .run(status, end.outcome, Date.now(), Number(end.safeToRetry), row.ticket)
-        if (end.text || active.steps.size) this.saveAnswer(chatId, segment.id, end.text, [...active.steps.values()])
+        const answerText = end.text || (isCompact && end.outcome === 'completed' ? '✓ Контекст сжат' : '')
+        if (answerText || active.steps.size) this.saveAnswer(chatId, segment.id, answerText, [...active.steps.values()])
         this.publish(this.get(row.ticket))
         this.hub.append(chatId, 'progress', null)
       })
