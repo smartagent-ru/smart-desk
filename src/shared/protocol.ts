@@ -82,6 +82,7 @@ export type ChatSummary = {
   activeGoal: boolean; unread: boolean; pinned: boolean; sleeping: boolean; processState: ProcessState; driver: string; approvals: Approval[]
   seenSeq?: number
   folder: string | null; sortOrder: number; pinned_at: number | null; archived: boolean; unread_count: number; question_count: number;
+  lastTurnIssue?: 'interrupted' | 'failed' | 'uncertain' | null
   owner: boolean; canManage: boolean;
   canPauseGoal: boolean; images: boolean
 }

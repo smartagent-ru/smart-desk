@@ -151,6 +151,23 @@ export function storeDraft(db: Db, user: string, chatId: string, draft: Draft) {
   return stored
 }
 
+export function lastTurnIssue(db: Db, chatId: string): 'interrupted' | 'failed' | 'uncertain' | null {
+  const row = db.prepare(`SELECT q.status, q.outcome, m.row_id AS msg_seq
+    FROM queue_items q JOIN messages m ON m.id=q.message_id
+    WHERE q.chat_id=? AND q.status!='cancelled'
+    ORDER BY q.rowid DESC LIMIT 1`).get(chatId) as { status: string; outcome: string; msg_seq: number } | undefined
+  if (!row) return null
+  if (row.status === 'queued' || row.status === 'dispatching' || row.outcome === 'completed' || row.outcome === 'pending') return null
+  const answered = db.prepare(`SELECT 1 FROM messages
+    WHERE chat_id=? AND bridge_staging<>${bridgeStage.hidden} AND role='assistant' AND trim(text)!='' AND row_id>? LIMIT 1`)
+    .get(chatId, row.msg_seq)
+  if (answered) return null
+  if (row.status === 'uncertain') return 'uncertain'
+  if (row.outcome === 'failed') return 'failed'
+  if (row.outcome === 'interrupted') return 'interrupted'
+  return null
+}
+
 export function messageCounts(db: Db, chatId: string, lastReadSeq: number) {
   return db.prepare(`SELECT
     (SELECT count(*) FROM messages m WHERE ${humanUnreadCondition}) AS unread_count,

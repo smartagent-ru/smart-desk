@@ -8,7 +8,7 @@ import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } 
 import { fileURLToPath } from 'node:url'
 import { bridgeStage, databaseName, openDb, transaction } from '../storage/db.js'
 import { Attachments, maxAttachmentBytes } from '../storage/attachments.js'
-import { canAccessChat, chatById, createChat, firstMessageAfter, history, messageById, messageCounts, jumpMessage, quoteFor, readDraft, seenSequence, storeDraft, type Chat } from '../storage/history.js'
+import { canAccessChat, chatById, createChat, firstMessageAfter, history, lastTurnIssue, messageById, messageCounts, jumpMessage, quoteFor, readDraft, seenSequence, storeDraft, type Chat } from '../storage/history.js'
 import { createDrivers, modelCapabilities } from '../drivers/registry.js'
 import type { Driver } from '../drivers/types.js'
 import { HttpError } from '../core/errors.js'
@@ -336,6 +336,7 @@ export async function createServer(config: Config, driver?: Driver) {
         ...(bridgeEnabled && external?.queuePaused !== undefined && { queuePaused: external.queuePaused }),
         ...((delegates > 0 || external?.delegates !== undefined) && { delegates }), ...(delegateItems && { delegateItems }) },
       routerLocked: Boolean(chat.router_locked), pinned_at: chat.pinned_at, seenSeq, unread: counts.unread_count > 0, ...counts,
+      lastTurnIssue: lastTurnIssue(db, chat.id),
       sleeping: processState === 'asleep', processState, driver: profile?.driver ?? 'agy', approvals: queue.approvals(chat.id),
       canPauseGoal: chatCapabilities(chat)?.goalPause ?? !chatCapabilities(chat)?.nativeGoal,
       images: chatCapabilities(chat)?.images ?? false }
@@ -939,10 +940,13 @@ export async function createServer(config: Config, driver?: Driver) {
 
 async function main() {
   const config = loadConfig()
-  const { app } = await createServer(config)
+  const { app, queue } = await createServer(config)
   await app.listen({ host: config.host, port: config.port })
   console.log(`Cockpit Lite listening at ${app.listeningOrigin}`)
-  const close = () => { void app.close().catch(() => { process.exitCode = 1 }) }
+  const close = () => {
+    queue.prepareRestartRecovery()
+    void app.close().catch(() => { process.exitCode = 1 })
+  }
   process.once('SIGINT', close)
   process.once('SIGTERM', close)
 }

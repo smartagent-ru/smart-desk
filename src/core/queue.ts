@@ -31,6 +31,7 @@ type ChatWorker = { running?: Promise<void>; session?: DriverSession; active?: A
 export class Queue {
   private readonly workers = new Map<string, ChatWorker>()
   private stopping = false
+  private restartRecovery = false
   private readonly shutdown = new AbortController()
   private readonly freshProcesses = new Set<string>()
   private readonly accounts = new Map<string, Account | null>()
@@ -52,6 +53,10 @@ export class Queue {
     const bridgeAvailable = nativeId !== undefined
     const bridgeEnabled = bridgeAvailable && chat.bridge_enabled !== 0
     return { bridgeAvailable, bridgeEnabled, bridgeNativeId: nativeId }
+  }
+
+  prepareRestartRecovery() {
+    this.restartRecovery = true
   }
 
   private get(ticket: string) {
@@ -574,11 +579,33 @@ export class Queue {
       transaction(this.db, () => {
         if (trailingDelta) this.hub.append(chatId, 'delta', { ticket: row.ticket, text: trailingDelta })
         const item = this.get(row.ticket)
+        if (this.restartRecovery && end.outcome === 'interrupted' && item.status !== 'delivered') {
+          this.db.prepare("UPDATE queue_items SET status='queued',outcome='pending',started_at=NULL,finished_at=NULL,retry_safe=1 WHERE ticket=?")
+            .run(row.ticket)
+          this.publish(this.get(row.ticket))
+          this.hub.append(chatId, 'progress', null)
+          return
+        }
         const status = item.status === 'delivered' ? 'delivered' : 'uncertain'
         this.db.prepare('UPDATE queue_items SET status=?,outcome=?,finished_at=?,retry_safe=? WHERE ticket=?')
           .run(status, end.outcome, Date.now(), Number(end.safeToRetry), row.ticket)
         const answerText = end.text || (isCompact && end.outcome === 'completed' ? '✓ Контекст сжат' : '')
         if (answerText || active.steps.size) this.saveAnswer(chatId, segment.id, answerText, [...active.steps.values()])
+        if (this.restartRecovery && status === 'delivered' && end.outcome === 'interrupted' && !end.text.trim()) {
+          const resumeClientId = `restart-resume:${row.ticket}`
+          const already = this.db.prepare('SELECT 1 FROM queue_items WHERE chat_id=? AND client_id=?').get(chatId, resumeClientId)
+          if (!already) {
+            const resumeText = 'Сервер перезапустился во время ответа. Проверь, что успел сделать по последнему запросу, и заверши ответ.'
+            const resumeMsgId = randomUUID()
+            const resumeTicket = randomUUID()
+            const now = Date.now()
+            this.db.prepare(`INSERT INTO messages(id,chat_id,author,role,text,created_at,sender_kind,sender_label)
+              VALUES (?,?,?,'user',?,?,'script','Восстановление после рестарта')`).run(resumeMsgId, chatId, row.author, resumeText, now)
+            this.db.prepare(`INSERT INTO queue_items(ticket,chat_id,author,client_id,message_id,input_hash,status,outcome,urgent)
+              VALUES (?,?,?,?,?,?,'queued','pending',1)`).run(resumeTicket, chatId, row.author, resumeClientId, resumeMsgId,
+              createHash('sha256').update(resumeClientId).digest('hex'))
+          }
+        }
         this.publish(this.get(row.ticket))
         this.hub.append(chatId, 'progress', null)
       })

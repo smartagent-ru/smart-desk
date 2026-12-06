@@ -265,3 +265,24 @@ test('legacy /sessions/:id links redirect authorized users to /?chat=<id> via al
   assert.equal(root.statusCode, 302)
   assert.equal(root.headers.location, '/')
 })
+
+test('lastTurnIssue flags interrupted, failed and uncertain turns and clears after a completed reply', async t => {
+  const { db, get } = await setup(t)
+  const { id } = createChat(db, { owner: 'operator', title: 'Issue badge fixture', profileId: 'default' })
+  const summary = async () => (await get('/api/chats', proxy)).json<ChatSummary[]>().find(chat => chat.id === id)!
+  assert.equal((await summary()).lastTurnIssue, null)
+
+  db.prepare("INSERT INTO messages(id,chat_id,role,text,created_at) VALUES (?,?,'user','First',1)").run('m1', id)
+  db.prepare(`INSERT INTO queue_items(ticket,chat_id,author,client_id,message_id,input_hash,status,outcome,started_at,finished_at)
+    VALUES (?,?,'operator','c1','m1','h1','delivered','interrupted',1,2)`).run('t1', id)
+  assert.equal((await summary()).lastTurnIssue, 'interrupted')
+
+  db.prepare("UPDATE queue_items SET status='uncertain', outcome='failed' WHERE ticket='t1'").run()
+  assert.equal((await summary()).lastTurnIssue, 'uncertain')
+
+  db.prepare("UPDATE queue_items SET status='delivered', outcome='failed' WHERE ticket='t1'").run()
+  assert.equal((await summary()).lastTurnIssue, 'failed')
+
+  db.prepare("INSERT INTO messages(id,chat_id,role,text,created_at) VALUES (?,?,'assistant','Done',3)").run('m2', id)
+  assert.equal((await summary()).lastTurnIssue, null)
+})

@@ -2619,7 +2619,7 @@ textarea:focus-visible,
 .wave-actions { flex-wrap: wrap; }
 .wave-list-row { justify-content: space-between; min-width: 0; }
 .wave-list-row > span { min-width: 0; overflow-wrap: anywhere; }
-.unread-badge, .question-badge {
+.unread-badge, .question-badge, .issue-badge {
   display: inline-flex;
   align-items: center;
   padding: 0 4px;
@@ -2630,6 +2630,7 @@ textarea:focus-visible,
 }
 .unread-badge { background: var(--accent); color: var(--accent-on); }
 .question-badge { background: var(--status-warn-bg); color: var(--status-warn); }
+.issue-badge { background: var(--status-err-bg); color: var(--status-err); }
 .question-toggle[aria-pressed="true"] { background: var(--accent-soft); color: var(--accent); }
 
 .main-area { container-type: inline-size; }

@@ -1220,6 +1220,9 @@ function Workspace({ account, signOut, refreshAccount }: {
                         <DelegateBadge count={count} />
                         {entry.unread_count > 0 && <span class="unread-badge" aria-label={`Непрочитанных: ${entry.unread_count}`}>{entry.unread_count}</span>}
                         {entry.question_count > 0 && <span class="question-badge" aria-label={`Нужен ваш ответ: ${entry.question_count}`}>❓ {entry.question_count}</span>}
+                        {!active && entry.lastTurnIssue && <span class="issue-badge"
+                          title={entry.lastTurnIssue === 'uncertain' ? 'Спорная доставка — проверьте чат' : entry.lastTurnIssue === 'failed' ? 'Ошибка последнего хода' : 'Последний ход прерван'}
+                          aria-label={entry.lastTurnIssue === 'uncertain' ? 'Спорная доставка' : entry.lastTurnIssue === 'failed' ? 'Ошибка хода' : 'Ход прерван'}>⚠</span>}
                         <span class="chat-item__title" title={entry.title}>{entry.title}</span>
                       </span>
                       <span class="chat-item__bottom">
