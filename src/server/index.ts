@@ -903,6 +903,13 @@ export async function createServer(config: Config, driver?: Driver) {
     const asset = await staticFile('index.html')
     return reply.type(asset.mime).header('Cache-Control', 'no-cache').send(asset.stream)
   })
+  app.get('/sessions', async (_req, reply) => reply.header('Cache-Control', 'private, no-store').redirect('/', 302))
+  app.get('/sessions/:id', async (request, reply) => {
+    const resolved = resolveAuth(request)
+    const chat = resolved ? resolveSession(db, (request.params as { id: string }).id) : undefined
+    const target = chat && resolved && canRead(resolved.account, chat) ? `/?chat=${encodeURIComponent(chat.id)}` : '/'
+    return reply.header('Cache-Control', 'private, no-store').redirect(target, 302)
+  })
   for (const file of ['manifest.webmanifest', 'sw.js', 'icon-192.png', 'icon-512.png', 'apple-touch-icon.png']) {
     app.get('/' + file, async (_req, reply) => {
       const asset = await staticFile(file)

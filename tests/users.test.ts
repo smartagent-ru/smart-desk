@@ -247,3 +247,21 @@ test('unread_count ignores script/chat background turns and empty tool turns, ke
   const around = (await get(`${path}/messages?afterSeq=${seenSeq}&limit=10`, proxy)).json<HistoryPage>()
   assert.equal(around.anchorId, 'human-a')
 })
+
+test('legacy /sessions/:id links redirect authorized users to /?chat=<id> via aliases', async t => {
+  const { app, db } = await setup(t)
+  const { id } = createChat(db, { owner: 'operator', title: 'Legacy redirect fixture', profileId: 'default' })
+  db.prepare('INSERT INTO chat_aliases(alias, chat_id) VALUES (?, ?)').run('legacy-uuid-1234', id)
+
+  const ok = await app.inject({ method: 'GET', url: '/sessions/legacy-uuid-1234?cwd=%2Froot&name=test', headers: proxy })
+  assert.equal(ok.statusCode, 302)
+  assert.equal(ok.headers.location, `/?chat=${encodeURIComponent(id)}`)
+
+  const unauth = await app.inject({ method: 'GET', url: '/sessions/legacy-uuid-1234' })
+  assert.equal(unauth.statusCode, 302)
+  assert.equal(unauth.headers.location, '/')
+
+  const root = await app.inject({ method: 'GET', url: '/sessions', headers: proxy })
+  assert.equal(root.statusCode, 302)
+  assert.equal(root.headers.location, '/')
+})
