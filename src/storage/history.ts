@@ -29,10 +29,11 @@ export function receipt(row: QueueRow): Receipt {
 export function chatById(db: Db, id: string) {
   return db.prepare('SELECT * FROM chats WHERE id=?').get(id) as Chat | undefined
 }
-export function createChat(db: Db, chat: { id?: string; title: string; owner: string; profileId: string }) {
+export function createChat(db: Db, chat: { id?: string; title: string; owner: string; profileId: string; cwd?: string | null }) {
   const id = chat.id ?? randomUUID()
   const at = Date.now()
-  db.prepare('INSERT INTO chats(id,title,owner,profile_id,created_at,updated_at) VALUES (?,?,?,?,?,?)').run(id, chat.title, chat.owner, chat.profileId, at, at)
+  db.prepare('INSERT INTO chats(id,title,owner,profile_id,cwd,created_at,updated_at) VALUES (?,?,?,?,?,?,?)')
+    .run(id, chat.title, chat.owner, chat.profileId, chat.cwd ?? null, at, at)
   return chatById(db, id)!
 }
 export function updateChatFromHistory(db: Db, chatId: string) {

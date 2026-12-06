@@ -454,9 +454,18 @@ export async function createServer(config: Config, driver?: Driver) {
     const data = body(request)
     const title = string(data.title, 160).trim()
     const profileId = string(data.profileId ?? 'default', 100)
+    const rawCwd = data.cwd === undefined || data.cwd === null ? '' : string(data.cwd, 500).trim()
+    let cwd: string | null = null
+    if (rawCwd) {
+      try {
+        const canonical = await realpath(rawCwd)
+        if (!(await stat(canonical)).isDirectory()) throw new Error('not dir')
+        cwd = canonical
+      } catch { throw new HttpError(400, 'Invalid working directory') }
+    }
     if (!profilesFor(auth(request).account).some(profile => profile.id === profileId)) throw new HttpError(404, 'Profile not found')
     const chat = transaction(db, () => {
-      const chat = createChat(db, { owner: user, title, profileId })
+      const chat = createChat(db, { owner: user, title, profileId, cwd })
       hub.append(chat.id, 'chat', {})
       return chat
     })
