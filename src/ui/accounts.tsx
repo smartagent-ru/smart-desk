@@ -29,7 +29,7 @@ export function Login({ signedIn, back }: { signedIn: (user: UserProfile) => voi
       void api.login(String(fields.get('username')), String(fields.get('password'))).then(signedIn)
         .catch(error => setError(errorText(error))).finally(() => setBusy(false))
     }}>
-      <div class="brand"><span class="brand__mark"><Icon name="panel" /></span><span class="brand__name">Cockpit Lite</span></div>
+      <div class="brand"><span class="brand__mark"><Icon name="panel" /></span><span class="brand__name">Smart Desk</span></div>
       <h1>Вход в аккаунт</h1>
       <label class="wave-field">Логин<input name="username" autocomplete="username" required maxLength={128} /></label>
       <label class="wave-field">Пароль<input name="password" type="password" autocomplete="current-password" required maxLength={1024} /></label>

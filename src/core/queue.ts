@@ -682,8 +682,9 @@ export class Queue {
         this.hub.notify()
       }, 45)
     } else if (event.type === 'toolStep') {
-      if (event.step && (active.steps.size < 100 || active.steps.has(event.step.id))) {
-        active.steps.set(event.step.id, { kind: event.step.kind, label: event.action.slice(0, 160) })
+      if (event.step) {
+        const { id, kind, label } = event.step
+        active.steps.set(id, { kind, label: label ?? active.steps.get(id)?.label ?? event.action })
       }
       Object.assign(active.progress, { action: event.action, stepCount: event.stepCount, activeToolCount: event.activeToolCount })
       this.hub.append(chatId, 'progress', active.progress)

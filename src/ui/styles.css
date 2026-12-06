@@ -1,5 +1,5 @@
 /* ==========================================================================
-   Cockpit Lite — Дизайн-система и адаптивная вёрстка прототипа
+   Smart Desk — Дизайн-система и адаптивная вёрстка
    ========================================================================== */
 
 :root {
@@ -283,7 +283,7 @@ textarea:focus-visible,
 }
 
 .app-shell {
-  --sidebar-visible-w: var(--sidebar-resized-w, var(--sidebar-w));
+  --sidebar-visible-w: clamp(136px, var(--sidebar-resized-w, var(--sidebar-w)), 480px);
   position: relative;
   display: flex;
   width: 100%;
@@ -383,6 +383,7 @@ textarea:focus-visible,
    ========================================================================== */
 
 .sidebar {
+  container-type: inline-size;
   flex: 0 0 var(--sidebar-visible-w);
   width: var(--sidebar-visible-w);
   min-width: 0;
@@ -530,10 +531,12 @@ textarea:focus-visible,
   width: 100%;
   min-height: 32px;
   padding: 0 var(--sp-2);
+  border-bottom: 1px solid var(--border-strong);
   border-radius: var(--r-sm);
-  color: var(--text-secondary);
+  background: var(--accent-soft);
+  color: var(--accent);
   font-size: 12px;
-  font-weight: 650;
+  font-weight: 700;
   text-align: left;
   text-transform: uppercase;
 }
@@ -545,6 +548,14 @@ textarea:focus-visible,
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.chat-group__list {
+  display: grid;
+  gap: 4px;
+  margin-top: 4px;
+  min-width: 0;
+  grid-template-columns: minmax(0, 1fr);
 }
 
 .chat-row {
@@ -588,8 +599,9 @@ textarea:focus-visible,
   display: flex;
   flex-direction: column;
   justify-content: center;
-  gap: 2px;
-  border: 1px solid transparent;
+  gap: 4px;
+  border: 1px solid var(--border);
+  background: var(--bg-surface);
   transition: background 0.14s ease, border-color 0.14s ease;
   position: relative;
 }
@@ -643,6 +655,7 @@ textarea:focus-visible,
 }
 
 .chat-item__preview {
+  flex: 1;
   min-width: 0;
   font-size: 11.5px;
   color: var(--text-secondary);
@@ -1141,12 +1154,16 @@ textarea:focus-visible,
   box-shadow: 0 0 0 2.5px var(--accent);
 }
 
+.msg.is-speaking .msg__bubble {
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 50%, transparent);
+}
+
 .msg__body-content {
   display: flow-root;
 }
 
 .msg__body.is-collapsed {
-  max-height: 320px;
+  max-height: 520px;
   overflow: hidden;
   mask-image: linear-gradient(to bottom, #000 calc(100% - 32px), transparent);
 }
@@ -1494,8 +1511,7 @@ textarea:focus-visible,
 .live-progress {
   position: relative;
   overflow: hidden;
-  margin: 0 var(--sp-4);
-  padding: 9px 12px;
+  padding: 2px 12px 5px;
   border-radius: var(--r-lg) var(--r-lg) 0 0;
   border: 1px solid var(--border);
   border-bottom: none;
@@ -1504,7 +1520,8 @@ textarea:focus-visible,
   align-items: center;
   justify-content: space-between;
   gap: var(--sp-3);
-  width: calc(100% - 32px);
+  width: 100%;
+  max-width: none;
   align-self: center;
   flex-shrink: 0;
 }
@@ -1584,7 +1601,7 @@ textarea:focus-visible,
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  min-height: 44px;
+  min-height: 30px;
   justify-content: center;
   padding: 6px 11px;
   border-radius: var(--r-md);
@@ -1788,6 +1805,11 @@ textarea:focus-visible,
   height: 30px;
   min-width: 30px;
   min-height: 30px;
+}
+
+.composer__speak[aria-pressed="true"] {
+  background: var(--accent-soft);
+  color: var(--accent);
 }
 
 .composer__toolbar .text-btn {
@@ -2372,9 +2394,7 @@ textarea:focus-visible,
   }
 
   .live-progress {
-    margin: 0 var(--sp-2);
-    width: calc(100% - 16px);
-    padding: 4px 8px;
+    padding-inline: var(--sp-2);
     gap: var(--sp-2);
   }
 
@@ -2660,8 +2680,21 @@ textarea:focus-visible,
   overflow-wrap: anywhere;
 }
 .file-card { display: flex; align-items: center; gap: var(--sp-2); width: fit-content; max-width: 100%; }
-.agent-steps summary { cursor: pointer; color: var(--text-secondary); }
-.agent-steps ol { padding-left: var(--sp-6); }
+.agent-steps { width: 100%; padding: 0; }
+.agent-steps summary {
+  padding: 3px var(--sp-2);
+  cursor: pointer;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.agent-steps ol {
+  margin: 0;
+  padding: var(--sp-2) var(--sp-2) var(--sp-2) var(--sp-6);
+  border-top: 1px solid var(--border);
+  white-space: pre-wrap;
+}
 .file-reference {
   display: inline-flex;
   align-items: center;
@@ -2706,10 +2739,33 @@ textarea:focus-visible,
   .chat-row__handle { display: none !important; }
   .sidebar__header-actions .icon-btn { width: 44px; height: 44px; min-width: 44px; }
   .sidebar__header .search-field input { height: 44px; }
+  .live-progress .stop-btn { min-height: 44px; }
+  .agent-steps summary { padding-block: 12px; }
 }
 @media (max-width: 719px) {
   .chat-group__heading, .wave-dialog .btn-primary, .wave-dialog .btn-secondary,
   .file-card, .agent-steps summary, .code-block__copy { min-height: 44px; }
+}
+@container (max-width: 170px) {
+  .sidebar__header { padding-inline: var(--sp-1); gap: var(--sp-1); }
+  .sidebar__header-actions .icon-btn { width: 28px; min-width: 28px; }
+  .sidebar__header .search-field input { padding-inline: 23px 0; }
+  .sidebar__header .search-field__icon { left: 4px; }
+  .chat-list { padding-inline: var(--sp-1); }
+  .chat-item { padding-inline: var(--sp-1); }
+  .chat-item__top { gap: 2px; }
+  .chat-item__top > :not(.chat-item__title) { flex-shrink: 0; }
+  .chat-item__top .delegate-badge { gap: 2px; padding: 1px 2px; }
+  .chat-item__top .delegate-badge svg { width: 12px; height: 12px; }
+  .chat-item__top .unread-badge, .chat-item__top .question-badge { padding-inline: 2px; }
+  .chat-row:has(.chat-row__handle) .chat-item__bottom { padding-inline-start: 10px; }
+  .chat-row__handle {
+    position: absolute;
+    inset: auto auto 5px 4px;
+    min-height: 16px;
+    z-index: 1;
+    font-size: 10px;
+  }
 }
 @container (max-width: 600px) {
   .model-pill { max-width: 175px; }
@@ -2730,6 +2786,9 @@ textarea:focus-visible,
   .chat-header__navigation, .chat-header__jumps { gap: 2px; }
   .chat-header .icon-btn { width: 26px; min-width: 26px; }
   .chat-header .question-toggle { width: auto; }
+  .composer__toolbar, .composer__toolbar .thumb-chats-btn,
+  .composer__toolbar .context-ring-btn { padding-inline: 5px; }
+  .composer__toolbar-left, .composer__toolbar-right { gap: 3px; }
   .model-pill { max-width: 120px; gap: 4px; padding-inline: 6px; }
   .model-pill svg { display: none; }
 }

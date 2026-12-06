@@ -374,7 +374,7 @@ export async function createServer(config: Config, driver?: Driver) {
       providerId: data.providerId === undefined ? undefined : string(data.providerId, 4096),
       voice: data.voice === undefined ? undefined : string(data.voice, 4096).trim(),
       speed: data.speed === undefined ? undefined : ttsSpeed(data.speed)
-    }, request.signal)
+    }, AbortSignal.timeout(45_000))
     if (speech.kind === 'browser') return speech
     return reply.type('audio/mpeg').send(speech.audio)
   })

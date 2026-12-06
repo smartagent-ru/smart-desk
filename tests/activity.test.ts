@@ -24,6 +24,9 @@ test('tool activity names and details are localized', () => {
     'Выполняет команду: Собирает проект')
   assert.equal(formatToolActivity('Bash', { description: 'Сборка', command: 'npm run build' }), 'Выполняет команду: Сборка')
   assert.equal(formatToolActivity('Bash', 'x'.repeat(100)), 'Выполняет команду: ' + 'x'.repeat(90))
+  const command = 'npm run build\nnpm test -- ' + 'x'.repeat(180)
+  assert.equal(formatToolActivity('Bash', { command, toolSummary: 'Сборка' }, true), 'Выполняет команду: ' + command)
+  assert.equal(formatToolActivity('Read', { file_path: '/workspace/src/main.tsx' }, true), 'Читает файл /workspace/src/main.tsx')
 })
 
 test('progress estimate grows with time and steps and stays within the running range', () => {

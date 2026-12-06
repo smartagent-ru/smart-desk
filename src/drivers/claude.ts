@@ -73,7 +73,8 @@ class ClaudeSession implements DriverSession {
     if (typeof id !== 'string') return
     if (block.type === 'tool_use') {
       if (!turn.steps.has(id)) turn.tools.add(id)
-      this.step(turn, id, 'tool_use', formatToolActivity(block.name ?? 'инструмент', block.input))
+      const name = block.name ?? 'инструмент'
+      this.step(turn, id, 'tool_use', formatToolActivity(name, block.input), formatToolActivity(name, block.input, true))
     } else {
       turn.tools.delete(id)
       this.output.emit({ type: 'toolStep', turnId: turn.id, action: 'Анализирует результат…',
@@ -81,11 +82,11 @@ class ClaudeSession implements DriverSession {
     }
   }
 
-  private step(turn: Turn, id: string, kind: 'tool_use' | 'thinking', action: string) {
-    if (turn.steps.get(id) === action) return
-    turn.steps.set(id, action)
+  private step(turn: Turn, id: string, kind: 'tool_use' | 'thinking', action: string, label = action) {
+    if (turn.steps.get(id) === label) return
+    turn.steps.set(id, label)
     this.output.emit({ type: 'toolStep', turnId: turn.id, action,
-      stepCount: turn.steps.size, activeToolCount: turn.tools.size, step: { id, kind } })
+      stepCount: turn.steps.size, activeToolCount: turn.tools.size, step: { id, kind, label } })
   }
 
   private usage(turn: Turn, usage?: JsonFrame, limit: number | null = null) {

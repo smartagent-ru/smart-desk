@@ -149,7 +149,7 @@ function MessageBody({ entry, copy, expanded, toggleExpanded }: {
   const [long, setLong] = useState(false)
   useLayoutEffect(() => {
     const element = content.current!
-    const measure = () => setLong(element.getBoundingClientRect().height > 360)
+    const measure = () => setLong(element.getBoundingClientRect().height > 760)
     measure()
     const observer = new ResizeObserver(measure)
     observer.observe(element)
@@ -207,8 +207,10 @@ export function Message({ entry, jump, reply, retry, showImage, copy, copyLink, 
     human: entry.senderLabel || 'Вы', agent: 'Агент',
     script: `🤖 ${entry.senderLabel || 'Скрипт'}`, chat: `✉️ ${entry.senderLabel || 'Другой чат'}`
   }[kind]
+  const steps = entry.toolSteps ?? []
+  const lastStep = steps.findLast(step => step.kind === 'tool_use') ?? steps.at(-1)
   return <article id={`msg-${entry.id}`} data-msg-id={entry.id} tabIndex={-1}
-      class={`msg msg--${kind === 'human' ? 'user' : kind === 'agent' ? 'assistant' : kind}`}>
+      class={`msg msg--${kind === 'human' ? 'user' : kind === 'agent' ? 'assistant' : kind}${speaking ? ' is-speaking' : ''}`}>
     <div class="msg__meta-top"><span class="msg__author">{label}</span>
       {kind === 'script' && entry.senderSource && <div class="msg__sender-source">
         <LinkedText value={entry.senderSource} copy={copy} path={entry.senderSource.startsWith('/')} />
@@ -226,9 +228,9 @@ export function Message({ entry, jump, reply, retry, showImage, copy, copyLink, 
         <a key={id} href={imageUrl(id)} class="file-card" download>
           <span aria-hidden="true">▤</span><span>{fileLabel(id, entry.attachmentInfo?.find(file => file.id === id))}</span>
         </a>)}
-      {Boolean(entry.toolSteps?.length) && <details class="agent-steps">
-        <summary>Шаги агента ({entry.toolSteps!.length})</summary>
-        <ol>{entry.toolSteps!.map((step, index) => <li key={index}>{step.label}</li>)}</ol>
+      {lastStep && <details class="agent-steps">
+        <summary title={lastStep.label}>Шаги ({steps.length}) · {lastStep.label}</summary>
+        <ol>{steps.map((step, index) => <li key={index}>{step.label}</li>)}</ol>
       </details>}
       {(entry.receipt || read) && <div class="msg__status-inline">
         {entry.receipt && <ReceiptView receipt={entry.receipt} retry={retry} />}

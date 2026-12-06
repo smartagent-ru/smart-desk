@@ -17,14 +17,16 @@ const approvals = new Set(['item/commandExecution/requestApproval', 'item/fileCh
   'item/permissions/requestApproval'])
 const exec = promisify(execFile)
 
-function itemActivity(item: JsonFrame) {
+function itemActivity(item: JsonFrame, full = false) {
   switch (item.type) {
-    case 'commandExecution': return formatToolActivity('Bash', item)
-    case 'fileChange': return formatToolActivity('Edit', { path: item.changes?.[0]?.path })
+    case 'commandExecution': return formatToolActivity('Bash', item, full)
+    case 'fileChange': return formatToolActivity('Edit', { path: full
+      ? item.changes?.map((change: JsonFrame) => change.path).filter(Boolean).join('\n')
+      : item.changes?.[0]?.path }, full)
     case 'webSearch': return formatToolActivity('WebSearch', item)
     case 'collabAgentToolCall': return formatToolActivity('Agent', { description: item.prompt ?? item.tool })
     case 'reasoning': return 'Думает…'
-    default: return formatToolActivity(item.tool ?? item.type, item.arguments)
+    default: return formatToolActivity(item.tool ?? item.type, item.arguments, full)
   }
 }
 
@@ -383,7 +385,7 @@ class CodexSession implements DriverSession {
       else turn.tools.delete(p.item.id)
       this.output.emit({ type: 'toolStep', turnId, action: itemActivity(p.item),
         stepCount: turn.steps, activeToolCount: turn.tools.size, step: method === 'item/started'
-          ? { id: p.item.id, kind: thinking ? 'thinking' : 'tool_use' } : undefined })
+          ? { id: p.item.id, kind: thinking ? 'thinking' : 'tool_use', label: itemActivity(p.item, true) } : undefined })
     } else if (method === 'turn/completed') {
       const text = [...turn.messages.values()].join('\n\n') || turn.text
       if (turnId) {

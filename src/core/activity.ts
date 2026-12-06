@@ -6,7 +6,7 @@ function withDetail(label: string, detail?: string, separator = ': ') {
   return detail ? label + separator + detail : label
 }
 
-export function formatToolActivity(name: string, input?: ToolInput): string {
+export function formatToolActivity(name: string, input?: ToolInput, full = false): string {
   const lowerName = name.toLowerCase()
   const kind = (Object.keys(activities) as (keyof typeof activities)[])
     .find(key => activities[key].names.some(alias => alias === lowerName)) ?? 'other'
@@ -22,13 +22,18 @@ export function formatToolActivity(name: string, input?: ToolInput): string {
   const path = field('file_path', 'filePath', 'path', 'TargetFile', 'AbsolutePath', 'FilePath', 'DirectoryPath', 'SearchDirectory', 'SearchPath')
   const basename = (value?: string) => value?.split(/[\\/]/).filter(Boolean).at(-1)
 
-  if (kind === 'read' || kind === 'edit' || kind === 'write') return withDetail(label, basename(path ?? raw), ' ')
+  if (kind === 'read' || kind === 'edit' || kind === 'write') {
+    return withDetail(label, full ? path ?? raw : basename(path ?? raw), ' ')
+  }
   if (kind === 'command') {
-    const detail = field('toolSummary', 'description') ?? field('command', 'CommandLine') ?? raw
-    return withDetail(label, detail?.split(/\r?\n/, 1)[0].slice(0, 90))
+    const command = field('command', 'CommandLine') ?? raw
+    const summary = field('toolSummary', 'description')
+    return withDetail(label, full ? command ?? summary : (summary ?? command)?.split(/\r?\n/, 1)[0].slice(0, 90))
   }
   if (kind === 'codeSearch') {
-    return withDetail(label, field('pattern', 'Pattern', 'query', 'Query') ?? basename(path) ?? raw)
+    const pattern = field('pattern', 'Pattern', 'query', 'Query')
+    const detail = full ? [pattern, path].filter(Boolean).join(' · ') || raw : pattern ?? basename(path) ?? raw
+    return withDetail(label, detail)
   }
   if (kind === 'webSearch') return withDetail(label, field('query', 'Query', 'url', 'URL') ?? raw)
   if (kind === 'agent') return withDetail(label, field('Role', 'description') ?? raw)

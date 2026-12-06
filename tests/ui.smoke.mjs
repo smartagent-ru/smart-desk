@@ -10,17 +10,24 @@ import { fixture, png, scratch, until } from './helpers.mjs'
 
 function mockSpeech() {
   const calls = []
+  let current
   window.ttsCalls = calls
+  window.finishTts = () => {
+    const utterance = current
+    current = undefined
+    utterance?.onend?.()
+  }
   Object.defineProperty(window, 'speechSynthesis', { value: {
     paused: false,
     getVoices: () => [],
     speak(utterance) {
+      current = utterance
       calls.push({ text: utterance.text, rate: utterance.rate })
       queueMicrotask(() => utterance.onstart?.())
     },
     pause() { this.paused = true },
     resume() { this.paused = false },
-    cancel() { this.paused = false }
+    cancel() { this.paused = false; current = undefined }
   } })
 }
 
@@ -130,6 +137,8 @@ bridge_send_command = ${JSON.stringify([process.execPath, bridgeScript, bridgeTr
         assert.deepEqual([data.readUInt32BE(16), data.readUInt32BE(20)], [size, size], path)
       } else if (path === '/manifest.webmanifest') {
         const manifest = await response.json()
+        assert.equal(manifest.name, 'Smart Desk')
+        assert.equal(manifest.short_name, 'Smart Desk')
         assert.equal(manifest.display, 'standalone')
         assert.ok(manifest.icons.some(icon => icon.purpose === 'maskable'))
       } else assert.match(await response.text(), /addEventListener\('fetch'/)
@@ -218,6 +227,8 @@ bridge_send_command = ${JSON.stringify([process.execPath, bridgeScript, bridgeTr
       page.on('pageerror', error => consoleErrors.push(error.message))
       try {
         await page.goto(address + `/?chat=${first.id}`)
+        assert.equal(await page.title(), 'Smart Desk')
+        assert.equal(await page.locator('meta[name=apple-mobile-web-app-title]').getAttribute('content'), 'Smart Desk')
         await page.getByRole('heading', { name: 'Вход в аккаунт' }).waitFor()
         await page.getByLabel('Логин', { exact: true }).fill('local')
         await page.getByLabel('Пароль', { exact: true }).fill(operatorPassword)
@@ -233,6 +244,7 @@ bridge_send_command = ${JSON.stringify([process.execPath, bridgeScript, bridgeTr
         await initialArticle.locator('.msg__bubble > .msg__status-inline').getByText('Доставлено', { exact: true }).waitFor()
         assert.equal(await initialArticle.locator('.msg__footer .receipt').count(), 0)
         const toolbar = page.locator('.composer__toolbar')
+        await toolbar.getByRole('button', { name: 'Озвучить ответы агента' }).waitFor()
         const modelPill = toolbar.getByTitle('Сменить модель', { exact: true })
         await modelPill.waitFor()
         assert.equal(await page.locator('.model-pill').count(), 1)
@@ -243,6 +255,11 @@ bridge_send_command = ${JSON.stringify([process.execPath, bridgeScript, bridgeTr
           const controls = [...element.querySelectorAll('button')].map(button => button.getBoundingClientRect())
             .filter(box => box.width > 0)
           const label = element.querySelector('.model-pill__text')
+          const extraText = document.createTextNode('Long synthetic model name '.repeat(8))
+          label.append(extraText)
+          const labelWidth = label.clientWidth
+          const labelContentWidth = label.scrollWidth
+          extraText.remove()
           return {
             nowrap: getComputedStyle(element).flexWrap === 'nowrap',
             fits: element.scrollWidth <= element.clientWidth &&
@@ -250,11 +267,12 @@ bridge_send_command = ${JSON.stringify([process.execPath, bridgeScript, bridgeTr
                 (!index || box.left >= controls[index - 1].right) &&
                 Math.abs(box.top + box.height / 2 - controls[0].top - controls[0].height / 2) <= 1),
             ellipsis: getComputedStyle(label).textOverflow === 'ellipsis',
-            truncated: label.scrollWidth > label.clientWidth && label.clientWidth > 0
+            labelWidth, labelContentWidth
           }
         })
         assert.ok(toolbarLayout.nowrap && toolbarLayout.fits && toolbarLayout.ellipsis, JSON.stringify(toolbarLayout))
-        if (width === 390) assert.ok(toolbarLayout.truncated, JSON.stringify(toolbarLayout))
+        if (width === 390) assert.ok(toolbarLayout.labelWidth > 0 && toolbarLayout.labelContentWidth > toolbarLayout.labelWidth,
+          JSON.stringify(toolbarLayout))
         await page.waitForFunction(() => {
           const feed = document.querySelector('.feed')
           return feed.scrollHeight - feed.clientHeight - feed.scrollTop <= 2
@@ -424,8 +442,8 @@ bridge_send_command = ${JSON.stringify([process.execPath, bridgeScript, bridgeTr
         const assertCollapsed = async () => {
           await expand.waitFor()
           assert.equal(await expand.getAttribute('aria-expanded'), 'false')
-          assert.ok(await body.evaluate(element => element.clientHeight === 320 &&
-            element.scrollHeight > 360 && getComputedStyle(element).maskImage.startsWith('linear-gradient')))
+          assert.ok(await body.evaluate(element => element.clientHeight === 520 &&
+            element.scrollHeight > 760 && getComputedStyle(element).maskImage.startsWith('linear-gradient')))
         }
         await assertCollapsed()
         assert.ok((await expand.boundingBox()).height >= 44)
@@ -433,7 +451,7 @@ bridge_send_command = ${JSON.stringify([process.execPath, bridgeScript, bridgeTr
         await expand.click()
         await collapse.waitFor()
         assert.equal(await collapse.getAttribute('aria-expanded'), 'true')
-        assert.ok(await body.evaluate(element => element.clientHeight > 360 && element.clientHeight === element.scrollHeight))
+        assert.ok(await body.evaluate(element => element.clientHeight > 760 && element.clientHeight === element.scrollHeight))
         assert.equal(await body.locator('p').textContent(), longText)
         const composer = page.getByRole('textbox', { name: 'Текст сообщения' })
         await composer.fill('Проверка перерисовки')
@@ -542,7 +560,7 @@ bridge_send_command = ${JSON.stringify([process.execPath, bridgeScript, bridgeTr
           await page.waitForFunction(() => document.getElementById('chat-sidebar').offsetWidth === 480)
           assert.equal(await page.evaluate(() => document.querySelector('.app-shell').scrollWidth <= innerWidth), true)
           await separator.press('Home')
-          await page.waitForFunction(() => document.getElementById('chat-sidebar').offsetWidth === 220)
+          await page.waitForFunction(() => document.getElementById('chat-sidebar').offsetWidth === 136)
         }
         await page.getByRole('button', { name: 'Заполненность контекста' }).click()
         await page.getByRole('dialog', { name: 'Информация о контексте' }).waitFor()
@@ -627,9 +645,24 @@ bridge_send_command = ${JSON.stringify([process.execPath, bridgeScript, bridgeTr
             .locator('.msg__bubble > .msg__status-inline')
           await slowStatus.getByText('Получено движком', { exact: true }).waitFor()
           await directProgress.getByRole('status').getByText('Выполняет команду: npm run build').waitFor()
+          assert.ok(await directProgress.evaluate(element => element.offsetWidth === element.closest('.main-area').clientWidth))
           await directProgress.getByText('Ход 2 ·').waitFor()
           await directProgress.getByRole('progressbar', { name: 'Прогноз выполнения хода' }).waitFor()
-          await feed.locator('article:not(.msg--streaming)').getByText(/^Изображение прочитано/).waitFor()
+          const imageReply = page.getByText(/^Изображение прочитано/)
+          const answer = feed.locator('article.msg--assistant:not(.msg--streaming)').filter({ has: imageReply })
+          await answer.waitFor()
+          const steps = answer.locator('.agent-steps')
+          const summary = steps.locator('summary')
+          assert.equal(await summary.textContent(), 'Шаги (1) · Выполняет команду: npm run build')
+          assert.ok(await summary.evaluate(element => {
+            const details = element.parentElement
+            const bubble = details.parentElement
+            return getComputedStyle(element).textOverflow === 'ellipsis' &&
+              getComputedStyle(element).whiteSpace === 'nowrap' &&
+              details.offsetWidth === bubble.clientWidth - 30
+          }))
+          await summary.click()
+          await steps.locator('ol > li').getByText('Выполняет команду: npm run build').waitFor()
           await slowStatus.getByText('Доставлено', { exact: true }).waitFor()
           await page.getByRole('button', { name: 'Открыть изображение' }).last().click()
           const lightbox = page.getByRole('dialog', { name: 'Просмотр изображения' })
@@ -679,7 +712,7 @@ bridge_send_command = ${JSON.stringify([process.execPath, bridgeScript, bridgeTr
           const steps = latestQuestion.locator('details')
           assert.equal(await steps.getAttribute('open'), null)
           await steps.locator('summary').click()
-          await steps.getByText('fixture_tool').waitFor()
+          await steps.locator('ol > li').getByText('fixture_tool').waitFor()
           await latestQuestion.locator('.code-block').getByRole('button', { name: 'Копировать', exact: true }).click()
           assert.equal(await page.evaluate(() => navigator.clipboard.readText()), 'fixture output')
           await latestQuestion.getByRole('button', { name: 'Копировать ссылку', exact: true }).click()
@@ -808,7 +841,7 @@ bridge_send_command = ${JSON.stringify([process.execPath, bridgeScript, bridgeTr
         await speechSettings.getByRole('button', { name: 'Проверить голос' }).click()
         await speechSettings.getByText('Читает…').waitFor()
         assert.deepEqual(await page.evaluate(() => window.ttsCalls[0]),
-          { text: 'Здравствуйте! Так звучит голос в Пульте.', rate: 1.25 })
+          { text: 'Здравствуйте! Так звучит голос в Smart Desk.', rate: 1.25 })
         await speechSettings.getByRole('button', { name: 'Остановить озвучку', exact: true }).click()
         await speechSettings.getByRole('button', { name: 'Закрыть', exact: true }).click()
         if (width === 390) await closeChats()
@@ -904,6 +937,66 @@ bridge_send_command = ${JSON.stringify([process.execPath, bridgeScript, bridgeTr
       } finally { await page.close() }
     })
   }
+  await t.test('Composer TTS starts at the first visible answer and reads the loaded answers in order', async () => {
+    const active = await post('/api/chats', { title: 'Проверка чтения с экрана' })
+    const path = `/api/chats/${active.id}/messages`
+    const medium = 'Начало видимой цепочки'
+    const prompts = [
+      { text: 'Верхний ответ вне экрана' },
+      { text: medium + '\n' + 'Строка средней длины.\n'.repeat(22).trimEnd() },
+      { text: 'Вход из скрипта', senderKind: 'script' },
+      { text: 'Вход из другого чата', senderKind: 'chat' },
+      { text: 'Последний ответ' }
+    ]
+    for (const [index, prompt] of prompts.entries()) await post(path, { ...prompt, clientMessageId: `read-fixture-${index}` })
+    await until(async () => {
+      const { messages } = await proxyFetch(address + path).then(response => response.json())
+      return messages.filter(message => message.role === 'assistant').length === prompts.length
+    })
+    const page = await browser.newPage({ viewport: { width: 390, height: 844 }, reducedMotion: 'reduce' })
+    try {
+      await page.addInitScript(mockSpeech)
+      await page.goto(address + `/?chat=${active.id}`)
+      await page.getByLabel('Логин', { exact: true }).fill('local')
+      await page.getByLabel('Пароль', { exact: true }).fill(operatorPassword)
+      await page.getByRole('button', { name: 'Войти', exact: true }).click()
+      const replies = page.locator('.feed .msg--assistant[data-msg-id]')
+      await replies.nth(4).waitFor()
+      const mediumMessage = page.locator('.feed .msg--user').filter({ hasText: medium })
+      assert.equal(await mediumMessage.getByRole('button', { name: 'Развернуть', exact: true }).count(), 0)
+      assert.ok(await mediumMessage.locator('.msg__body').evaluate(element =>
+        element.clientHeight > 360 && element.clientHeight < 760 && element.clientHeight === element.scrollHeight))
+
+      await replies.nth(1).evaluate(element => {
+        const feed = element.closest('.feed')
+        feed.scrollTop += element.getBoundingClientRect().top - feed.getBoundingClientRect().top - 12
+      })
+      assert.ok(await replies.first().evaluate(element =>
+        element.getBoundingClientRect().bottom <= element.closest('.feed').getBoundingClientRect().top))
+      assert.ok(await replies.last().evaluate(element =>
+        element.getBoundingClientRect().top >= element.closest('.feed').getBoundingClientRect().bottom))
+      const speak = page.getByRole('button', { name: 'Озвучить ответы агента' })
+      assert.equal(await speak.getAttribute('title'), 'Озвучить с текущего места')
+      await speak.click()
+      await page.locator('.msg.is-speaking').getByText(`Ответ: ${medium}`, { exact: true }).waitFor()
+      assert.equal(await speak.getAttribute('aria-pressed'), 'true')
+      await speak.click()
+      await page.evaluate(() => window.finishTts())
+      assert.equal(await speak.getAttribute('aria-pressed'), 'false')
+      assert.equal(await page.locator('.msg.is-speaking').count(), 0)
+      assert.equal(await page.evaluate(() => window.ttsCalls.length), 1)
+
+      await speak.click()
+      for (let index = 1; index < prompts.length; index++) {
+        await page.locator('.msg.is-speaking').getByText(`Ответ: ${prompts[index].text.split('\n')[0]}`, { exact: true }).waitFor()
+        await page.evaluate(() => window.finishTts())
+      }
+      await page.locator('.msg.is-speaking').waitFor({ state: 'detached' })
+      assert.equal(await speak.getAttribute('aria-pressed'), 'false')
+      assert.deepEqual(await page.evaluate(() => window.ttsCalls.slice(1).map(call => call.text)),
+        prompts.slice(1).map(prompt => `Ответ: ${prompt.text.split('\n')[0]} блок кода.`))
+    } finally { await page.close() }
+  })
   await t.test('TTS autoplay reads new agent messages in the open chat', async () => {
     const active = await post('/api/chats', { title: 'Проверка автоозвучки' })
     const path = `/api/chats/${active.id}/messages`
@@ -972,6 +1065,21 @@ bridge_send_command = ${JSON.stringify([process.execPath, bridgeScript, bridgeTr
           getComputedStyle(element.querySelector('span')).animationName
         ]), ['3.5s', 'none'])
       }
+      const separator = page.getByRole('separator', { name: 'Ширина списка чатов' })
+      await separator.press('Home')
+      assert.equal(await separator.getAttribute('aria-valuenow'), '136')
+      assert.ok(await card.evaluate(element => {
+        const row = element.querySelector('.chat-item__top')
+        const [ring, delegates, title] = row.children
+        const bounds = row.getBoundingClientRect()
+        return ring.matches('.chat-progress') && delegates.matches('.delegate-badge') && title.matches('.chat-item__title') &&
+          [ring, delegates].every(badge => {
+            const box = badge.getBoundingClientRect()
+            return box.left >= bounds.left && box.right <= bounds.right && box.width > 0
+          }) && getComputedStyle(element).borderTopWidth === '1px'
+      }))
+      await separator.press('ArrowRight')
+      assert.equal(await separator.getAttribute('aria-valuenow'), '146')
       assert.equal(await header.getByRole('button', { name: /делегат/i }).count(), 1)
       assert.equal(await header.getByRole('button', { name: /детали чата/i }).count(), 0)
       await progress.getByRole('status').getByText('Думает…').waitFor()

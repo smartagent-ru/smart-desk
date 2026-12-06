@@ -166,6 +166,7 @@ class AgySession implements DriverSession {
     }
     const thinking = step.step_type === 'thinking' || step.step_type === 'reasoning'
     let action = step.step_type === 'agent_response' ? 'Пишет ответ…' : 'Думает…'
+    let label: string | undefined
     if (tool) {
       const input = step.tool_input ?? step.tool_args ?? step.tool_arguments ?? step.input ?? step.arguments
       const summary = step.toolSummary ?? step.tool_summary
@@ -175,12 +176,14 @@ class AgySession implements DriverSession {
       const formatted = formatToolActivity(name, details)
       const previous = index !== undefined ? turn.toolActions.get(index) : undefined
       action = previous && (name === 'инструмент' || formatted === formatToolActivity(name)) ? previous : formatted
+      const full = formatToolActivity(name, details, true)
+      if (name !== 'инструмент' && (!previous || full !== formatToolActivity(name))) label = full
       if (index !== undefined) turn.toolActions.set(index, action)
     }
     this.emit({ type: 'toolStep', action,
       stepCount: turn.steps.size, activeToolCount: turn.tools.size,
       step: index !== undefined && (thinking || tool)
-        ? { id: String(index), kind: thinking ? 'thinking' : 'tool_use' } : undefined })
+        ? { id: String(index), kind: thinking ? 'thinking' : 'tool_use', label } : undefined })
     if (typeof step.text_delta === 'string' && step.text_delta && step.step_type === 'agent_response') {
       turn.text += step.text_delta
       this.emit({ type: 'textDelta', text: step.text_delta })

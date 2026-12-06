@@ -18,7 +18,7 @@ const documents = '.txt,.md,.json,.log,.csv,.pdf,.yaml,.yml,.xml'
 const images = 'image/png,image/jpeg,image/gif,image/webp'
 const sidebarCollapsedKey = 'cockpit.sidebarCollapsed'
 const collapsedGroupsKey = 'cockpit.collapsedChatGroups'
-const clampWidth = (width: number) => Math.round(Math.max(220, Math.min(480, width)))
+const clampWidth = (width: number) => Math.round(Math.max(136, Math.min(480, width)))
 const linkedChat = () => new URL(location.href).searchParams.get('chat')
 const emptyPage: HistoryPage = { messages: [], cursor: null, nextCursor: null, total: 0, afterCount: 0 }
 const themes: [Theme, string][] = [['auto', 'Авто'], ['light', 'Светлая'], ['dark', 'Тёмная']]
@@ -180,6 +180,19 @@ function Workspace({ account, signOut, refreshAccount }: {
   const historyRequest = useRef<AbortController>()
   const tts = useTts(user, report)
   void draftVersion
+
+  function readFromViewport() {
+    if (tts.player) { tts.stop(); return }
+    const viewport = feed.current
+    if (!viewport) return
+    const { top, bottom } = viewport.getBoundingClientRect()
+    const answers = page.messages.filter(entry => entry.role === 'assistant' && entry.senderKind === 'agent' && entry.text.trim())
+    const first = answers.findIndex(entry => {
+      const box = document.getElementById(`msg-${entry.id}`)?.getBoundingClientRect()
+      return box && box.bottom > top && box.top < bottom
+    })
+    if (first >= 0) tts.readSequence(answers.slice(first))
+  }
 
   function toast(message: string) {
     setNotice(message)
@@ -1043,7 +1056,7 @@ function Workspace({ account, signOut, refreshAccount }: {
                 <span aria-hidden="true">{collapsed ? '▸' : '▾'}</span>
                 <span class="chat-group__name">{group.name}</span><span>· {group.entries.length}</span>
               </button>
-              {!collapsed && group.entries.length > 0 && <div role="list">
+              {!collapsed && group.entries.length > 0 && <div class="chat-group__list" role="list">
                 {group.entries.map(entry => {
                   const draggable = canWrite && entry.owner && !group.archive
                   const marker = dropTarget?.row === entry.id ? dropTarget.after ? ' is-drop-after' : ' is-drop-before' : ''
@@ -1071,19 +1084,19 @@ function Workspace({ account, signOut, refreshAccount }: {
                     <button class={`chat-item${entry.id === id ? ' is-active' : ''}`} onClick={() => select(entry.id)}
                         aria-current={entry.id === id ? 'page' : undefined}>
                       <span class="chat-item__top">
-                        <span class="chat-item__title">{entry.title}</span>
-                        <time class="chat-item__time" dateTime={new Date(entry.updatedAt).toISOString()}>{chatTime(entry.updatedAt)}</time>
+                        {active && <MiniProgress activity={{ ...(entry.progress ?? entry.liveStatus), action }} />}
+                        <DelegateBadge count={count} />
                         {entry.unread_count > 0 && <span class="unread-badge" aria-label={`Непрочитанных: ${entry.unread_count}`}>{entry.unread_count}</span>}
                         {entry.question_count > 0 && <span class="question-badge" aria-label={`Нужен ваш ответ: ${entry.question_count}`}>❓ {entry.question_count}</span>}
+                        <span class="chat-item__title" title={entry.title}>{entry.title}</span>
                       </span>
                       <span class="chat-item__bottom">
-                        {active ? <MiniProgress activity={{ ...(entry.progress ?? entry.liveStatus), action }} />
-                          : !count && <span class="chat-item__status" role="img" aria-label={status} title={status}>{symbol}</span>}
-                        <DelegateBadge count={count} />
+                        {!active && !count && <span class="chat-item__status" role="img" aria-label={status} title={status}>{symbol}</span>}
                         <span class={`chat-item__preview${active ? ' chat-item__preview--running' : delegateAction ? ' chat-item__preview--delegate' : ''}`}
                           title={active ? action : delegateAction}>
                           {active ? action : delegateAction || entry.preview || 'История пока пуста'}
                         </span>
+                        <time class="chat-item__time" dateTime={new Date(entry.updatedAt).toISOString()}>{chatTime(entry.updatedAt)}</time>
                       </span>
                     </button>
                   </div>
@@ -1096,7 +1109,7 @@ function Workspace({ account, signOut, refreshAccount }: {
       </aside>
 
       {!sidebarCollapsed && <div class="sidebar-splitter desktop-only" role="separator" aria-label="Ширина списка чатов"
-        aria-orientation="vertical" aria-valuemin={220} aria-valuemax={480} aria-valuenow={sidebarWidth ?? (innerWidth < 1200 ? 272 : 296)}
+        aria-orientation="vertical" aria-valuemin={136} aria-valuemax={480} aria-valuenow={sidebarWidth ?? (innerWidth < 1200 ? 272 : 296)}
         aria-controls="chat-sidebar" tabIndex={0} onPointerDown={event => {
           if (event.button !== 0) return
           const width = document.getElementById('chat-sidebar')!.getBoundingClientRect().width
@@ -1106,7 +1119,7 @@ function Workspace({ account, signOut, refreshAccount }: {
           if (drag.current) resizeSidebar(drag.current.width + event.clientX - drag.current.x)
         }} onLostPointerCapture={() => { drag.current = undefined }} onKeyDown={event => {
           const value = document.getElementById('chat-sidebar')!.getBoundingClientRect().width
-          const widths: Record<string, number> = { ArrowLeft: value - 10, ArrowRight: value + 10, Home: 220, End: 480 }
+          const widths: Record<string, number> = { ArrowLeft: value - 10, ArrowRight: value + 10, Home: 136, End: 480 }
           if (widths[event.key] === undefined) return
           event.preventDefault()
           resizeSidebar(widths[event.key])
@@ -1123,7 +1136,7 @@ function Workspace({ account, signOut, refreshAccount }: {
                 localStorage.setItem(sidebarCollapsedKey, String(next))
               }}><Icon name={sidebarCollapsed ? 'menu' : 'sidebar'} /></button>
             <h1 class="chat-header__title" title={chat && `${chat.title} · ${drivers[chat.driver]} · ${chat.profileLabel}`}>
-              {chat?.title ?? 'Cockpit Lite'}
+              {chat?.title ?? 'Smart Desk'}
             </h1>
             {chat?.bridgeEnabled && <span class="bridge-badge" title="Двусторонняя синхронизация со старым Пультом">⇄ Синхр.</span>}
             {chat && running && <span class="live-badge" title={liveAction(chat)}>
@@ -1305,6 +1318,8 @@ function Workspace({ account, signOut, refreshAccount }: {
                     stroke-dashoffset={65.97 * (1 - (pct ?? 0) / 100)} />
                 </svg><span class="context-ring__pct">{pct === null ? '—' : `${pct}%`}</span>
               </button>
+              {chat && <button class="icon-btn composer__speak" aria-label="Озвучить ответы агента"
+                title="Озвучить с текущего места" aria-pressed={Boolean(tts.player)} onClick={readFromViewport}>🔊</button>}
             </div>
             {chat && <div class="composer__toolbar-right">
               <button class="model-pill" aria-haspopup="dialog" aria-expanded={dialog === 'model'}

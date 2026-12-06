@@ -60,7 +60,8 @@ test('TTS API hides keys, restricts edits to administrators and synthesizes for 
     const key = request.headers['xi-api-key']
     requests.push({ path: request.url, method: request.method, key, bearer: request.headers.authorization,
       body: JSON.parse(Buffer.concat(parts).toString()) })
-    if (key === 'fixture-rate-limited') reply.writeHead(429).end('synthetic quota limit')
+    if (key === 'fixture-network-error') request.socket.destroy()
+    else if (key === 'fixture-rate-limited') reply.writeHead(429).end('synthetic quota limit')
     else if (key === 'fixture-second' || request.headers.authorization === 'Bearer fixture-openai') {
       reply.writeHead(200, { 'Content-Type': 'audio/mpeg' }).end(mp3)
     } else reply.writeHead(401).end('synthetic upstream auth failure')
@@ -72,16 +73,18 @@ test('TTS API hides keys, restricts edits to administrators and synthesizes for 
   const baseUrl = `http://127.0.0.1:${address.port}/v1`
   const firstKey = join(directory, 'first.key')
   const secondKey = join(directory, 'second.key')
+  const brokenKey = join(directory, 'broken.key')
   const configPath = join(directory, 'fixture.toml')
   await writeFile(firstKey, 'fixture-rate-limited\n')
   await writeFile(secondKey, 'fixture-second\n')
+  await writeFile(brokenKey, 'fixture-network-error\n')
   await writeFile(configPath, `
 [[tts.providers]]
 id = "eleven"
 name = "Eleven fixture"
 kind = "elevenlabs"
 base_url = "${baseUrl}"
-api_key_files = ${JSON.stringify([firstKey, join(directory, 'missing.key'), secondKey])}
+api_key_files = ${JSON.stringify([brokenKey, firstKey, join(directory, 'missing.key'), secondKey])}
 voice = "fixture/voice"
 default = true
 
@@ -141,23 +144,30 @@ kind = "browser"
     assert.equal(response.headers['content-type'], 'audio/mpeg')
     assert.deepEqual(response.rawPayload, mp3)
   }
-  await audio({ text: '**Проверка** ElevenLabs' })
+  const addressOfApp = await app.listen({ host: '127.0.0.1', port: 0 })
+  const overHttp = await fetch(addressOfApp + speak, { method: 'POST',
+    headers: { ...viewer, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ text: '**Проверка** ElevenLabs' }) })
+  assert.equal(overHttp.status, 200)
+  assert.equal(overHttp.headers.get('content-type'), 'audio/mpeg')
+  assert.deepEqual(Buffer.from(await overHttp.arrayBuffer()), mp3)
   await audio({ text: 'Проверка OpenAI', providerId: manual.id })
   await audio({ text: 'Другой голос', providerId: 'openai-env', speed: 1.5, voice: 'nova' })
-  assert.equal(requests.length, 4)
+  assert.equal(requests.length, 5)
   assert.ok(requests.every(request => request.method === 'POST'))
-  assert.deepEqual(requests.slice(0, 2).map(request => request.key), ['fixture-rate-limited', 'fixture-second'])
+  const [disconnected, limited, eleven, manualSpeech, envSpeech] = requests
+  assert.deepEqual([disconnected.key, limited.key, eleven.key], ['fixture-network-error', 'fixture-rate-limited', 'fixture-second'])
   assert.equal(requests[0].path, '/v1/text-to-speech/fixture%2Fvoice?output_format=mp3_44100_128')
-  assert.deepEqual(requests[1].body, { text: 'Проверка ElevenLabs', model_id: 'eleven_flash_v2_5' })
-  assert.equal(requests[2].path, '/v1/audio/speech')
-  assert.equal(requests[2].bearer, 'Bearer fixture-openai')
-  assert.deepEqual(requests[2].body, { model: 'fixture-tts', voice: 'fixture-2', input: 'Проверка OpenAI',
+  assert.deepEqual(eleven.body, { text: 'Проверка ElevenLabs', model_id: 'eleven_flash_v2_5' })
+  assert.equal(manualSpeech.path, '/v1/audio/speech')
+  assert.equal(manualSpeech.bearer, 'Bearer fixture-openai')
+  assert.deepEqual(manualSpeech.body, { model: 'fixture-tts', voice: 'fixture-2', input: 'Проверка OpenAI',
     speed: 1.25, response_format: 'mp3' })
-  assert.equal(requests[3].bearer, 'Bearer fixture-openai')
-  assert.deepEqual(requests[3].body, { model: 'tts-1', voice: 'nova', input: 'Другой голос', speed: 1.5, response_format: 'mp3' })
+  assert.equal(envSpeech.bearer, 'Bearer fixture-openai')
+  assert.deepEqual(envSpeech.body, { model: 'tts-1', voice: 'nova', input: 'Другой голос', speed: 1.5, response_format: 'mp3' })
   const browser = await app.inject({ method: 'POST', url: speak, headers: viewer, payload: { text: '# Локально', providerId: 'browser' } })
   assert.deepEqual(browser.json(), { kind: 'browser', text: 'Локально', speed: 1 })
-  assert.equal(requests.length, 4)
+  assert.equal(requests.length, 5)
   const removed = await app.inject({ method: 'DELETE', url: manualUrl, headers: admin })
   assert.equal(removed.statusCode, 200)
   assert.equal((await app.inject({ url: providers, headers: viewer })).json<TtsProviderInfo[]>().length, 3)

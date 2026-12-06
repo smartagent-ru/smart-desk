@@ -32,7 +32,7 @@ async function networkFirst(request, navigation) {
     const cached = await caches.open(cacheName).then(cache => cache.match(key)).catch(() => undefined)
     if (cached) return cached
     return navigation ? new Response(
-      '<!doctype html><html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Cockpit Lite</title><p>Нет подключения. Подключитесь к сети и обновите страницу.</p></html>',
+      '<!doctype html><html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Smart Desk</title><p>Нет подключения. Подключитесь к сети и обновите страницу.</p></html>',
       { status: 503, headers: { 'Content-Type': 'text/html; charset=utf-8' } }
     ) : Response.error()
   }

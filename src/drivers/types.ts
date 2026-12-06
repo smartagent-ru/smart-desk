@@ -44,7 +44,7 @@ export type DriverEvent = Event & (
   | { type: 'background'; busy: boolean }
   | { type: 'backgroundEnd'; text: string }
   | { type: 'textDelta'; text: string }
-  | { type: 'toolStep'; action: string; stepCount: number; activeToolCount: number; step?: { id: string; kind: ToolStep['kind'] } }
+  | { type: 'toolStep'; action: string; stepCount: number; activeToolCount: number; step?: { id: string; kind: ToolStep['kind']; label?: string } }
   | { type: 'usage'; used: number; limit: number | null }
   | { type: 'delegate'; delegate: Delegate; dependent?: boolean }
   | { type: 'goal'; goal: GoalSnapshot }

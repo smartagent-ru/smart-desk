@@ -68,7 +68,7 @@ export class Tts {
       ? { text, model_id: provider.model || 'eleven_flash_v2_5', ...(speed !== 1 && { voice_settings: { speed } }) }
       : { model: provider.model || 'tts-1', voice, input: text, speed, response_format: 'mp3' }
     const keys = await this.keys(provider)
-    const attempts = eleven && keys.length ? keys : [keys[0]]
+    const attempts = keys.length ? keys : [undefined]
     let status: number | undefined
     for (const key of attempts) {
       const headers = new Headers({ 'Content-Type': 'application/json' })
@@ -79,10 +79,13 @@ export class Tts {
         status = response.status
         await response.body?.cancel()
         if (!eleven || ![401, 402, 429].includes(status)) break
-      } catch {
-        throw new HttpError(502, 'Сервис озвучки недоступен')
+      } catch (error) {
+        const cause = error instanceof Error ? error.cause as { code?: string } | undefined : undefined
+        console.warn('[tts]', 'Ошибка запроса озвучки', error instanceof Error ? error.name : 'UnknownError', cause?.code)
+        status = undefined
+        if (signal?.aborted) break
       }
     }
-    throw new HttpError(502, `Сервис озвучки вернул HTTP ${status}`)
+    throw new HttpError(502, status === undefined ? 'Сервис озвучки недоступен' : `Сервис озвучки вернул HTTP ${status}`)
   }
 }

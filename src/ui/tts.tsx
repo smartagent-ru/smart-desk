@@ -6,10 +6,10 @@ import { Modal } from './wave-controls'
 const speeds = [0.8, 1, 1.25, 1.5, 1.75, 2]
 const speedLabel = (speed: number) => `${speed === 1 ? '1.0' : speed}×`
 const kinds: Record<TtsKind, string> = { elevenlabs: 'ElevenLabs', 'openai-compat': 'OpenAI API', browser: 'Браузер' }
-const testText = 'Здравствуйте! Так звучит голос в Пульте.'
+const testText = 'Здравствуйте! Так звучит голос в Smart Desk.'
 type Status = 'loading' | 'playing' | 'paused'
 type Preferences = { providerId?: string; speed?: number; autoplay?: boolean }
-type Reading = { id: string; text: string }
+type Reading = { id: string; text: string; automatic?: boolean }
 type Playback = Reading & {
   abort: AbortController
   status: Status
@@ -191,10 +191,19 @@ export function useTts(user: string, report: (error: unknown) => void) {
     if (!same) start({ id, text })
   }
 
+  function readSequence(readings: Reading[]) {
+    stop()
+    const [first, ...rest] = readings
+    if (!first) return
+    pending.current = rest
+    start(first)
+  }
+
   function autoRead(id: string, text: string) {
     if (!prefs.current.autoplay || current.current?.id === id || pending.current.some(item => item.id === id)) return
-    if (current.current) pending.current.push({ id, text })
-    else start({ id, text })
+    const reading = { id, text, automatic: true }
+    if (current.current) pending.current.push(reading)
+    else start(reading)
   }
 
   function pauseOrResume() {
@@ -239,10 +248,10 @@ export function useTts(user: string, report: (error: unknown) => void) {
   }, [])
 
   return { providers, reload, active: selected(providers), speed: preferences.speed ?? selected(providers)?.speed ?? 1,
-    autoplay: Boolean(preferences.autoplay), player, testError, toggle, autoRead, stop, pauseOrResume, setSpeed,
+    autoplay: Boolean(preferences.autoplay), player, testError, toggle, readSequence, autoRead, stop, pauseOrResume, setSpeed,
     select: (providerId: string) => save({ providerId }),
     setAutoplay: (autoplay: boolean) => {
-      if (!autoplay) pending.current = []
+      if (!autoplay) pending.current = pending.current.filter(item => !item.automatic)
       save({ autoplay })
     } }
 }
