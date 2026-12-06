@@ -1081,8 +1081,8 @@ function Workspace({ account, signOut, refreshAccount }: {
   const sendDisabled = sending || Boolean(filePreview) || (!draft.text.trim() && !draft.attachments.length)
   const sendTitle = enterSends ? 'Отправить (Enter)' : 'Отправить (Ctrl+Enter / Cmd+Enter)'
   const sidebarToggleLabel = sidebarCollapsed ? 'Показать список чатов' : 'Свернуть список чатов'
-  const urgentButton = <button class="wave-urgent" aria-pressed={urgent} title="Отправить срочно"
-    onClick={() => setUrgent(!urgent)}><span aria-hidden="true">⚡</span> Срочно</button>
+  const urgentButton = <button class="wave-urgent" aria-pressed={urgent} aria-label="Срочно" title="Отправить срочно"
+    onClick={() => setUrgent(!urgent)}><span aria-hidden="true">⚡</span><span class="wave-urgent__label"> Срочно</span></button>
   const composerEvents = {
     onInput: (event: JSX.TargetedInputEvent<HTMLTextAreaElement>) => book.update(id, { text: event.currentTarget.value }),
     onKeyDown: composerKey, onPaste: pasteImages
@@ -1440,7 +1440,7 @@ function Workspace({ account, signOut, refreshAccount }: {
           <div class="composer__toolbar">
             <div class="composer__toolbar-left">
               <button ref={chatsTrigger} class="thumb-chats-btn mobile-only" aria-label="Открыть список чатов"
-                aria-expanded={drawer} onClick={() => setDrawer(!drawer)}><Icon name="menu" />Чаты</button>
+                aria-expanded={drawer} onClick={() => setDrawer(!drawer)}><Icon name="menu" size={16} /><span class="thumb-chats-btn__label">Чаты</span></button>
               {chat && <button class="icon-btn" aria-label="Прикрепить файл" title="Прикрепить файл"
                 disabled={Boolean(filePreview) || draft.attachments.length >= 8} onClick={() => picker.current?.click()}>📎</button>}
               <input ref={picker} type="file" accept={chat?.images ? images + ',' + documents : documents} multiple hidden
