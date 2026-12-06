@@ -2645,6 +2645,40 @@ textarea:focus-visible,
 .main-area { container-type: inline-size; }
 .feed-window { flex: 1 1 auto; min-height: 0; display: flex; position: relative; }
 .feed-window > .feed { min-width: 0; }
+.feed-jumps {
+  position: absolute;
+  right: 12px;
+  top: 50%;
+  transform: translateY(-50%);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  z-index: 6;
+}
+.feed-jumps .icon-btn {
+  width: 34px;
+  min-width: 34px;
+  height: 34px;
+  min-height: 34px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-pill);
+  background: color-mix(in srgb, var(--bg-surface) 88%, transparent);
+  backdrop-filter: blur(6px);
+  box-shadow: var(--shadow-sm);
+  color: var(--text-secondary);
+}
+.feed-jumps .icon-btn:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+  background: var(--bg-surface);
+}
+.feed-jumps .question-toggle {
+  width: auto;
+  padding: 0 7px;
+  font-size: 11.5px;
+  font-weight: 600;
+}
 .btn-secondary.jump-bottom {
   position: absolute;
   right: 16px;

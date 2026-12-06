@@ -1280,24 +1280,8 @@ function Workspace({ account, signOut, refreshAccount }: {
             </span>}
             {chat?.activeGoal && <button class="goal-chip" onClick={() => setPanel('goal')}>Цель активна</button>}
           </div>
-          {chat && (page.messages.length > 0 || chat.question_count > 0 || unreadCount > 0) && <div class="chat-header__navigation">
-            {(page.messages.length > 0 || chat.question_count > 0) && <div class="chat-header__jumps" role="group" aria-label="Навигация по сообщениям">
-              {(['up', 'down'] as const).map(direction => {
-                const label = jumpMode === 'questions'
-                  ? (direction === 'up' ? 'Предыдущий вопрос' : 'Следующий вопрос')
-                  : (direction === 'up' ? 'Предыдущее моё сообщение' : 'Следующее моё сообщение')
-                return <button key={direction} class="icon-btn" aria-label={label} title={label}
-                  onClick={() => { void navigateMessages(direction).catch(report) }}>{direction === 'up' ? '↑' : '↓'}</button>
-              })}
-              {chat.question_count > 0 && <button class="icon-btn question-toggle" aria-pressed={jumpMode === 'questions'}
-                aria-label={`Вопросы агента: ${chat.question_count}`} title="Навигация по вопросам агента"
-                onClick={() => {
-                  jumpAnchor.current = undefined
-                  navigationRequest.current++
-                  setJumpMode(jumpMode === 'mine' ? 'questions' : 'mine')
-                }}>❓ {chat.question_count}</button>}
-            </div>}
-            {unreadCount > 0 && <button class="text-btn" onClick={() => { void markSeen(id).catch(report) }}>Прочитано ({unreadCount})</button>}
+          {chat && unreadCount > 0 && <div class="chat-header__navigation">
+            <button class="text-btn" onClick={() => { void markSeen(id).catch(report) }}>Прочитано ({unreadCount})</button>
           </div>}
           <div class="chat-header__actions">
             {canWrite && chat && <button class="icon-btn chat-menu-trigger" aria-label="Управление чатом"
@@ -1378,6 +1362,22 @@ function Workspace({ account, signOut, refreshAccount }: {
         </section>
         {selectionQuote?.chatId === id && createPortal(<button ref={quoteButton} class="selection-quote" type="button"
           onMouseDown={event => event.preventDefault()} onClick={insertSelectionQuote}>❝ Цитировать</button>, document.body)}
+        {chat && (page.messages.length > 0 || chat.question_count > 0) && <div class="feed-jumps" role="group" aria-label="Навигация по сообщениям">
+          {(['up', 'down'] as const).map(direction => {
+            const label = jumpMode === 'questions'
+              ? (direction === 'up' ? 'Предыдущий вопрос' : 'Следующий вопрос')
+              : (direction === 'up' ? 'Предыдущее моё сообщение' : 'Следующее моё сообщение')
+            return <button key={direction} class="icon-btn" aria-label={label} title={label}
+              onClick={() => { void navigateMessages(direction).catch(report) }}>{direction === 'up' ? '↑' : '↓'}</button>
+          })}
+          {chat.question_count > 0 && <button class="icon-btn question-toggle" aria-pressed={jumpMode === 'questions'}
+            aria-label={`Вопросы агента: ${chat.question_count}`} title="Навигация по вопросам агента"
+            onClick={() => {
+              jumpAnchor.current = undefined
+              navigationRequest.current++
+              setJumpMode(jumpMode === 'mine' ? 'questions' : 'mine')
+            }}>❓ {chat.question_count}</button>}
+        </div>}
         {chat && (awayFromBottom || page.nextCursor || (holdingUnread && atBottom)) && <button class="btn-secondary jump-bottom" type="button"
           data-progress={pillPct} data-below={belowCount} title="Перейти к концу истории"
           style={{ '--jump-clip': `${100 - pillPct}%` }}
