@@ -1703,6 +1703,14 @@ function App() {
   }
 
   useEffect(() => {
+    const syncViewportHeight = () => {
+      const height = Math.round(window.visualViewport?.height ?? window.innerHeight)
+      if (height > 0) document.documentElement.style.setProperty('--app-height', `${height}px`)
+    }
+    syncViewportHeight()
+    window.addEventListener('resize', syncViewportHeight)
+    window.visualViewport?.addEventListener('resize', syncViewportHeight)
+    window.visualViewport?.addEventListener('scroll', syncViewportHeight)
     const previous = sessionStorage.getItem(loginScreenKey)
     if (previous) signedOut(previous === 'proxy')
     else void refreshAccount()
@@ -1718,6 +1726,9 @@ function App() {
     window.addEventListener('cockpit:unauthorized', unauthorized)
     window.addEventListener('storage', accountChanged)
     return () => {
+      window.removeEventListener('resize', syncViewportHeight)
+      window.visualViewport?.removeEventListener('resize', syncViewportHeight)
+      window.visualViewport?.removeEventListener('scroll', syncViewportHeight)
       window.removeEventListener('cockpit:unauthorized', unauthorized)
       window.removeEventListener('storage', accountChanged)
     }

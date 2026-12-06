@@ -162,7 +162,7 @@ html,
 body {
   margin: 0;
   padding: 0;
-  height: 100dvh;
+  height: 100%;
   width: 100%;
   overflow: hidden;
   background: var(--bg-surface);
@@ -2564,7 +2564,16 @@ textarea:focus-visible,
   }
 }
 
-#app { width: 100%; height: 100dvh; display: flex; min-width: 0; min-height: 0; }
+#app {
+  position: fixed;
+  inset: 0;
+  width: 100%;
+  height: var(--app-height, 100%);
+  display: flex;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
 .stage1-form { display: flex; min-width: 0; gap: 8px; align-items: center; flex-wrap: wrap; }
 .stage1-form input, .stage1-form textarea, .stage1-form select {
   min-width: 0; max-width: 100%; padding: 8px; border: 1px solid var(--border-strong);
