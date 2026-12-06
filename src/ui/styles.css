@@ -611,20 +611,29 @@ textarea:focus-visible,
 }
 
 .chat-item.is-active {
-  background: var(--bg-surface);
-  border-color: var(--border);
-  box-shadow: var(--shadow-sm);
+  background: color-mix(in srgb, var(--accent) 14%, var(--bg-surface));
+  border-color: color-mix(in srgb, var(--accent) 65%, var(--border));
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent) 30%, transparent), var(--shadow-sm);
+}
+
+.chat-item.is-active:hover {
+  background: color-mix(in srgb, var(--accent) 18%, var(--bg-surface));
 }
 
 .chat-item.is-active::before {
   content: "";
   position: absolute;
   left: 0;
-  top: 10px;
-  bottom: 10px;
-  width: 3px;
-  border-radius: 0 3px 3px 0;
+  top: 4px;
+  bottom: 4px;
+  width: 4px;
+  border-radius: 0 4px 4px 0;
   background: var(--accent);
+}
+
+.chat-item.is-active .chat-item__title {
+  color: var(--accent);
+  font-weight: 700;
 }
 
 .chat-item__top,
