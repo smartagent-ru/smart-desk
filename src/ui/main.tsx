@@ -19,6 +19,7 @@ const documents = '.txt,.md,.json,.log,.csv,.pdf,.yaml,.yml,.xml'
 const images = 'image/png,image/jpeg,image/gif,image/webp'
 const sidebarCollapsedKey = 'cockpit.sidebarCollapsed'
 const collapsedGroupsKey = 'cockpit.collapsedChatGroups'
+const filterBarHiddenKey = 'cockpit.filterBarHidden'
 const clampWidth = (width: number) => Math.round(Math.max(136, Math.min(480, width)))
 const linkedChat = () => new URL(location.href).searchParams.get('chat')
 const emptyPage: HistoryPage = { messages: [], cursor: null, nextCursor: null, total: 0, afterCount: 0 }
@@ -135,6 +136,7 @@ function Workspace({ account, signOut, refreshAccount }: {
   const draggedChat = useRef<string>()
   const [dropTarget, setDropTarget] = useState<DropTarget>()
   const [sidebarCollapsed, setSidebarCollapsed] = useState(() => localStorage.getItem(sidebarCollapsedKey) === 'true')
+  const [filterBarHidden, setFilterBarHidden] = useState(() => localStorage.getItem(filterBarHiddenKey) === 'true')
   const [expandedMessages, setExpandedMessages] = useState(() => new Set<string>())
   const [sidebarWidth, setSidebarWidth] = useState(() => {
     const saved = Number(localStorage.getItem('cockpit.sidebarWidth'))
@@ -301,8 +303,9 @@ function Workspace({ account, signOut, refreshAccount }: {
   const running = Boolean(chat && isRunning(chat))
   const delegateCount = chat?.liveStatus?.delegates ?? 0
   const currentSeenSeq = Math.max(chat?.seenSeq ?? 0, page.seenSeq ?? 0)
+  const visibleMessages = page.messages.filter(entry => entry.receipt?.status !== 'queued' && entry.receipt?.status !== 'cancelled')
   const dividerIndex = sessionDivider?.chatId === id
-    ? page.messages.findIndex(entry => entry.seq > sessionDivider.afterSeq) : -1
+    ? visibleMessages.findIndex(entry => entry.seq > sessionDivider.afterSeq) : -1
   const activeQueue = queue?.chatId === id ? queue.value : undefined
   const syncedQueue = chat?.liveStatus?.queuedItems
   const belowCount = belowInDom + (page.afterCount ?? 0)
@@ -1148,6 +1151,13 @@ function Workspace({ account, signOut, refreshAccount }: {
                   {themes.map(([value, label]) => <button key={value} class={`theme-switch__btn${value === theme ? ' is-active' : ''}`}
                     aria-pressed={value === theme} onClick={() => setTheme(value)}>{label}</button>)}
                 </div>
+                <button onClick={() => {
+                  const next = !filterBarHidden
+                  setFilterBarHidden(next)
+                  localStorage.setItem(filterBarHiddenKey, String(next))
+                  if (next) setFilter('all')
+                  closeSidebarMenu()
+                }}>{filterBarHidden ? 'Показать фильтры чатов' : 'Скрыть фильтры чатов'}</button>
                 <button onClick={() => { void reloadSmartDesk() }}>Перезагрузить Smart Desk (сбросить кэш)</button>
                 <button disabled={leaving} onClick={() => { void leaveAccount() }}>
                   {account.viaProxy ? 'Войти' : 'Выйти'}</button>
@@ -1157,12 +1167,12 @@ function Workspace({ account, signOut, refreshAccount }: {
             </AnchoredPopover>}
           </div>
         </div>
-        <div class="sidebar__controls">
+        {!filterBarHidden && <div class="sidebar__controls">
           <div class="filter-pills" role="tablist" aria-label="Фильтр чатов">
             {filters.map(([value, name]) => <button key={value} role="tab" aria-selected={value === filter}
               class={`filter-pill${value === filter ? ' is-active' : ''}`} onClick={() => setFilter(value)}>{name}</button>)}
           </div>
-        </div>
+        </div>}
         <div class="chat-list" onDragLeave={event => {
           if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setDropTarget(undefined)
         }}>
@@ -1333,10 +1343,10 @@ function Workspace({ account, signOut, refreshAccount }: {
             {page.cursor && <button class="text-btn feed-nav" onClick={() => {
               void pageAround({ cursor: page.cursor! }, 'older').catch(report)
             }}>Загрузить предыдущие</button>}
-            {page.messages.map((entry, index) => {
+            {visibleMessages.map((entry, index) => {
               const day = date(entry.createdAt)
               return <Fragment key={entry.id}>
-                {(!index || date(page.messages[index - 1].createdAt) !== day) && <div class="day-divider"><span>{day}</span></div>}
+                {(!index || date(visibleMessages[index - 1].createdAt) !== day) && <div class="day-divider"><span>{day}</span></div>}
                 {index === dividerIndex && <div class="unread-divider" role="separator" aria-label="Новые сообщения"
                   title={`Непрочитанных при открытии: ${sessionDivider!.count}`}>Новые сообщения</div>}
                 <Message entry={entry} {...actions} read={entry.seq > 0 && entry.seq <= currentSeenSeq}
@@ -1355,7 +1365,7 @@ function Workspace({ account, signOut, refreshAccount }: {
             {page.nextCursor && <button class="text-btn feed-nav" onClick={() => {
               void pageAround({ after: page.nextCursor! }, 'newer').catch(report)
             }}>Загрузить следующие</button>}
-            {!delta && !page.messages.length && <div class="empty-feed">
+            {!delta && !visibleMessages.length && <div class="empty-feed">
               <span class="empty-feed__icon"><Icon name="bubble" size={25} /></span>
               <h2 class="empty-feed__title">{loading ? 'Загрузка…' : chat ? 'Пустая лента чата' : (canWrite ? 'Выберите или создайте чат' : 'Выберите чат')}</h2>
               {canWrite && !loading && chat && <p class="empty-feed__desc">{chat.images ? 'Напишите задачу или прикрепите изображение.' : 'Напишите задачу.'}</p>}
