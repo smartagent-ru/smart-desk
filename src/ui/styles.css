@@ -2682,6 +2682,18 @@ textarea:focus-visible,
   background: var(--bg-sidebar);
   font-size: 12px;
 }
+.waiting-queue__toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-1);
+  min-height: 36px;
+  padding: 0 var(--sp-1) 0 0;
+  color: inherit;
+  cursor: pointer;
+  flex: 1;
+  text-align: left;
+}
+.waiting-queue__toggle:hover { color: var(--accent); }
 .waiting-queue__items { max-height: min(144px, 18dvh); overflow-y: auto; margin: 0; padding: 0; }
 .waiting-queue__items li { border-top: 1px solid var(--border); }
 .waiting-queue__items li > span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }

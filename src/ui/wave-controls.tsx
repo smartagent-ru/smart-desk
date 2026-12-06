@@ -312,13 +312,26 @@ export function FolderControls({ folders, close, reload, report }: {
   </Modal>
 }
 
+const queueCollapsedKey = 'cockpit.queueCollapsed'
+
 export function WaitingQueue({ value, controls }: {
   value: QueueView
   controls?: { id: string; refresh: () => Promise<unknown>; report: (error: unknown) => void }
 }) {
   const [edit, setEdit] = useState<{ ticket: string; text: string } | null>(null)
   const [busy, setBusy] = useState(false)
+  const [collapsed, setCollapsed] = useState(() => {
+    try { return localStorage.getItem(queueCollapsedKey) === 'true' }
+    catch { return false }
+  })
   const selected = value.items.find(item => item.ticket === edit?.ticket)
+  function toggleCollapsed() {
+    setCollapsed(current => {
+      const next = !current
+      try { localStorage.setItem(queueCollapsedKey, String(next)) } catch {}
+      return next
+    })
+  }
   async function change(action: (id: string) => Promise<unknown>) {
     if (!controls) return
     setBusy(true)
@@ -328,15 +341,19 @@ export function WaitingQueue({ value, controls }: {
   }
   if (value.items.length === 0) return null
 
-  return <section class="waiting-queue" aria-label="Очередь сообщений">
+  return <section class={`waiting-queue${collapsed ? ' is-collapsed' : ''}`} aria-label="Очередь сообщений">
     <div class="wave-list-row">
-      <strong>Очередь ({value.items.length}){value.paused && ' · На паузе'}</strong>
+      <button type="button" class="waiting-queue__toggle" aria-expanded={!collapsed}
+        title={collapsed ? 'Развернуть очередь' : 'Свернуть очередь'} onClick={toggleCollapsed}>
+        <span aria-hidden="true">{collapsed ? '▸' : '▾'}</span>
+        <strong>Очередь ({value.items.length}){value.paused && ' · На паузе'}</strong>
+      </button>
       {controls && <button class="text-btn" disabled={busy}
         onClick={() => { void change(id => api.pauseQueue(id, !value.paused)) }}>
         {value.paused ? 'Возобновить очередь' : 'Пауза очереди'}
       </button>}
     </div>
-    <ol class="waiting-queue__items">
+    {!collapsed && <ol class="waiting-queue__items">
       {value.items.map(item => <li key={item.ticket} class="wave-list-row">
         <span title={item.text}>{item.urgent && '⚡ '}{item.text || 'Вложение'}</span>
         {controls && item.editable && <div class="wave-actions">
@@ -346,7 +363,7 @@ export function WaitingQueue({ value, controls }: {
             onClick={() => { void change(id => api.cancelQueued(id, item.ticket)) }}><Icon name="close" /></button>
         </div>}
       </li>)}
-    </ol>
+    </ol>}
     {edit && selected && <Modal title="Редактировать ожидающее сообщение" close={() => setEdit(null)}>
       <form class="wave-dialog__body" onSubmit={event => {
         event.preventDefault()
