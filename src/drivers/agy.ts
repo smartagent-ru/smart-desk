@@ -168,11 +168,12 @@ class AgySession implements DriverSession {
     let action = step.step_type === 'agent_response' ? 'Пишет ответ…' : 'Думает…'
     let label: string | undefined
     if (tool) {
-      const input = step.tool_input ?? step.tool_args ?? step.tool_arguments ?? step.input ?? step.arguments
-      const summary = step.toolSummary ?? step.tool_summary
+      const toolInfo = step.tool_info as Record<string, unknown> | undefined
+      const input = toolInfo?.parameters ?? step.tool_input ?? step.tool_args ?? step.tool_arguments ?? step.input ?? step.arguments
+      const summary = step.toolSummary ?? step.tool_summary ?? toolInfo?.summary
       const details = typeof input === 'string' && !summary ? input
         : { ...step, ...(typeof input === 'string' ? { command: input } : input as Record<string, unknown>), toolSummary: summary }
-      const name = typeof step.tool_name === 'string' ? step.tool_name : 'инструмент'
+      const name = typeof step.tool_name === 'string' ? step.tool_name : (typeof toolInfo?.name === 'string' ? toolInfo.name : 'инструмент')
       const formatted = formatToolActivity(name, details)
       const previous = index !== undefined ? turn.toolActions.get(index) : undefined
       action = previous && (name === 'инструмент' || formatted === formatToolActivity(name)) ? previous : formatted
