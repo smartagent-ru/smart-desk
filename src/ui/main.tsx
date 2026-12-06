@@ -168,7 +168,7 @@ function Workspace({ account, signOut, refreshAccount }: {
   const uploading = useRef(false)
   const [drawer, setDrawer] = useState(false)
   const [panel, setPanel] = useState<Tab | null>(null)
-  const [carryContext, setCarryContext] = useState(false)
+  const [carryContext, setCarryContext] = useState(true)
   const [dialog, setDialog] = useState<'new' | 'model' | null>(null)
   const [modelDriver, setModelDriver] = useState('all')
   const [context, setContext] = useState(false)
@@ -1476,7 +1476,7 @@ function Workspace({ account, signOut, refreshAccount }: {
             {chat && <div class="composer__toolbar-right">
               <button class="model-pill" aria-haspopup="dialog" aria-expanded={dialog === 'model'}
                 title={modelTitle} onClick={() => {
-                  setCarryContext(false)
+                  setCarryContext(true)
                   setModelDriver('all')
                   setDialog('model')
                 }}>

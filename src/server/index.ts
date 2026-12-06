@@ -591,7 +591,7 @@ export async function createServer(config: Config, driver?: Driver) {
     const { chat } = ownChat(request)
     const data = body(request)
     const { profileId, model, effort } = routeSettings(auth(request).account, data, chat)
-    await queue.changeProfile(chat.id, profileId, effort, model, data.carryContext === true)
+    await queue.changeProfile(chat.id, profileId, effort, model, data.carryContext !== false)
     return summary(chatById(db, chat.id)!, auth(request).account)
   })
   app.post('/api/models/bulk', async request => {
@@ -610,7 +610,7 @@ export async function createServer(config: Config, driver?: Driver) {
       const chat = chatById(db, id)
       if (!canRead(account, chat) || (account.role !== 'admin' && chat.owner !== user)) throw new HttpError(404, 'Chat not found')
     }
-    return queue.changeProfiles(ids, profileId, effort, model, false, true)
+    return queue.changeProfiles(ids, profileId, effort, model, data.carryContext !== false, true)
   })
   app.post('/api/chats/:id/restart', async request => {
     const { chat } = ownChat(request)
