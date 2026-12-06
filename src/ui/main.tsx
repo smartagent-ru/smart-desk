@@ -337,12 +337,11 @@ function Workspace({ account, signOut, refreshAccount }: {
     setChats(all => all.map(entry => entry.id === chatId ? { ...entry, ...patch } : entry))
   }
   function select(chatId: string, rememberPrevious = true) {
-    if (selected.current !== chatId && linkedChat() !== chatId) {
-      const url = new URL(location.href)
-      url.searchParams.delete('chat')
-      url.hash = ''
-      if (linkedChat() || location.hash) history.replaceState(null, '', url)
-    }
+    const url = new URL(location.href)
+    if (chatId) url.searchParams.set('chat', chatId)
+    else url.searchParams.delete('chat')
+    if (linkedChat() !== chatId) url.hash = ''
+    if (url.href !== location.href) history.replaceState(null, '', url)
     if (rememberPrevious && selected.current !== chatId && selected.current) {
       if (!pageRef.current.nextCursor) historyCache.current.set(selected.current, pageRef.current)
       if (historyCache.current.size > 12) historyCache.current.delete(historyCache.current.keys().next().value!)
