@@ -28,7 +28,8 @@ export function formatToolActivity(name: string, input?: ToolInput, full = false
   if (kind === 'command') {
     const command = field('command', 'CommandLine') ?? raw
     const summary = field('toolSummary', 'description')
-    return withDetail(label, full ? command ?? summary : (summary ?? command)?.split(/\r?\n/, 1)[0].slice(0, 90))
+    const live = (command ?? summary)?.replace(/\s+/g, ' ').trim().slice(0, 320)
+    return withDetail(label, full ? command ?? summary : live)
   }
   if (kind === 'codeSearch') {
     const pattern = field('pattern', 'Pattern', 'query', 'Query')

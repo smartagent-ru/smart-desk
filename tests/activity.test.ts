@@ -7,7 +7,7 @@ test('tool activity names and details are localized', () => {
     [['Read', 'read_file', 'view_file'], { file_path: '/workspace/src/main.tsx' }, 'Читает файл main.tsx'],
     [['Edit', 'edit_file', 'replace_file_content', 'multi_replace_file_content'], { TargetFile: 'src/ui.tsx' }, 'Правит файл ui.tsx'],
     [['Write', 'write_file', 'write_to_file'], 'src/output.json', 'Записывает файл output.json'],
-    [['Bash', 'run_command', 'exec_command', 'shell'], { command: 'npm run build\nnpm test' }, 'Выполняет команду: npm run build'],
+    [['Bash', 'run_command', 'exec_command', 'shell'], { command: 'npm run build\nnpm test' }, 'Выполняет команду: npm run build npm test'],
     [['Grep', 'grep_search', 'Glob', 'find_by_name', 'list_dir'], { pattern: '*.ts' }, 'Ищет в коде: *.ts'],
     [['WebSearch', 'search_web', 'WebFetch'], { query: 'документация' }, 'Ищет в интернете: документация'],
     [['Agent', 'invoke_subagent'], { Role: 'проверка сборки' }, 'Запускает помощника: проверка сборки']
@@ -21,9 +21,10 @@ test('tool activity names and details are localized', () => {
   assert.equal(formatToolActivity('Agent', { description: 'Проверка', Role: '' }), 'Запускает помощника: Проверка')
   assert.equal(formatToolActivity('fixture_tool'), 'Выполняет: fixture_tool')
   assert.equal(formatToolActivity('Bash', { toolSummary: 'Собирает проект', description: 'Сборка', command: 'npm run build' }),
-    'Выполняет команду: Собирает проект')
-  assert.equal(formatToolActivity('Bash', { description: 'Сборка', command: 'npm run build' }), 'Выполняет команду: Сборка')
-  assert.equal(formatToolActivity('Bash', 'x'.repeat(100)), 'Выполняет команду: ' + 'x'.repeat(90))
+    'Выполняет команду: npm run build')
+  assert.equal(formatToolActivity('Bash', { description: 'Сборка', command: 'npm run build' }), 'Выполняет команду: npm run build')
+  assert.equal(formatToolActivity('Bash', { toolSummary: 'Собирает проект' }), 'Выполняет команду: Собирает проект')
+  assert.equal(formatToolActivity('Bash', 'x'.repeat(400)), 'Выполняет команду: ' + 'x'.repeat(320))
   const command = 'npm run build\nnpm test -- ' + 'x'.repeat(180)
   assert.equal(formatToolActivity('Bash', { command, toolSummary: 'Сборка' }, true), 'Выполняет команду: ' + command)
   assert.equal(formatToolActivity('Read', { file_path: '/workspace/src/main.tsx' }, true), 'Читает файл /workspace/src/main.tsx')
