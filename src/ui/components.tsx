@@ -2,7 +2,7 @@ import { Marked } from 'marked'
 import { useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks'
 import { absoluteFilePath, fileLinkPath } from '../shared/protocol'
 import { estimateProgress } from '../core/activity'
-import type { AttachmentInfo, HistoryMessage, LiveStatus, Receipt } from '../shared/protocol'
+import type { AttachmentInfo, HistoryMessage, LiveStatus, ProcessProbe, Receipt } from '../shared/protocol'
 import { imageUrl } from './api'
 
 const paths = {
@@ -300,9 +300,17 @@ export function DelegateGear({ spinning = false }: { spinning?: boolean }) {
   </svg>
 }
 
-export function ProgressBar({ activity, now, stop }: {
+function relativeAgo(at: number | null | undefined, now: number) {
+  if (!at) return ''
+  const sec = Math.max(0, Math.floor((now - at) / 1000))
+  if (sec < 45) return 'сейчас'
+  if (sec < 3600) return `${Math.floor(sec / 60)}м назад`
+  return `${Math.floor(sec / 3600)}ч назад`
+}
+
+export function ProgressBar({ activity, now, stop, probe }: {
   activity: Pick<LiveStatus, 'action' | 'startedAt' | 'stepCount' | 'activeToolCount'>
-  now: number; stop?: () => void
+  now: number; stop?: () => void; probe?: ProcessProbe | null
 }) {
   const firstSeen = useRef(Date.now())
   const highest = useRef(0)
@@ -310,16 +318,32 @@ export function ProgressBar({ activity, now, stop }: {
   const elapsedMs = now - (startedAt ?? firstSeen.current)
   const pct = Math.max(highest.current, estimateProgress({ elapsedMs, stepCount, action }))
   highest.current = pct
-  return <div class="live-progress">
-    <div class="live-progress__main"><span class="pulse-dot" aria-hidden="true" />
-      <span class="live-progress__action" role="status" title={action}>{action}</span>
+  const showProbe = Boolean(probe && (probe.childCount > 0 || probe.outputLine || (probe.state === 'idle' && elapsedMs >= 60_000)))
+  const probeAt = probe ? Math.max(probe.lastChangeAt ?? 0, probe.outputUpdatedAt ?? 0) || null : null
+  const ago = relativeAgo(probeAt, now)
+  const probeDetail = probe?.outputLine || probe?.leafCommand || ''
+  const probeLabel = !probe ? '' : probe.state === 'active'
+    ? `Процесс идёт${ago ? ` · ${ago}` : ''}`
+    : probe.state === 'quiet'
+      ? `Процесс ждёт${ago ? ` · ${ago}` : ''}`
+      : `Нет активности${ago ? ` · ${ago}` : ''}`
+  return <div class={`live-progress${showProbe ? ' live-progress--with-probe' : ''}`}>
+    <div class="live-progress__row">
+      <div class="live-progress__main"><span class="pulse-dot" aria-hidden="true" />
+        <span class="live-progress__action" role="status" title={action}>{action}</span>
+      </div>
+      <span class="live-progress__meta" title={activeToolCount ? `Активные инструменты: ${activeToolCount}` : undefined}>
+        {stepCount > 0 && <span>Ход {stepCount} · </span>}
+        <span class="mono-num">{pct}%</span><span aria-hidden="true">·</span>
+        <span class="mono-num live-progress__timer">{duration(elapsedMs)}</span>
+      </span>
+      {stop && <button class="stop-btn" onClick={stop} aria-label="Остановить текущий ход"><span aria-hidden="true">■</span> Стоп</button>}
     </div>
-    <span class="live-progress__meta" title={activeToolCount ? `Активные инструменты: ${activeToolCount}` : undefined}>
-      {stepCount > 0 && <span>Ход {stepCount} · </span>}
-      <span class="mono-num">{pct}%</span><span aria-hidden="true">·</span>
-      <span class="mono-num live-progress__timer">{duration(elapsedMs)}</span>
-    </span>
-    {stop && <button class="stop-btn" onClick={stop} aria-label="Остановить текущий ход"><span aria-hidden="true">■</span> Стоп</button>}
+    {showProbe && probe && <div class={`live-progress__probe live-progress__probe--${probe.state}`}
+      title={[probeLabel, probe.leafCommand, probe.outputLine].filter(Boolean).join('\n')}>
+      <span class="live-progress__probe-status">{probe.state === 'idle' ? '⚠' : '●'} {probeLabel}</span>
+      {probeDetail && <span class="live-progress__probe-detail">{probeDetail}</span>}
+    </div>}
     <div class="live-progress__track" role="progressbar" aria-label="Прогноз выполнения хода" aria-valuenow={pct}>
       <div class="live-progress__bar" style={{ width: `${pct}%` }} />
     </div>

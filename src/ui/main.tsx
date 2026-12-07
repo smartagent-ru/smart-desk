@@ -1,7 +1,7 @@
 import { Fragment, render, type JSX } from 'preact'
 import { createPortal } from 'preact/compat'
 import { useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks'
-import type { Approval, AttachmentInfo, ChatSummary, DelegateRun, Draft, Folder, Goal, HistoryMessage, HistoryPage, JumpMode, LiveEvent, ProcessState, Progress, QueueView, QuotaWindow, Receipt, ScheduledMessage, Usage, UserProfile } from '../shared/protocol'
+import type { Approval, AttachmentInfo, ChatSummary, DelegateRun, Draft, Folder, Goal, HistoryMessage, HistoryPage, JumpMode, LiveEvent, ProcessProbe, ProcessState, Progress, QueueView, QuotaWindow, Receipt, ScheduledMessage, Usage, UserProfile } from '../shared/protocol'
 import { api, ApiError, imageUrl, type Profile } from './api'
 import { chatTime, date, DelegateGear, duration, fileLabel, fileUrl, Icon, isImageId, Message, MiniProgress, ProgressBar, time } from './components'
 import { Drafts, emptyDraft } from './drafts'
@@ -191,6 +191,7 @@ function Workspace({ account, signOut, refreshAccount }: {
   const [delegates, setDelegates] = useState<DelegateRun[]>([])
   const [delta, setDelta] = useState('')
   const [now, setNow] = useState(Date.now)
+  const [probe, setProbe] = useState<ProcessProbe | null>(null)
   const [sending, setSending] = useState(false)
   const [filePreview, setFilePreview] = useState<{ chatId: string; url: string | null; name: string } | null>(null)
   const [title, setTitle] = useState('')
@@ -645,6 +646,16 @@ function Workspace({ account, signOut, refreshAccount }: {
     const timer = window.setInterval(() => setNow(Date.now()), ticking ? 1000 : 30_000)
     return () => clearInterval(timer)
   }, [id, ticking, anyRunning])
+  useEffect(() => {
+    if (!id || !running) { setProbe(null); return }
+    let cancelled = false
+    const poll = () => {
+      void api.probe(id).then(data => { if (!cancelled) setProbe(data) }).catch(() => {})
+    }
+    const first = window.setTimeout(poll, 3000)
+    const timer = window.setInterval(poll, 15_000)
+    return () => { cancelled = true; window.clearTimeout(first); window.clearInterval(timer) }
+  }, [id, running, progress?.ticket])
   useEffect(() => {
     const box = input.current
     if (box) {
@@ -1311,13 +1322,19 @@ function Workspace({ account, signOut, refreshAccount }: {
             {chat?.bridgeEnabled && <span class="bridge-badge" title="Двусторонняя синхронизация со старым Пультом">⇄ Синхр.</span>}
             {chat && running && (() => {
               const stalledMin = stalledMinutes(chat, now)
+              const alive = probe?.state === 'active'
+              const stalled = stalledMin !== null && !alive
               return <>
-                <span class={`live-badge${stalledMin !== null ? ' live-badge--stalled' : ''}`}
-                  title={stalledMin !== null ? `Без новых шагов ${stalledMin} мин · ${liveAction(chat)}` : liveAction(chat)}>
-                  {stalledMin !== null ? <span aria-hidden="true">⚠</span> : <span class="pulse-dot" aria-hidden="true" />}
-                  <span class="live-badge__label">{stalledMin !== null ? `Ждёт ${stalledMin}м` : 'Работает'}</span>
+                <span class={`live-badge${stalled ? ' live-badge--stalled' : ''}`}
+                  title={stalled
+                    ? `Без новых шагов ${stalledMin} мин · ${liveAction(chat)}`
+                    : alive && (probe?.outputLine || probe?.leafCommand)
+                      ? `Процесс идёт · ${probe.outputLine || probe.leafCommand}`
+                      : liveAction(chat)}>
+                  {stalled ? <span aria-hidden="true">⚠</span> : <span class="pulse-dot" aria-hidden="true" />}
+                  <span class="live-badge__label">{stalled ? `Ждёт ${stalledMin}м` : alive && stalledMin !== null ? 'Процесс идёт' : 'Работает'}</span>
                 </span>
-                {stalledMin !== null && canWrite && progress && <button type="button" class="stalled-reset-btn"
+                {stalled && canWrite && progress && <button type="button" class="stalled-reset-btn"
                   title="Остановить застрявший ход и продолжить очередь"
                   onClick={() => { void api.stop(id, progress.ticket).catch(report) }}>Сбросить</button>}
               </>
@@ -1445,7 +1462,7 @@ function Workspace({ account, signOut, refreshAccount }: {
               ticket, text, urgent: false, editable: false, hasAttachments: false
             }))
           }} /> : null}
-        {activity && <ProgressBar key={`${progress?.ticket ?? id}:${activity.startedAt ?? ''}`} activity={activity} now={now}
+        {activity && <ProgressBar key={`${progress?.ticket ?? id}:${activity.startedAt ?? ''}`} activity={activity} now={now} probe={probe}
           stop={canWrite && progress ? () => { void api.stop(id, progress.ticket).catch(report) } : undefined} />}
         <TtsPlayer tts={tts} />
         {canWrite ? <footer class="composer-wrap"><div class="composer">

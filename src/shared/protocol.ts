@@ -65,6 +65,18 @@ export type DelegateRun = Omit<DelegateItem, 'status'> & {
   messageId?: string | null; finishedAt?: number | null; detail?: string | null
 }
 export type Progress = { ticket: string; startedAt: number; action: string; stepCount: number; activeToolCount: number }
+export type ProcessProbe = {
+  state: 'active' | 'quiet' | 'idle'
+  pid: number | null
+  childCount: number
+  leafCommand: string | null
+  cpuTicks: number
+  ioBytes: number
+  lastChangeAt: number | null
+  outputLine: string | null
+  outputUpdatedAt: number | null
+  checkedAt: number
+}
 export type Usage = { used: number; limit: number | null; updatedAt: number }
 export type ProcessState = 'warm' | 'closing' | 'asleep' | 'starting'
 export type LiveStatus = { state: 'running' | 'idle' | 'stopped'; label: string; action?: string; startedAt?: number

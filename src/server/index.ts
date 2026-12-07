@@ -17,6 +17,7 @@ import { Hub } from '../core/hub.js'
 import { Scheduler } from '../core/scheduler.js'
 import { Quotas } from '../core/quotas.js'
 import { Queue } from '../core/queue.js'
+import { probeProcess } from '../core/process-probe.js'
 import { LegacyPoller } from '../adapters/legacy-poller.js'
 import { readLegacyStatuses } from '../adapters/legacy-bridge.js'
 import { enqueueMail, resolveSession } from '../adapters/chat-send.js'
@@ -724,6 +725,12 @@ export async function createServer(config: Config, driver?: Driver) {
     const ticket = string(body(request).ticket, 100)
     if (!await queue.stop(chat.id, ticket)) throw new HttpError(409, 'Turn is no longer active')
     return { stopped: true, ticket }
+  })
+  app.get('/api/chats/:id/probe', async request => {
+    const { chat } = requireChat(request)
+    const info = queue.processInfo(chat.id)
+    if (!info) return null
+    return probeProcess(info)
   })
   app.post('/api/chats/:id/retry/:ticket', async (request, reply) => {
     const { chat, user } = requireChat(request)

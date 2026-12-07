@@ -1,4 +1,4 @@
-import type { Account, AttachmentInfo, BulkResult, ChatSummary, DelegateRun, Draft, Folder, Goal, HistoryMessage, HistoryPage, JumpMode, QueueView, Receipt, ScheduledMessage, NewUser, UserAccount, UserPatch, UserProfile } from '../shared/protocol'
+import type { Account, AttachmentInfo, BulkResult, ChatSummary, DelegateRun, Draft, Folder, Goal, HistoryMessage, HistoryPage, JumpMode, ProcessProbe, QueueView, Receipt, ScheduledMessage, NewUser, UserAccount, UserPatch, UserProfile } from '../shared/protocol'
 import type { TtsProviderInfo, TtsProviderInput, TtsSpeech } from '../shared/tts'
 
 export type Profile = { id: string; label: string; model: string | null; effort: string | null; driver: string; account: Account | null
@@ -80,6 +80,7 @@ export const api = {
   retry: (id: string, ticket: string, confirm: boolean) =>
     request<Receipt>(chat(id) + '/retry/' + encodeURIComponent(ticket), 'POST', { confirm }),
   stop: (id: string, ticket: string) => request(chat(id) + '/stop', 'POST', { ticket }),
+  probe: (id: string) => request<ProcessProbe | null>(chat(id) + '/probe'),
   draft: (id: string) => request<Draft>(chat(id) + '/draft'),
   saveDraft: (id: string, draft: Draft) => request<Draft>(chat(id) + '/draft', 'PUT', {
     revision: draft.revision, text: draft.text, quoteId: draft.quote?.messageId, attachments: draft.attachments

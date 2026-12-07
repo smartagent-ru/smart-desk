@@ -65,4 +65,5 @@ export interface DriverSession {
   close(): Promise<void>
   replyToApproval?(requestId: string, decision: ApprovalDecision): Promise<void>
   goal?(action: GoalAction): Promise<GoalSnapshot>
+  processInfo?(): { pid: number | null; nativeId?: string; home?: string }
 }

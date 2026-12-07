@@ -290,4 +290,8 @@ class AgySession implements DriverSession {
     await this.restarting
     this.stream.emit('end')
   }
+
+  processInfo() {
+    return { pid: this.current?.child.pid ?? null, nativeId: this.nativeId, home: this.spec.profile.env.HOME ?? process.env.HOME }
+  }
 }

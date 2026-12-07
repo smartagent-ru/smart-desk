@@ -366,6 +366,20 @@ export class Queue {
     return this.workers.get(chatId)?.active?.progress ?? null
   }
 
+  processInfo(chatId: string) {
+    const worker = this.workers.get(chatId)
+    const active = worker?.active
+    if (!active) return null
+    const info = worker.session?.processInfo?.()
+    return {
+      key: `${chatId}:${active.row.ticket}`,
+      pid: info?.pid ?? null,
+      nativeId: info?.nativeId ?? active.segment.native_id ?? undefined,
+      home: info?.home,
+      startedAt: active.progress.startedAt
+    }
+  }
+
   async stop(chatId: string, ticket: string) {
     const worker = this.workers.get(chatId)
     const active = worker?.active

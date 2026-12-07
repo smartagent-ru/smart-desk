@@ -174,4 +174,7 @@ class ClaudeSession implements DriverSession {
     if (this.turn) await this.interrupt(this.turn.id)
     this.output.close()
   }
+  processInfo() {
+    return { pid: this.turn?.io?.child.pid ?? null, nativeId: this.nativeId, home: this.spec.profile.env.HOME ?? process.env.HOME }
+  }
 }

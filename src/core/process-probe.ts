@@ -1,0 +1,267 @@
+import { closeSync, openSync, readdirSync, readFileSync, readSync, statSync } from 'node:fs'
+import { join } from 'node:path'
+import type { ProcessProbe } from '../shared/protocol.js'
+
+export type ProbeTarget = {
+  key: string
+  pid: number | null
+  nativeId?: string
+  home?: string
+  startedAt?: number
+}
+
+type ProcEntry = {
+  pid: number
+  ppid: number
+  cpuTicks: number
+  ioBytes: number
+  cmd: string
+  isHelper: boolean
+}
+
+type Snapshot = {
+  cpuTicks: number
+  ioBytes: number
+  childCount: number
+  leafCommand: string | null
+  outputUpdatedAt: number | null
+  lastChangeAt: number
+  firstSeenAt: number
+}
+
+const snapshots = new Map<string, Snapshot>()
+const MAX_SNAPSHOTS = 200
+const ACTIVE_WINDOW_MS = 5 * 60_000
+
+const HELPER_CMD = /mcp-client\.js|language_server|epmem-live/i
+const SHELL_WRAPPER = /^(?:\/(?:usr\/)?bin\/)?(?:ba|da|z)?sh(?:\s+-c)?$/i
+
+function readText(path: string): string | null {
+  try { return readFileSync(path, 'utf8') } catch { return null }
+}
+
+function parseStat(raw: string): { ppid: number; cpuTicks: number } | null {
+  const closeParen = raw.lastIndexOf(')')
+  if (closeParen < 0) return null
+  const fields = raw.slice(closeParen + 2).split(' ')
+  // fields[0]=state, [1]=ppid, [11]=utime, [12]=stime
+  const ppid = Number(fields[1])
+  const utime = Number(fields[11])
+  const stime = Number(fields[12])
+  if (!Number.isFinite(ppid)) return null
+  return { ppid, cpuTicks: (Number.isFinite(utime) ? utime : 0) + (Number.isFinite(stime) ? stime : 0) }
+}
+
+function parseIoBytes(raw: string | null): number {
+  if (!raw) return 0
+  let total = 0
+  for (const line of raw.split('\n')) {
+    if (line.startsWith('rchar:') || line.startsWith('wchar:')) {
+      const val = Number(line.split(':')[1]?.trim())
+      if (Number.isFinite(val)) total += val
+    }
+  }
+  return total
+}
+
+export function sanitizeCommand(cmdline: string): string {
+  // Collapse whitespace/newlines and strip inline heredoc script bodies or long tokens
+  const firstLine = cmdline.split(/\r?\n/)[0] ?? ''
+  const compact = firstLine.replace(/\s+/g, ' ').trim()
+  if (!compact) return ''
+  // Hide long inline scripts after `<<` or `-c "..."`
+  const trimmed = compact
+    .replace(/<<['"]?\w+['"]?.*$/, '')
+    .replace(/(--(?:token|key|secret|password|auth)[\s=]+)\S+/gi, '$1***')
+    .trim()
+  return trimmed.length > 96 ? trimmed.slice(0, 95) + '…' : trimmed
+}
+
+function readProcTable(): Map<number, ProcEntry> {
+  const table = new Map<number, ProcEntry>()
+  let entries: string[]
+  try { entries = readdirSync('/proc') } catch { return table }
+  for (const name of entries) {
+    if (!/^\d+$/.test(name)) continue
+    const pid = Number(name)
+    const statRaw = readText(`/proc/${name}/stat`)
+    if (!statRaw) continue
+    const stat = parseStat(statRaw)
+    if (!stat) continue
+    const cmdRaw = readText(`/proc/${name}/cmdline`)
+    const cmd = cmdRaw ? cmdRaw.replace(/\0+/g, ' ').trim() : ''
+    table.set(pid, {
+      pid,
+      ppid: stat.ppid,
+      cpuTicks: stat.cpuTicks,
+      ioBytes: 0,
+      cmd,
+      isHelper: HELPER_CMD.test(cmd)
+    })
+  }
+  return table
+}
+
+function collectDescendants(rootPid: number, table: Map<number, ProcEntry>): { entries: ProcEntry[]; leaf: ProcEntry | null } {
+  const byParent = new Map<number, ProcEntry[]>()
+  for (const entry of table.values()) {
+    let list = byParent.get(entry.ppid)
+    if (!list) { list = []; byParent.set(entry.ppid, list) }
+    list.push(entry)
+  }
+  const result: ProcEntry[] = []
+  let leaf: ProcEntry | null = null
+  let maxDepth = -1
+  const queue: { pid: number; depth: number }[] = [{ pid: rootPid, depth: 0 }]
+  const seen = new Set<number>([rootPid])
+  while (queue.length) {
+    const { pid, depth } = queue.shift()!
+    const children = byParent.get(pid)
+    if (!children) continue
+    for (const child of children) {
+      if (seen.has(child.pid)) continue
+      seen.add(child.pid)
+      if (child.isHelper) continue
+      child.ioBytes = parseIoBytes(readText(`/proc/${child.pid}/io`))
+      result.push(child)
+      const isWrapper = SHELL_WRAPPER.test(child.cmd.split(/\s+/)[0] ?? '') && (byParent.get(child.pid)?.length ?? 0) > 0
+      if (!isWrapper && depth + 1 >= maxDepth) {
+        maxDepth = depth + 1
+        leaf = child
+      }
+      queue.push({ pid: child.pid, depth: depth + 1 })
+    }
+  }
+  if (!leaf && result.length) leaf = result[result.length - 1]
+  return { entries: result, leaf }
+}
+
+function readTailLine(filePath: string): string | null {
+  let fd: number | null = null
+  try {
+    const st = statSync(filePath)
+    if (!st.size) return null
+    const readSize = Math.min(st.size, 4096)
+    const buf = Buffer.alloc(readSize)
+    fd = openSync(filePath, 'r')
+    readSync(fd, buf, 0, readSize, st.size - readSize)
+    const lines = buf.toString('utf8').split(/\r?\n/)
+    for (let i = lines.length - 1; i >= 0; i--) {
+      const clean = lines[i].replace(/\x1b\[[0-9;]*[a-zA-Z]/g, '').replace(/[\x00-\x1f]/g, ' ').replace(/\s+/g, ' ').trim()
+      if (!clean || /^Last progress:/i.test(clean) || /^Created At:/i.test(clean)) continue
+      return clean.length > 140 ? clean.slice(0, 139) + '…' : clean
+    }
+  } catch {
+    return null
+  } finally {
+    if (fd !== null) try { closeSync(fd) } catch {}
+  }
+  return null
+}
+
+function readAgyLiveOutput(home?: string, nativeId?: string, startedAt?: number): { line: string | null; updatedAt: number | null } {
+  if (!home || !nativeId || !/^[a-zA-Z0-9_-]+$/.test(nativeId)) return { line: null, updatedAt: null }
+  const base = join(home, '.gemini', 'antigravity-cli', 'brain', nativeId, '.system_generated')
+  const candidates: { path: string; mtimeMs: number }[] = []
+  const minTime = (startedAt ?? 0) - 5_000
+
+  try {
+    for (const dir of readdirSync(join(base, 'steps'))) {
+      const p = join(base, 'steps', dir, 'output.txt')
+      try {
+        const st = statSync(p)
+        if (st.isFile() && st.mtimeMs >= minTime) candidates.push({ path: p, mtimeMs: st.mtimeMs })
+      } catch {}
+    }
+  } catch {}
+
+  try {
+    for (const file of readdirSync(join(base, 'tasks'))) {
+      if (!file.endsWith('.log')) continue
+      const p = join(base, 'tasks', file)
+      try {
+        const st = statSync(p)
+        if (st.isFile() && st.mtimeMs >= minTime) candidates.push({ path: p, mtimeMs: st.mtimeMs })
+      } catch {}
+    }
+  } catch {}
+
+  candidates.sort((a, b) => b.mtimeMs - a.mtimeMs)
+  for (const cand of candidates.slice(0, 3)) {
+    const line = readTailLine(cand.path)
+    if (line) return { line, updatedAt: Math.floor(cand.mtimeMs) }
+  }
+  return { line: null, updatedAt: null }
+}
+
+export function probeProcess(target: ProbeTarget, now = Date.now()): ProcessProbe {
+  const { key, pid, nativeId, home, startedAt } = target
+  if (!pid || process.platform !== 'linux') {
+    return {
+      state: 'idle', pid, childCount: 0, leafCommand: null,
+      cpuTicks: 0, ioBytes: 0, lastChangeAt: null,
+      outputLine: null, outputUpdatedAt: null, checkedAt: now
+    }
+  }
+
+  const table = readProcTable()
+  const root = table.get(pid)
+  const { entries, leaf } = root ? collectDescendants(pid, table) : { entries: [], leaf: null }
+  const rootIo = root ? parseIoBytes(readText(`/proc/${pid}/io`)) : 0
+  const cpuTicks = (root?.cpuTicks ?? 0) + entries.reduce((sum, e) => sum + e.cpuTicks, 0)
+  const ioBytes = rootIo + entries.reduce((sum, e) => sum + e.ioBytes, 0)
+  const childCount = entries.length
+  const leafCommand = leaf ? sanitizeCommand(leaf.cmd) || null : null
+  const output = readAgyLiveOutput(home, nativeId, startedAt)
+
+  const prev = snapshots.get(key)
+  let lastChangeAt = prev?.lastChangeAt ?? (output.updatedAt ?? startedAt ?? now)
+  if (prev) {
+    const changed = cpuTicks > prev.cpuTicks || ioBytes > prev.ioBytes ||
+      childCount !== prev.childCount || leafCommand !== prev.leafCommand ||
+      (output.updatedAt !== null && output.updatedAt !== prev.outputUpdatedAt)
+    if (changed) lastChangeAt = now
+  } else if (output.updatedAt && output.updatedAt > lastChangeAt) {
+    lastChangeAt = output.updatedAt
+  }
+
+  if (snapshots.size >= MAX_SNAPSHOTS && !snapshots.has(key)) {
+    const oldest = snapshots.keys().next().value
+    if (oldest) snapshots.delete(oldest)
+  }
+  snapshots.set(key, {
+    cpuTicks, ioBytes, childCount, leafCommand,
+    outputUpdatedAt: output.updatedAt,
+    lastChangeAt,
+    firstSeenAt: prev?.firstSeenAt ?? now
+  })
+
+  const quietMs = now - Math.max(lastChangeAt, output.updatedAt ?? 0)
+  let state: ProcessProbe['state']
+  if (childCount > 0 && quietMs < ACTIVE_WINDOW_MS) {
+    state = 'active'
+  } else if (childCount > 0) {
+    state = 'quiet'
+  } else if (quietMs < ACTIVE_WINDOW_MS) {
+    state = 'active'
+  } else {
+    state = 'idle'
+  }
+
+  return {
+    state,
+    pid,
+    childCount,
+    leafCommand,
+    cpuTicks,
+    ioBytes,
+    lastChangeAt,
+    outputLine: output.line,
+    outputUpdatedAt: output.updatedAt,
+    checkedAt: now
+  }
+}
+
+export function clearProbeSnapshots() {
+  snapshots.clear()
+}
