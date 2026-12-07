@@ -155,7 +155,7 @@ export function lastTurnIssue(db: Db, chatId: string): 'interrupted' | 'failed' 
   const row = db.prepare(`SELECT q.status, q.outcome, m.row_id AS msg_seq
     FROM queue_items q JOIN messages m ON m.id=q.message_id
     WHERE q.chat_id=? AND q.status!='cancelled'
-    ORDER BY q.rowid DESC LIMIT 1`).get(chatId) as { status: string; outcome: string; msg_seq: number } | undefined
+    ORDER BY q.position DESC LIMIT 1`).get(chatId) as { status: string; outcome: string; msg_seq: number } | undefined
   if (!row) return null
   if (row.status === 'queued' || row.status === 'dispatching' || row.outcome === 'completed' || row.outcome === 'pending') return null
   const answered = db.prepare(`SELECT 1 FROM messages

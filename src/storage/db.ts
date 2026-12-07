@@ -170,6 +170,8 @@ const migrations: (string | ((db: DatabaseSync) => void))[] = [`
   );
 `, `
   CREATE INDEX IF NOT EXISTS messages_chat_user_seq ON messages(chat_id,row_id) WHERE role='user';
+`, `
+  CREATE INDEX IF NOT EXISTS queue_items_chat_noncancelled_pos ON queue_items(chat_id, position DESC) WHERE status!='cancelled';
 `]
 
 export function transaction<T>(db: DatabaseSync, run: () => T): T {
