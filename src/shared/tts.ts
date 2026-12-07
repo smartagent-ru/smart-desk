@@ -1,4 +1,4 @@
-export const ttsKinds = ['elevenlabs', 'openai-compat', 'browser'] as const
+export const ttsKinds = ['elevenlabs', 'openai-compat', 'gemini', 'browser'] as const
 export type TtsKind = typeof ttsKinds[number]
 export type TtsProviderInput = {
   name: string

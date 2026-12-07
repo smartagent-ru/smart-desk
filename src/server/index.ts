@@ -378,7 +378,7 @@ export async function createServer(config: Config, driver?: Driver) {
       speed: data.speed === undefined ? undefined : ttsSpeed(data.speed)
     }, AbortSignal.timeout(45_000))
     if (speech.kind === 'browser') return speech
-    return reply.type('audio/mpeg').send(speech.audio)
+    return reply.type(speech.contentType ?? 'audio/mpeg').send(speech.audio)
   })
   app.get('/api/auth/me', async request => {
     const { account, viaProxy } = auth(request)
