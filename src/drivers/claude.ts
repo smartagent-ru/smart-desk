@@ -25,7 +25,7 @@ export class ClaudeDriver implements Driver {
   }
 }
 
-type Turn = { id: string; io?: Stdio; staged: boolean; initialized?: boolean; stopped: boolean; accepted: boolean; text: string;
+type Turn = { id: string; compact: boolean; io?: Stdio; staged: boolean; initialized?: boolean; stopped: boolean; accepted: boolean; text: string;
   messages: Map<string, string>; tools: Set<string>; steps: Map<string, string>; messageId?: string; used?: number; terminal?: JsonFrame }
 
 class ClaudeSession implements DriverSession {
@@ -40,7 +40,7 @@ class ClaudeSession implements DriverSession {
 
   async send(input: TurnInput) {
     if (this.closed || this.turn) throw new Error('Claude session is unavailable')
-    const turn: Turn = { id: input.id, staged: false, stopped: false, accepted: false, text: '',
+    const turn: Turn = { id: input.id, compact: input.text.trim() === '/compact', staged: false, stopped: false, accepted: false, text: '',
       messages: new Map(), tools: new Set(), steps: new Map() }
     this.turn = turn
     const text = promptText(input)
@@ -158,8 +158,9 @@ class ClaudeSession implements DriverSession {
     const result = turn.terminal
     const text = [...turn.messages.values()].join('\n\n') || turn.text ||
       (result?.subtype === 'success' && typeof result.result === 'string' ? result.result : '')
+    const emptySilent = !turn.compact && !text.trim() && turn.steps.size === 0
     this.output.emit({ type: 'turnEnd', turnId: turn.id, text, safeToRetry: !turn.staged,
-      outcome: turn.stopped ? 'interrupted' : result?.subtype === 'success' && !result.is_error ? 'completed' : 'failed' })
+      outcome: turn.stopped ? 'interrupted' : result?.subtype === 'success' && !result.is_error && !emptySilent ? 'completed' : 'failed' })
   }
 
   async interrupt(turnId: string) {
