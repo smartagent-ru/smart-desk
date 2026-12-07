@@ -168,6 +168,8 @@ const migrations: (string | ((db: DatabaseSync) => void))[] = [`
     base_url TEXT, api_key TEXT, model TEXT, voice TEXT, speed REAL DEFAULT 1.0,
     is_default INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL
   );
+`, `
+  CREATE INDEX IF NOT EXISTS messages_chat_user_seq ON messages(chat_id,row_id) WHERE role='user';
 `]
 
 export function transaction<T>(db: DatabaseSync, run: () => T): T {
