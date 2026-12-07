@@ -1297,6 +1297,10 @@ function Workspace({ account, signOut, refreshAccount }: {
             <button class="text-btn" onClick={() => { void markSeen(id).catch(report) }}>Прочитано ({unreadCount})</button>
           </div>}
           <div class="chat-header__actions">
+            {chat && <button type="button" class="icon-btn" aria-label="Копировать ссылку на чат"
+              title="Копировать ссылку на чат" onClick={() => copyLink()}>
+              <Icon name="link" size={17} />
+            </button>}
             {canWrite && chat && <button class="icon-btn chat-menu-trigger" aria-label="Управление чатом"
               aria-haspopup="dialog" aria-expanded={Boolean(chatMenu)} title={chat.routerLocked ? 'Управление чатом · маршрут закреплён' : 'Управление чатом'}
               onClick={event => toggleChatMenu(event.currentTarget)}>

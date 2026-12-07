@@ -26,7 +26,8 @@ const paths = {
   filter: 'M3.5 5h13L11.5 10.5v4.5l-3 1.5v-6L3.5 5Z',
   refresh: 'M16.5 10a6.5 6.5 0 1 1-1.6-4.3M16.5 3.5v3.2h-3.2',
   swap: 'M4 7.5h11m0 0-2.5-2.5M15 7.5 12.5 10M16 12.5H5m0 0L7.5 10M5 12.5 7.5 15',
-  logout: 'M8 16.5H5a1.5 1.5 0 0 1-1.5-1.5V5A1.5 1.5 0 0 1 5 3.5h3m4.5 9.5 3.5-3-3.5-3M16 10H8'
+  logout: 'M8 16.5H5a1.5 1.5 0 0 1-1.5-1.5V5A1.5 1.5 0 0 1 5 3.5h3m4.5 9.5 3.5-3-3.5-3M16 10H8',
+  link: 'M8.5 11.5l3-3M10.5 6.5l1.4-1.4a3 3 0 1 1 4.2 4.2l-1.4 1.4M9.5 13.5l-1.4 1.4a3 3 0 1 1-4.2-4.2l1.4-1.4'
 } as const
 export function Icon({ name, size = 18 }: { name: keyof typeof paths; size?: number }) {
   return <svg viewBox="0 0 20 20" width={size} height={size} fill="none" stroke="currentColor"
