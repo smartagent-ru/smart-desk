@@ -18,7 +18,6 @@ type DropTarget = { folder: string | null; row?: string; after?: boolean }
 const documents = '.txt,.md,.json,.log,.csv,.pdf,.yaml,.yml,.xml'
 const images = 'image/png,image/jpeg,image/gif,image/webp'
 const sidebarCollapsedKey = 'cockpit.sidebarCollapsed'
-const collapsedGroupsKey = 'cockpit.collapsedChatGroups'
 const filterBarHiddenKey = 'cockpit.filterBarHidden'
 const clampWidth = (width: number) => Math.round(Math.max(136, Math.min(480, width)))
 const linkedChat = () => new URL(location.href).searchParams.get('chat')
@@ -107,6 +106,7 @@ function Workspace({ account, signOut, refreshAccount }: {
 }) {
   const { id: user, canWrite } = account
   const chatStorageKey = `cockpit.chat:${user}`
+  const collapsedGroupsKey = `cockpit.collapsedChatGroups:${user}`
   const [userManager, setUserManager] = useState(false)
   const [leaving, setLeaving] = useState(false)
   const mounted = useRef(true)
@@ -1190,7 +1190,7 @@ function Workspace({ account, signOut, refreshAccount }: {
           if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setDropTarget(undefined)
         }}>
           {groups.filter(group => !group.archive || group.entries.length).map(group => {
-            const collapsed = collapsedGroups[group.key] ?? group.archive
+            const collapsed = group.key === 'unfiled' && folders.length === 0 ? false : (collapsedGroups[group.key] ?? group.archive)
             const headingTarget = !group.archive && dropTarget?.folder === group.folder && !dropTarget.row
             return <section class="chat-group" key={group.key} aria-label={group.name}>
               <button class={`chat-group__heading${headingTarget ? ' is-drop-target' : ''}`} aria-expanded={!collapsed}
