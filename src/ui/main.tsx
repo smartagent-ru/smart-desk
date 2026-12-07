@@ -36,6 +36,15 @@ function statusLabel(chat: ChatSummary) {
 }
 const isRunning = (chat: ChatSummary) => Boolean(chat.progress) || chat.liveStatus?.state === 'running'
 const liveAction = (chat: ChatSummary) => chat.progress?.action || chat.liveStatus?.action || 'Думает…'
+const STALLED_TURN_MS = 10 * 60_000
+function stalledMinutes(chat: ChatSummary, now: number): number | null {
+  if (!isRunning(chat)) return null
+  const startedAt = chat.progress?.startedAt ?? chat.liveStatus?.startedAt
+  if (!startedAt) return null
+  const lastActivity = Math.max(startedAt, chat.usage?.updatedAt ?? 0)
+  const quiet = now - lastActivity
+  return quiet >= STALLED_TURN_MS ? Math.floor(quiet / 60_000) : null
+}
 
 function shortModelLabel(model?: string | null): string | null {
   const name = model?.trim().replace(/^[^:]+:\s*/, '').replace(/^(deepinfra-|claude-)/, '')
@@ -629,12 +638,13 @@ function Workspace({ account, signOut, refreshAccount }: {
     void refreshDelegates(id).catch(report)
   }, [id, panel])
   const ticking = running || (panel === 'delegates' && delegates.some(run => run.status === 'running'))
+  const anyRunning = chats.some(isRunning)
   useEffect(() => {
-    if (!ticking) return
+    if (!ticking && !anyRunning) return
     setNow(Date.now())
-    const timer = window.setInterval(() => setNow(Date.now()), 1000)
+    const timer = window.setInterval(() => setNow(Date.now()), ticking ? 1000 : 30_000)
     return () => clearInterval(timer)
-  }, [id, ticking])
+  }, [id, ticking, anyRunning])
   useEffect(() => {
     const box = input.current
     if (box) {
@@ -1215,6 +1225,7 @@ function Workspace({ account, signOut, refreshAccount }: {
                   const draggable = canWrite && entry.owner && !group.archive
                   const marker = dropTarget?.row === entry.id ? dropTarget.after ? ' is-drop-after' : ' is-drop-before' : ''
                   const active = isRunning(entry)
+                  const stalledMin = active ? stalledMinutes(entry, now) : null
                   const action = liveAction(entry)
                   const count = entry.liveStatus?.delegates ?? 0
                   const delegate = count > 0 ? entry.liveStatus?.delegateItems?.find(run => run.status === 'running') : undefined
@@ -1239,6 +1250,7 @@ function Workspace({ account, signOut, refreshAccount }: {
                         aria-current={entry.id === id ? 'page' : undefined}>
                       <span class="chat-item__top">
                         {active && <MiniProgress activity={{ ...(entry.progress ?? entry.liveStatus), action }} />}
+                        {stalledMin !== null && <span class="stalled-badge" title={`Без новых шагов ${stalledMin} мин · ${action}`} aria-label={`Ждёт ${stalledMin} мин`}>⚠ {stalledMin}м</span>}
                         <DelegateBadge count={count} />
                         {entry.unread_count > 0 && <span class="unread-badge" aria-label={`Непрочитанных: ${entry.unread_count}`}>{entry.unread_count}</span>}
                         {entry.question_count > 0 && <span class="question-badge" aria-label={`Нужен ваш ответ: ${entry.question_count}`}>❓ {entry.question_count}</span>}
@@ -1297,9 +1309,19 @@ function Workspace({ account, signOut, refreshAccount }: {
               {chat?.title ?? 'Smart Desk'}
             </h1>
             {chat?.bridgeEnabled && <span class="bridge-badge" title="Двусторонняя синхронизация со старым Пультом">⇄ Синхр.</span>}
-            {chat && running && <span class="live-badge" title={liveAction(chat)}>
-              <span class="pulse-dot" aria-hidden="true" /><span class="live-badge__label">Работает</span>
-            </span>}
+            {chat && running && (() => {
+              const stalledMin = stalledMinutes(chat, now)
+              return <>
+                <span class={`live-badge${stalledMin !== null ? ' live-badge--stalled' : ''}`}
+                  title={stalledMin !== null ? `Без новых шагов ${stalledMin} мин · ${liveAction(chat)}` : liveAction(chat)}>
+                  {stalledMin !== null ? <span aria-hidden="true">⚠</span> : <span class="pulse-dot" aria-hidden="true" />}
+                  <span class="live-badge__label">{stalledMin !== null ? `Ждёт ${stalledMin}м` : 'Работает'}</span>
+                </span>
+                {stalledMin !== null && canWrite && progress && <button type="button" class="stalled-reset-btn"
+                  title="Остановить застрявший ход и продолжить очередь"
+                  onClick={() => { void api.stop(id, progress.ticket).catch(report) }}>Сбросить</button>}
+              </>
+            })()}
             {chat?.activeGoal && <button class="goal-chip" onClick={() => setPanel('goal')}>Цель активна</button>}
           </div>
           {chat && unreadCount > 0 && <div class="chat-header__navigation">

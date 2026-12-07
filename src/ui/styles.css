@@ -825,6 +825,39 @@ textarea:focus-visible,
   line-height: 1.25;
 }
 .live-badge__label { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.live-badge--stalled {
+  background: var(--status-warn-bg);
+  color: var(--status-warn);
+}
+.stalled-badge {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 5px;
+  border-radius: var(--r-pill);
+  background: var(--status-warn-bg);
+  color: var(--status-warn);
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1.25;
+}
+.stalled-reset-btn {
+  flex-shrink: 0;
+  height: 22px;
+  padding: 0 8px;
+  border-radius: var(--r-pill);
+  border: 1px solid var(--status-warn);
+  background: var(--status-warn-bg);
+  color: var(--status-warn);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+.stalled-reset-btn:hover {
+  background: var(--status-warn);
+  color: #fff;
+}
 
 .delegate-badge {
   display: inline-flex;
