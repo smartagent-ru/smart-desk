@@ -8,7 +8,7 @@ const speedLabel = (speed: number) => `${speed === 1 ? '1.0' : speed}×`
 const kinds: Record<TtsKind, string> = { elevenlabs: 'ElevenLabs', 'openai-compat': 'OpenAI API', gemini: 'Google Gemini', browser: 'Браузер' }
 const testText = 'Здравствуйте! Так звучит голос в Smart Desk.'
 type Status = 'loading' | 'playing' | 'paused'
-type Preferences = { providerId?: string; speed?: number; autoplay?: boolean }
+type Preferences = { providerId?: string; speed?: number; autoplay?: boolean; defaultSeen?: string }
 type Reading = { id: string; text: string; automatic?: boolean }
 type Playback = Reading & {
   abort: AbortController
@@ -40,6 +40,10 @@ export function useTts(user: string, report: (error: unknown) => void) {
 
   function reload() {
     return loading.current ??= api.ttsProviders().then(items => {
+      const serverDefault = items.find(item => item.default)?.id
+      if (serverDefault && prefs.current.defaultSeen !== serverDefault) {
+        save({ providerId: undefined, defaultSeen: serverDefault })
+      }
       catalog.current = items
       setProviders(items)
       return items
