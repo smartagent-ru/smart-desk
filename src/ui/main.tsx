@@ -817,12 +817,21 @@ function Workspace({ account, signOut, refreshAccount }: {
       window.setTimeout(() => element?.classList.remove('is-highlighted'), 1500)
     })
   }
+  const [linkCopied, setLinkCopied] = useState(false)
+  const linkCopiedTimer = useRef<number | null>(null)
   function copy(text: string) { void navigator.clipboard.writeText(text).then(() => toast('Скопировано')).catch(report) }
   function copyLink(messageId?: string) {
     const url = new URL(location.href)
     url.searchParams.set('chat', id)
     url.hash = messageId ? `msg-${encodeURIComponent(messageId)}` : ''
-    copy(url.href)
+    void navigator.clipboard.writeText(url.href).then(() => {
+      toast(messageId ? 'Ссылка на сообщение скопирована' : 'Ссылка на чат скопирована')
+      if (!messageId) {
+        setLinkCopied(true)
+        if (linkCopiedTimer.current) window.clearTimeout(linkCopiedTimer.current)
+        linkCopiedTimer.current = window.setTimeout(() => setLinkCopied(false), 1600)
+      }
+    }).catch(report)
   }
   async function navigateMessages(direction: 'up' | 'down') {
     const chatId = selected.current
@@ -1297,9 +1306,10 @@ function Workspace({ account, signOut, refreshAccount }: {
             <button class="text-btn" onClick={() => { void markSeen(id).catch(report) }}>Прочитано ({unreadCount})</button>
           </div>}
           <div class="chat-header__actions">
-            {chat && <button type="button" class="icon-btn" aria-label="Копировать ссылку на чат"
-              title="Копировать ссылку на чат" onClick={() => copyLink()}>
-              <Icon name="link" size={17} />
+            {chat && <button type="button" class={`copy-link-btn${linkCopied ? ' is-copied' : ''}`}
+              aria-label="Копировать ссылку на чат" title="Копировать ссылку на чат" onClick={() => copyLink()}>
+              <Icon name={linkCopied ? 'check' : 'link'} size={15} />
+              <span class="copy-link-btn__label">{linkCopied ? 'Скопировано' : 'Ссылка'}</span>
             </button>}
             {canWrite && chat && <button class="icon-btn chat-menu-trigger" aria-label="Управление чатом"
               aria-haspopup="dialog" aria-expanded={Boolean(chatMenu)} title={chat.routerLocked ? 'Управление чатом · маршрут закреплён' : 'Управление чатом'}
@@ -1545,7 +1555,7 @@ function Workspace({ account, signOut, refreshAccount }: {
     {userManager && account.isAdmin && <UserManager chats={chats} close={() => setUserManager(false)} />}
     {ttsSettings && <TtsSettings tts={tts} isAdmin={account.isAdmin} close={() => setTtsSettings(false)} />}
     {chatMenu && chat && <ChatControls key={id} anchor={chatMenu} chat={chat} folders={folders}
-      close={() => setChatMenu(null)} changed={refreshList} copy={copy} copyLink={() => copyLink()}
+      close={() => setChatMenu(null)} changed={refreshList} copy={copy}
       compact={() => api.send(id, { clientMessageId: crypto.randomUUID(), text: '/compact', attachments: [] })}
       resumeQueue={activeQueue?.paused && !activeQueue.items.length ? async () => {
         await api.pauseQueue(id, false)

@@ -61,9 +61,9 @@ export function AnchoredPopover({ anchor, title, close, children, className = ''
     }}>{children}</div>
 }
 
-export function ChatControls({ anchor, chat, folders, close, changed, copy, copyLink, compact, resumeQueue, openSchedule, restarted, report }: {
+export function ChatControls({ anchor, chat, folders, close, changed, copy, compact, resumeQueue, openSchedule, restarted, report }: {
   anchor: HTMLElement; chat: ChatSummary; folders: Folder[]; close: () => void; changed: () => Promise<unknown>;
-  copy: (value: string) => void; copyLink: () => void; compact: () => Promise<unknown>; openSchedule: () => void; restarted: () => void;
+  copy: (value: string) => void; compact: () => Promise<unknown>; openSchedule: () => void; restarted: () => void;
   resumeQueue?: () => Promise<void>; report: (error: unknown) => void
 }) {
   const [title, setTitle] = useState(chat.title)
@@ -77,7 +77,7 @@ export function ChatControls({ anchor, chat, folders, close, changed, copy, copy
     setBusy(true)
     void action().then(changed).then(done).catch(report).finally(() => setBusy(false))
   }
-  return <AnchoredPopover anchor={anchor} title="Управление чатом" close={close}>
+  return <AnchoredPopover anchor={anchor} title="Управление чатом" close={close} className="chat-menu-popover">
     <div class="popover__header"><strong>Управление чатом</strong>
       <button class="icon-btn" aria-label="Закрыть" title="Закрыть" onClick={dismiss}><Icon name="close" /></button>
     </div>
@@ -86,7 +86,10 @@ export function ChatControls({ anchor, chat, folders, close, changed, copy, copy
         <button disabled={busy} onClick={() => {
           setTitle(chat.title)
           setEditing(editing === 'title' ? null : 'title')
-        }}>Переименовать чат</button>
+        }}>
+          <span class="menu-item__icon"><Icon name="edit" size={16} /></span>
+          <span>Переименовать чат</span>
+        </button>
         {editing === 'title' && <form class="stage1-form" onSubmit={event => {
           event.preventDefault()
           change(() => api.updateChat(chat.id, { title }), () => setEditing(null))
@@ -95,7 +98,10 @@ export function ChatControls({ anchor, chat, folders, close, changed, copy, copy
             onInput={event => setTitle(event.currentTarget.value)} />
           <button class="btn-primary" disabled={busy || !title.trim() || title === chat.title}>Переименовать</button>
         </form>}
-        {chat.owner && <button disabled={busy} onClick={() => setEditing(editing === 'folder' ? null : 'folder')}>Назначить папку</button>}
+        {chat.owner && <button disabled={busy} onClick={() => setEditing(editing === 'folder' ? null : 'folder')}>
+          <span class="menu-item__icon"><Icon name="folder" size={16} /></span>
+          <span>Назначить папку</span>
+        </button>}
         {editing === 'folder' && <label class="wave-field">Папка чата
           <select value={chat.folder ?? ''} disabled={busy} onChange={event => {
             const folder = event.currentTarget.value || null
@@ -106,33 +112,54 @@ export function ChatControls({ anchor, chat, folders, close, changed, copy, copy
           </select>
         </label>}
         <button disabled={busy} onClick={() => change(() => api.updateChat(chat.id, { pinned: !chat.pinned }), () => {})}>
-          <span aria-hidden="true">📎</span>{chat.pinned ? 'Открепить чат' : 'Закрепить чат'}
+          <span class="menu-item__icon"><Icon name="pin" size={16} /></span>
+          <span>{chat.pinned ? 'Открепить чат' : 'Закрепить чат'}</span>
         </button>
-        {chat.bridgeAvailable && <button disabled={busy} aria-pressed={chat.bridgeEnabled}
-          onClick={() => change(() => api.bridge(chat.id, !chat.bridgeEnabled))}>
-          <span aria-hidden="true">⇄</span>Синхронизация со старым Пультом ({chat.bridgeEnabled ? 'вкл' : 'выкл'})
+        {chat.bridgeAvailable && chat.bridgeEnabled && <button disabled={busy} aria-pressed={chat.bridgeEnabled}
+          onClick={() => change(() => api.bridge(chat.id, false))}>
+          <span class="menu-item__icon"><Icon name="swap" size={16} /></span>
+          <span>Отключить синхронизацию со старым Пультом</span>
         </button>}
         <button disabled={busy} aria-pressed={chat.routerLocked} onClick={() => change(() =>
           api.updateChat(chat.id, { routerLocked: !chat.routerLocked }), () => {})}>
-          <Icon name="lock" />{chat.routerLocked ? 'Снять замок маршрута' : 'Поставить замок маршрута'}
+          <span class="menu-item__icon"><Icon name="lock" size={16} /></span>
+          <span>{chat.routerLocked ? 'Снять замок маршрута' : 'Поставить замок маршрута'}</span>
         </button>
+        <div class="sidebar-menu__divider" role="separator" />
       </>}
-      <button onClick={() => { copy(chat.id); dismiss() }}>Скопировать ID</button>
-      <button onClick={() => { copyLink(); dismiss() }}>Копировать ссылку на чат</button>
-      <button disabled={busy} onClick={() => change(compact)}>Сжать контекст (/compact)</button>
-      {resumeQueue && <button disabled={busy} onClick={() => change(resumeQueue)}>Возобновить очередь</button>}
-      <button onClick={openSchedule}>Отложенная отправка</button>
+      <button onClick={() => { copy(chat.id); dismiss() }}>
+        <span class="menu-item__icon"><Icon name="copy" size={16} /></span>
+        <span>Скопировать ID</span>
+      </button>
+      <button disabled={busy} onClick={() => change(compact)}>
+        <span class="menu-item__icon"><Icon name="compress" size={16} /></span>
+        <span>Сжать контекст (/compact)</span>
+      </button>
+      {resumeQueue && <button disabled={busy} onClick={() => change(resumeQueue)}>
+        <span class="menu-item__icon"><Icon name="play" size={16} /></span>
+        <span>Возобновить очередь</span>
+      </button>}
+      <button onClick={openSchedule}>
+        <span class="menu-item__icon"><Icon name="clock" size={16} /></span>
+        <span>Отложенная отправка</span>
+      </button>
       {chat.canManage && <>
+        <div class="sidebar-menu__divider" role="separator" />
         <button disabled={busy} onClick={() => change(() => api.restart(chat.id), () => { restarted(); dismiss() })}>
-          Перезапустить процесс чата
+          <span class="menu-item__icon"><Icon name="refresh" size={16} /></span>
+          <span>Перезапустить процесс чата</span>
         </button>
         <button disabled={busy} onClick={() => change(() => api.updateChat(chat.id, { archived: !chat.archived }))}>
-          {chat.archived ? 'Восстановить из архива' : 'Архивировать'}
+          <span class="menu-item__icon"><Icon name="archive" size={16} /></span>
+          <span>{chat.archived ? 'Восстановить из архива' : 'Архивировать'}</span>
         </button>
-        <button class="danger-text" disabled={busy} onClick={() => {
+        <button class="menu-item--danger" disabled={busy} onClick={() => {
           if (editing === 'remove') change(() => api.deleteChat(chat.id))
           else setEditing('remove')
-        }}>{editing === 'remove' ? 'Подтвердить удаление' : 'Удалить чат'}</button>
+        }}>
+          <span class="menu-item__icon"><Icon name="trash" size={16} /></span>
+          <span>{editing === 'remove' ? 'Подтвердить удаление' : 'Удалить чат'}</span>
+        </button>
       </>}
     </div>
   </AnchoredPopover>
