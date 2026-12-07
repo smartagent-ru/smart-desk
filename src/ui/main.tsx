@@ -213,7 +213,7 @@ function Workspace({ account, signOut, refreshAccount }: {
   void draftVersion
 
   function readFromViewport() {
-    if (tts.player) { tts.stop(); return }
+    if (tts.player || tts.listening) { tts.stop(); return }
     const viewport = feed.current
     if (!viewport) return
     const { top, bottom } = viewport.getBoundingClientRect()
@@ -222,7 +222,20 @@ function Workspace({ account, signOut, refreshAccount }: {
       const box = document.getElementById(`msg-${entry.id}`)?.getBoundingClientRect()
       return box && box.bottom > top && box.top < bottom
     })
-    if (first >= 0) tts.readSequence(answers.slice(first))
+    const queue = (first >= 0 ? answers.slice(first) : []).map(entry => ({
+      id: entry.id, text: entry.text, createdAt: entry.createdAt
+    }))
+    tts.readSequence(queue, { follow: true })
+  }
+
+  function readFromMessage(messageId: string) {
+    if (tts.player?.id === messageId) { tts.stop(); return }
+    const answers = page.messages.filter(entry => entry.role === 'assistant' && entry.senderKind === 'agent' && entry.text.trim())
+    const idx = answers.findIndex(entry => entry.id === messageId)
+    if (idx < 0) return
+    tts.readSequence(answers.slice(idx).map(entry => ({
+      id: entry.id, text: entry.text, createdAt: entry.createdAt
+    })), { follow: true })
   }
 
   function toast(message: string) {
@@ -715,7 +728,7 @@ function Workspace({ account, signOut, refreshAccount }: {
       if (active) {
         if (message.role === 'assistant' && message.text && openedForTts.current &&
           !pageRef.current.messages.some(known => known.id === message.id)) {
-          tts.autoRead(message.id, message.text)
+          tts.autoRead(message.id, message.text, message.createdAt)
         }
         if (pageRef.current.nextCursor) void loadLatest(frame.chatId, undefined, true).catch(report)
         else append(message)
@@ -1403,7 +1416,7 @@ function Workspace({ account, signOut, refreshAccount }: {
                 {index === dividerIndex && <div class="unread-divider" role="separator" aria-label="Новые сообщения"
                   title={`Непрочитанных при открытии: ${sessionDivider!.count}`}>Новые сообщения</div>}
                 <Message entry={entry} {...actions} read={entry.seq > 0 && entry.seq <= currentSeenSeq}
-                  speaking={tts.player?.id === entry.id} speak={() => tts.toggle(entry.id, entry.text)}
+                  speaking={tts.player?.id === entry.id} speak={() => readFromMessage(entry.id)}
                   expanded={expandedMessages.has(entry.id)} toggleExpanded={() => {
                   setExpandedMessages(current => {
                     const next = new Set(current)
@@ -1428,8 +1441,15 @@ function Workspace({ account, signOut, refreshAccount }: {
         </section>
         {selectionQuote?.chatId === id && createPortal(<button ref={quoteButton} class="selection-quote" type="button"
           onMouseDown={event => event.preventDefault()} onClick={insertSelectionQuote}>❝ Цитировать</button>, document.body)}
-        {chat && (page.messages.length > 0 || chat.question_count > 0) && <div class="feed-jumps" role="group" aria-label="Навигация по сообщениям">
-          {(['up', 'down'] as const).map(direction => {
+        {chat && <div class="feed-jumps" role="group" aria-label="Навигация и озвучка">
+          <button type="button"
+            class={`icon-btn feed-speak-btn${tts.player || tts.listening ? ' is-active' : ''}${tts.listening && !tts.player ? ' is-waiting' : ''}`}
+            aria-label={tts.player || tts.listening ? 'Остановить озвучку' : 'Озвучить с текущего места и ждать новых'}
+            title={tts.listening && !tts.player ? 'Ждёт новых сообщений · нажмите, чтобы остановить' : tts.player ? 'Остановить озвучку' : 'Озвучить с текущего места вниз'}
+            aria-pressed={Boolean(tts.player || tts.listening)} onClick={readFromViewport}>
+            {tts.player || tts.listening ? '⏹' : '🔊'}
+          </button>
+          {(page.messages.length > 0 || chat.question_count > 0) && (['up', 'down'] as const).map(direction => {
             const label = jumpMode === 'questions'
               ? (direction === 'up' ? 'Предыдущий вопрос' : 'Следующий вопрос')
               : (direction === 'up' ? 'Предыдущее моё сообщение' : 'Следующее моё сообщение')
@@ -1523,8 +1543,6 @@ function Workspace({ account, signOut, refreshAccount }: {
                     stroke-dashoffset={65.97 * (1 - (pct ?? 0) / 100)} />
                 </svg><span class="context-ring__pct">{pct === null ? '—' : `${pct}%`}</span>
               </button>
-              {chat && <button class="icon-btn composer__speak" aria-label="Озвучить ответы агента"
-                title="Озвучить с текущего места" aria-pressed={Boolean(tts.player)} onClick={readFromViewport}>🔊</button>}
             </div>
             {chat && <div class="composer__toolbar-right">
               <button class="model-pill" aria-haspopup="dialog" aria-expanded={dialog === 'model'}

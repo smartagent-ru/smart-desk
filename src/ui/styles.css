@@ -2903,6 +2903,18 @@ textarea:focus-visible,
   color: var(--accent);
   background: var(--bg-surface);
 }
+.feed-jumps .feed-speak-btn.is-active {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: var(--accent-on);
+}
+.feed-jumps .feed-speak-btn.is-waiting {
+  animation: speak-wait-pulse 2.5s ease-in-out infinite;
+}
+@keyframes speak-wait-pulse {
+  0%, 100% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--accent) 45%, transparent); }
+  50% { box-shadow: 0 0 0 6px color-mix(in srgb, var(--accent) 0%, transparent); }
+}
 .feed-jumps .question-toggle {
   width: auto;
   padding: 0 7px;

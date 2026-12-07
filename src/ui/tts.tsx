@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'preact/hooks'
-import { prepareTtsText, splitTtsText, type TtsKind, type TtsProviderInfo, type TtsProviderInput } from '../shared/tts'
+import { formatSpeechTime, prepareTtsText, splitTtsText, type TtsKind, type TtsProviderInfo, type TtsProviderInput } from '../shared/tts'
 import { api } from './api'
 import { Modal } from './wave-controls'
 
@@ -9,7 +9,7 @@ const kinds: Record<TtsKind, string> = { elevenlabs: 'ElevenLabs', 'openai-compa
 const testText = 'Здравствуйте! Так звучит голос в Smart Desk.'
 type Status = 'loading' | 'playing' | 'paused'
 type Preferences = { providerId?: string; speed?: number; autoplay?: boolean; defaultSeen?: string }
-type Reading = { id: string; text: string; automatic?: boolean }
+type Reading = { id: string; text: string; createdAt?: number; automatic?: boolean }
 type Playback = Reading & {
   abort: AbortController
   status: Status
@@ -34,9 +34,58 @@ export function useTts(user: string, report: (error: unknown) => void) {
   const catalog = useRef<TtsProviderInfo[]>()
   const loading = useRef<Promise<TtsProviderInfo[]>>()
   const [player, setPlayer] = useState<{ id: string; status: Status }>()
+  const [listening, setListening] = useState(false)
+  const listeningRef = useRef(false)
+  const audioCtx = useRef<AudioContext | null>(null)
+  const waitTimer = useRef<number | null>(null)
   const [testError, setTestError] = useState('')
   const current = useRef<Playback>()
   const pending = useRef<Reading[]>([])
+
+  function ensureAudioCtx() {
+    if (typeof window === 'undefined') return null
+    const Ctor = window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext
+    if (!Ctor) return null
+    if (!audioCtx.current || audioCtx.current.state === 'closed') audioCtx.current = new Ctor()
+    if (audioCtx.current.state === 'suspended') void audioCtx.current.resume().catch(() => {})
+    return audioCtx.current
+  }
+
+  function playTone(wait: boolean) {
+    const ctx = ensureAudioCtx()
+    if (!ctx || ctx.state !== 'running') return
+    try {
+      const t = ctx.currentTime
+      const o = ctx.createOscillator()
+      const g = ctx.createGain()
+      o.onended = () => { o.disconnect(); g.disconnect() }
+      o.type = 'sine'
+      o.frequency.value = wait ? 440 : 660
+      g.gain.setValueAtTime(0, t)
+      g.gain.linearRampToValueAtTime(wait ? 0.014 : 0.018, t + 0.025)
+      g.gain.linearRampToValueAtTime(0, t + 0.12)
+      o.connect(g)
+      g.connect(ctx.destination)
+      o.start(t)
+      o.stop(t + 0.13)
+    } catch {}
+  }
+
+  function stopWaitTimer() {
+    if (waitTimer.current !== null) {
+      window.clearInterval(waitTimer.current)
+      waitTimer.current = null
+    }
+  }
+
+  function startWaitTimer() {
+    stopWaitTimer()
+    waitTimer.current = window.setInterval(() => {
+      if (!listeningRef.current) { stopWaitTimer(); return }
+      const st = current.current?.status
+      if (st !== 'playing' && st !== 'paused') playTone(true)
+    }, 2500)
+  }
 
   function reload() {
     return loading.current ??= api.ttsProviders().then(items => {
@@ -80,6 +129,9 @@ export function useTts(user: string, report: (error: unknown) => void) {
   }
 
   function stop() {
+    listeningRef.current = false
+    setListening(false)
+    stopWaitTimer()
     pending.current = []
     dispose()
   }
@@ -180,7 +232,10 @@ export function useTts(user: string, report: (error: unknown) => void) {
       if (!provider) { finish(playback, new Error('Выберите сервис озвучки')); return }
       playback.provider = provider
       playback.speed = prefs.current.speed ?? provider.speed
-      playback.chunks = splitTtsText(prepareTtsText(reading.text), provider.kind === 'browser' ? 230 : 2500)
+      const body = prepareTtsText(reading.text)
+      const prefix = reading.id === 'tts-test' ? '' : formatSpeechTime(reading.createdAt)
+      const spoken = [prefix, body].filter(Boolean).join(' ')
+      playback.chunks = splitTtsText(spoken, provider.kind === 'browser' ? 230 : 2500)
       if (playback.chunks.length) void advance(playback)
       else finish(playback, new Error('Нет текста для озвучки'))
     }
@@ -188,24 +243,32 @@ export function useTts(user: string, report: (error: unknown) => void) {
     else void reload().then(begin, error => finish(playback, error))
   }
 
-  function toggle(id: string, text: string) {
+  function toggle(id: string, text: string, createdAt?: number) {
     if (id === 'tts-test') setTestError('')
     const same = current.current?.id === id
     stop()
-    if (!same) start({ id, text })
+    if (!same) start({ id, text, createdAt })
   }
 
-  function readSequence(readings: Reading[]) {
+  function readSequence(readings: Reading[], options?: { follow?: boolean }) {
     stop()
+    const follow = Boolean(options?.follow)
+    if (follow) {
+      ensureAudioCtx()
+      listeningRef.current = true
+      setListening(true)
+      playTone(true)
+      startWaitTimer()
+    }
     const [first, ...rest] = readings
     if (!first) return
     pending.current = rest
     start(first)
   }
 
-  function autoRead(id: string, text: string) {
-    if (!prefs.current.autoplay || current.current?.id === id || pending.current.some(item => item.id === id)) return
-    const reading = { id, text, automatic: true }
+  function autoRead(id: string, text: string, createdAt?: number) {
+    if ((!prefs.current.autoplay && !listeningRef.current) || current.current?.id === id || pending.current.some(item => item.id === id)) return
+    const reading = { id, text, createdAt, automatic: true }
     if (current.current) pending.current.push(reading)
     else start(reading)
   }
@@ -252,7 +315,7 @@ export function useTts(user: string, report: (error: unknown) => void) {
   }, [])
 
   return { providers, reload, active: selected(providers), speed: preferences.speed ?? selected(providers)?.speed ?? 1,
-    autoplay: Boolean(preferences.autoplay), player, testError, toggle, readSequence, autoRead, stop, pauseOrResume, setSpeed,
+    autoplay: Boolean(preferences.autoplay), player, listening, testError, toggle, readSequence, autoRead, stop, pauseOrResume, setSpeed,
     select: (providerId: string) => save({ providerId }),
     setAutoplay: (autoplay: boolean) => {
       if (!autoplay) pending.current = pending.current.filter(item => !item.automatic)

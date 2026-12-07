@@ -7,7 +7,7 @@ import { test } from 'node:test'
 import { loadConfig } from '../src/core/config.js'
 import { prepareTtsText } from '../src/core/tts.js'
 import { createServer } from '../src/server/index.js'
-import { splitTtsText, type TtsProviderInfo } from '../src/shared/tts.js'
+import { formatSpeechTime, splitTtsText, type TtsProviderInfo } from '../src/shared/tts.js'
 import { openDb } from '../src/storage/db.js'
 import { TtsStorage } from '../src/storage/tts.js'
 import { fixture, scratch } from './helpers.mjs'
@@ -26,6 +26,23 @@ test('TTS prepares markdown, code, links and long paths for reading', () => {
   assert.equal(chunks.length, 2)
   assert.ok(chunks.every(part => part.length <= 2500))
   assert.equal(chunks.join(''), text)
+})
+
+test('TTS cleans IPs, service headers, UUIDs and formats Moscow speech time', () => {
+  const cleaned = prepareTtsText([
+    '🤖 Служба «agy»',
+    'Сервер 65.21.89.23 и ds-web работают (PID 12345, ticket: 842bb015-4617-4a25-911c-52dc995dac33, коммит e146e7f).',
+    '↩️ Ответ отправляйте ровно в чат-отправитель: chat-send abc123'
+  ].join('\n'))
+  assert.ok(cleaned.includes('сервер граберов'))
+  assert.ok(cleaned.includes('боевой сервер сайта'))
+  assert.ok(!cleaned.includes('65.21.89.23'))
+  assert.ok(!cleaned.includes('12345'))
+  assert.ok(!cleaned.includes('842bb015'))
+  assert.ok(!cleaned.includes('e146e7f'))
+  assert.ok(!cleaned.includes('chat-send'))
+  // 2026-12-07T15:24:00Z = 18:24 MSK
+  assert.equal(formatSpeechTime(Date.parse('2026-12-07T15:24:00Z')), 'Сообщение в восемнадцать часов двадцать четыре минуты.')
 })
 
 test('SQLite migration and provider CRUD survive reopening a database', async t => {
