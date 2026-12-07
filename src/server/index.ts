@@ -17,7 +17,7 @@ import { Hub } from '../core/hub.js'
 import { Scheduler } from '../core/scheduler.js'
 import { Quotas } from '../core/quotas.js'
 import { Queue } from '../core/queue.js'
-import { probeProcess } from '../core/process-probe.js'
+import { probeProcessAsync } from '../core/process-probe.js'
 import { LegacyPoller } from '../adapters/legacy-poller.js'
 import { readLegacyStatuses } from '../adapters/legacy-bridge.js'
 import { enqueueMail, resolveSession } from '../adapters/chat-send.js'
@@ -730,7 +730,7 @@ export async function createServer(config: Config, driver?: Driver) {
     const { chat } = requireChat(request)
     const info = queue.processInfo(chat.id)
     if (!info) return null
-    return probeProcess(info)
+    return probeProcessAsync(info)
   })
   app.post('/api/chats/:id/retry/:ticket', async (request, reply) => {
     const { chat, user } = requireChat(request)

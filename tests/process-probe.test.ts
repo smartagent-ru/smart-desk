@@ -4,7 +4,7 @@ import { spawn } from 'node:child_process'
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { clearProbeSnapshots, probeProcess, sanitizeCommand } from '../src/core/process-probe.js'
+import { clearProbeSnapshots, extractRemoteLog, probeProcess, sanitizeCommand } from '../src/core/process-probe.js'
 
 test('sanitizeCommand hides tokens and heredoc bodies', () => {
   assert.equal(sanitizeCommand('ssh ds-web cat > a.py <<\'PY\'\nprint(1)'), 'ssh ds-web cat > a.py')
@@ -38,6 +38,15 @@ test('probeProcess detects active child process and reads latest agy step output
     child.kill('SIGKILL')
     rmSync(home, { recursive: true, force: true })
   }
+})
+
+test('extractRemoteLog parses ssh host and safe log path', () => {
+  assert.deepEqual(
+    extractRemoteLog('ssh -o ConnectTimeout=8 -o BatchMode=yes ds-web \'LOG="/root/ds-support-backup-20261207/cleanup-20261207.log"\''),
+    { host: 'ds-web', logPath: '/root/ds-support-backup-20261207/cleanup-20261207.log' }
+  )
+  assert.equal(extractRemoteLog('python3 local.py /tmp/a.log'), null)
+  assert.equal(extractRemoteLog('ssh ds-web ls /etc/passwd'), null)
 })
 
 test('probeProcess reports idle when no pid is present', () => {

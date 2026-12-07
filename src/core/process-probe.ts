@@ -1,3 +1,4 @@
+import { execFile } from 'node:child_process'
 import { closeSync, openSync, readdirSync, readFileSync, readSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import type { ProcessProbe } from '../shared/protocol.js'
@@ -32,9 +33,86 @@ type Snapshot = {
 const snapshots = new Map<string, Snapshot>()
 const MAX_SNAPSHOTS = 200
 const ACTIVE_WINDOW_MS = 5 * 60_000
+const REMOTE_CACHE_TTL_MS = 45_000
+
+type RemoteLogCache = {
+  line: string | null
+  updatedAt: number | null
+  fetchedAt: number
+  inFlight?: Promise<void>
+}
+const remoteLogs = new Map<string, RemoteLogCache>()
 
 const HELPER_CMD = /mcp-client\.js|language_server|epmem-live/i
 const SHELL_WRAPPER = /^(?:\/(?:usr\/)?bin\/)?(?:ba|da|z)?sh(?:\s+-c)?$/i
+const SAFE_HOST = /^[a-zA-Z0-9][a-zA-Z0-9._@-]{0,127}$/
+const SAFE_LOG_PATH = /^\/[a-zA-Z0-9._/-]+\.log$/
+
+export function extractRemoteLog(cmdline: string): { host: string; logPath: string } | null {
+  if (!/\bssh\b/.test(cmdline)) return null
+  const logMatch = cmdline.match(/\/[a-zA-Z0-9._/-]+\.log\b/)
+  if (!logMatch || !SAFE_LOG_PATH.test(logMatch[0])) return null
+  // Tokenize the leading ssh invocation (first line before quotes/heredoc)
+  const head = (cmdline.split(/\r?\n/)[0] ?? '').slice(0, 400)
+  const tokens = head.match(/(?:[^\s'"]+|'[^']*'|"[^"]*")+/g) ?? []
+  const sshIdx = tokens.findIndex(t => t === 'ssh' || t.endsWith('/ssh'))
+  if (sshIdx < 0) return null
+  let host: string | null = null
+  const flagsWithArg = new Set(['-o', '-p', '-i', '-l', '-F', '-J', '-W', '-b', '-c', '-D', '-E', '-L', '-m', '-O', '-Q', '-R', '-S', '-w'])
+  for (let i = sshIdx + 1; i < tokens.length; i++) {
+    const tok = tokens[i]
+    if (tok === '--') { host = tokens[i + 1] ?? null; break }
+    if (flagsWithArg.has(tok)) { i++; continue }
+    if (tok.startsWith('-')) continue
+    host = tok
+    break
+  }
+  if (!host || !SAFE_HOST.test(host)) return null
+  return { host, logPath: logMatch[0] }
+}
+
+function cleanLogLine(raw: string): string | null {
+  const clean = raw.replace(/\x1b\[[0-9;]*[a-zA-Z]/g, '').replace(/[\x00-\x1f]/g, ' ').replace(/\s+/g, ' ').trim()
+  if (!clean || /^Last progress:/i.test(clean) || /^Created At:/i.test(clean)) return null
+  return clean.length > 140 ? clean.slice(0, 139) + '…' : clean
+}
+
+function fetchRemoteLog(host: string, logPath: string, now: number): Promise<void> {
+  const cacheKey = `${host}:${logPath}`
+  const existing = remoteLogs.get(cacheKey)
+  if (existing?.inFlight) return existing.inFlight
+  const remoteCmd = `stat -c %Y '${logPath}' 2>/dev/null; echo '---PROBE---'; tail -n 6 '${logPath}' 2>/dev/null`
+  const task = new Promise<void>(resolve => {
+    execFile('ssh', ['-o', 'ConnectTimeout=4', '-o', 'BatchMode=yes', host, remoteCmd], { timeout: 6000, maxBuffer: 16384 }, (err, stdout) => {
+      if (!err && stdout) {
+        const [meta, body = ''] = stdout.split('---PROBE---')
+        const mtimeSec = Number(meta?.trim().split(/\s+/)[0])
+        const updatedAt = Number.isFinite(mtimeSec) && mtimeSec > 0 ? mtimeSec * 1000 : null
+        const lines = body.split(/\r?\n/)
+        let line: string | null = null
+        for (let i = lines.length - 1; i >= 0; i--) {
+          const parsed = cleanLogLine(lines[i])
+          if (parsed) { line = parsed; break }
+        }
+        remoteLogs.set(cacheKey, { line, updatedAt, fetchedAt: Date.now() })
+      } else {
+        remoteLogs.set(cacheKey, {
+          line: existing?.line ?? null,
+          updatedAt: existing?.updatedAt ?? null,
+          fetchedAt: Date.now()
+        })
+      }
+      resolve()
+    })
+  })
+  remoteLogs.set(cacheKey, {
+    line: existing?.line ?? null,
+    updatedAt: existing?.updatedAt ?? null,
+    fetchedAt: existing?.fetchedAt ?? now,
+    inFlight: task
+  })
+  return task
+}
 
 function readText(path: string): string | null {
   try { return readFileSync(path, 'utf8') } catch { return null }
@@ -147,9 +225,9 @@ function readTailLine(filePath: string): string | null {
     readSync(fd, buf, 0, readSize, st.size - readSize)
     const lines = buf.toString('utf8').split(/\r?\n/)
     for (let i = lines.length - 1; i >= 0; i--) {
-      const clean = lines[i].replace(/\x1b\[[0-9;]*[a-zA-Z]/g, '').replace(/[\x00-\x1f]/g, ' ').replace(/\s+/g, ' ').trim()
-      if (!clean || /^Last progress:/i.test(clean) || /^Created At:/i.test(clean)) continue
-      return clean.length > 140 ? clean.slice(0, 139) + '…' : clean
+      const clean = cleanLogLine(lines[i])
+      if (!clean) continue
+      return clean
     }
   } catch {
     return null
@@ -212,7 +290,20 @@ export function probeProcess(target: ProbeTarget, now = Date.now()): ProcessProb
   const ioBytes = rootIo + entries.reduce((sum, e) => sum + e.ioBytes, 0)
   const childCount = entries.length
   const leafCommand = leaf ? sanitizeCommand(leaf.cmd) || null : null
-  const output = readAgyLiveOutput(home, nativeId, startedAt)
+  let output = readAgyLiveOutput(home, nativeId, startedAt)
+
+  const remoteTarget = leaf ? extractRemoteLog(leaf.cmd) : null
+  if (remoteTarget) {
+    const cacheKey = `${remoteTarget.host}:${remoteTarget.logPath}`
+    const cached = remoteLogs.get(cacheKey)
+    if (!cached || (!cached.inFlight && now - cached.fetchedAt >= REMOTE_CACHE_TTL_MS)) {
+      void fetchRemoteLog(remoteTarget.host, remoteTarget.logPath, now)
+    }
+    const fresh = remoteLogs.get(cacheKey)
+    if (fresh?.line && (!output.updatedAt || (fresh.updatedAt ?? 0) >= output.updatedAt)) {
+      output = { line: fresh.line, updatedAt: fresh.updatedAt }
+    }
+  }
 
   const prev = snapshots.get(key)
   let lastChangeAt = prev?.lastChangeAt ?? (output.updatedAt ?? startedAt ?? now)
@@ -262,6 +353,25 @@ export function probeProcess(target: ProbeTarget, now = Date.now()): ProcessProb
   }
 }
 
+export async function probeProcessAsync(target: ProbeTarget, now = Date.now()): Promise<ProcessProbe> {
+  const first = probeProcess(target, now)
+  if (!target.pid || process.platform !== 'linux') return first
+  // If an SSH remote log fetch just started and we have no remote line yet, wait briefly (up to 3s) for the first answer.
+  const table = readProcTable()
+  const root = table.get(target.pid)
+  const { leaf } = root ? collectDescendants(target.pid, table) : { leaf: null }
+  const remoteTarget = leaf ? extractRemoteLog(leaf.cmd) : null
+  if (remoteTarget) {
+    const cached = remoteLogs.get(`${remoteTarget.host}:${remoteTarget.logPath}`)
+    if (cached?.inFlight && !cached.line) {
+      await Promise.race([cached.inFlight, new Promise<void>(r => setTimeout(r, 3000))])
+      return probeProcess(target, Date.now())
+    }
+  }
+  return first
+}
+
 export function clearProbeSnapshots() {
   snapshots.clear()
+  remoteLogs.clear()
 }
