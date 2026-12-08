@@ -116,6 +116,7 @@ function Workspace({ account, signOut, refreshAccount }: {
   const { id: user, canWrite } = account
   const chatStorageKey = `cockpit.chat:${user}`
   const collapsedGroupsKey = `cockpit.collapsedChatGroups:${user}`
+  const reorderChatsKey = `cockpit.reorderChats:${user}`
   const [userManager, setUserManager] = useState(false)
   const [leaving, setLeaving] = useState(false)
   const mounted = useRef(true)
@@ -146,6 +147,7 @@ function Workspace({ account, signOut, refreshAccount }: {
   const [dropTarget, setDropTarget] = useState<DropTarget>()
   const [sidebarCollapsed, setSidebarCollapsed] = useState(() => localStorage.getItem(sidebarCollapsedKey) === 'true')
   const [filterBarHidden, setFilterBarHidden] = useState(() => localStorage.getItem(filterBarHiddenKey) === 'true')
+  const [reorderMode, setReorderMode] = useState(() => localStorage.getItem(reorderChatsKey) === 'true')
   const [expandedMessages, setExpandedMessages] = useState(() => new Set<string>())
   const [sidebarWidth, setSidebarWidth] = useState(() => {
     const saved = Number(localStorage.getItem('cockpit.sidebarWidth'))
@@ -1223,6 +1225,12 @@ function Workspace({ account, signOut, refreshAccount }: {
                   if (next) setFilter('all')
                   closeSidebarMenu()
                 }}><span class="menu-item__icon"><Icon name="filter" size={16} /></span><span>{filterBarHidden ? 'Показать фильтры чатов' : 'Скрыть фильтры чатов'}</span></button>
+                {canWrite && <button aria-pressed={reorderMode} onClick={() => {
+                  const next = !reorderMode
+                  setReorderMode(next)
+                  localStorage.setItem(reorderChatsKey, String(next))
+                  closeSidebarMenu()
+                }}><span class="menu-item__icon"><Icon name="swap" size={16} /></span><span>{reorderMode ? 'Выключить перетаскивание чатов' : 'Перетаскивание чатов'}</span></button>}
                 <button onClick={() => { void reloadSmartDesk() }}>
                   <span class="menu-item__icon"><Icon name="refresh" size={16} /></span><span>Перезагрузить Smart Desk (сбросить кэш)</span></button>
                 <div class="sidebar-menu__divider" role="separator" />
@@ -1259,7 +1267,7 @@ function Workspace({ account, signOut, refreshAccount }: {
               {!collapsed && group.entries.length > 0 && <div class="chat-group__list" role="list">
                 {group.entries.map(entry => {
                   const modelLabel = shortModelLabel(entry.model ?? entry.actualModel)
-                  const draggable = canWrite && entry.owner && !group.archive
+                  const draggable = reorderMode && canWrite && entry.owner && !group.archive
                   const marker = dropTarget?.row === entry.id ? dropTarget.after ? ' is-drop-after' : ' is-drop-before' : ''
                   const active = isRunning(entry)
                   const stalledMin = active ? stalledMinutes(entry, now) : null
