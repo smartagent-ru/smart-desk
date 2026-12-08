@@ -2805,7 +2805,57 @@ textarea:focus-visible,
 .msg__text p { white-space: pre-wrap; }
 .msg__text pre { margin: 0; }
 .msg__text a { text-decoration: underline; }
-.msg__text table { display: block; overflow: auto; }
+.msg__text .table-wrap {
+  max-width: 100%;
+  overflow-x: auto;
+  margin: 10px 0;
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  background: var(--bg-surface);
+}
+.msg__text table {
+  width: 100%;
+  border-collapse: collapse;
+  display: table;
+  font-size: 13px;
+  line-height: 1.45;
+  overflow-wrap: break-word;
+  word-break: normal;
+}
+.msg__text th,
+.msg__text td {
+  padding: 8px 12px;
+  text-align: left;
+  vertical-align: top;
+  border-bottom: 1px solid var(--border);
+  overflow-wrap: break-word;
+  word-break: normal;
+}
+.msg__text th + th,
+.msg__text td + td {
+  border-left: 1px solid var(--border);
+}
+.msg__text th {
+  font-weight: 600;
+  background: var(--bg-subtle);
+  color: var(--text-primary);
+  border-bottom: 1px solid var(--border-strong);
+  white-space: nowrap;
+}
+.msg__text tbody tr:nth-child(even) {
+  background: color-mix(in srgb, var(--bg-subtle) 45%, transparent);
+}
+.msg__text tbody tr:hover {
+  background: var(--bg-subtle);
+}
+.msg__text tbody tr:last-child td {
+  border-bottom: none;
+}
+.msg__text td code,
+.msg__text th code {
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
 .msg--streaming { opacity: .8; }
 .goal-form { flex-direction: column; align-items: stretch; }
 .goal-form textarea { flex: auto; width: 100%; resize: vertical; }

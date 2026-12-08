@@ -144,6 +144,19 @@ const markdown = new Marked({
     },
     code(token) {
       return `<div class="code-block"><div class="code-block__head"><span class="code-block__lang">${escape(token.lang ?? '')}</span><button type="button" class="code-block__copy" data-copy-code>Копировать</button></div><pre><code>${escape(token.text)}</code></pre></div>`
+    },
+    table(token) {
+      const header = token.header.map((cell, i) => {
+        const align = token.align[i] ? ` style="text-align:${token.align[i]}"` : ''
+        return `<th${align}>${this.parser.parseInline(cell.tokens)}</th>`
+      }).join('')
+      const body = token.rows.map(row =>
+        `<tr>${row.map((cell, i) => {
+          const align = token.align[i] ? ` style="text-align:${token.align[i]}"` : ''
+          return `<td${align}>${this.parser.parseInline(cell.tokens)}</td>`
+        }).join('')}</tr>`
+      ).join('')
+      return `<div class="table-wrap"><table><thead><tr>${header}</tr></thead>${body ? `<tbody>${body}</tbody>` : ''}</table></div>`
     }
   }
 })
