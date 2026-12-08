@@ -50,11 +50,16 @@ export class Stdio {
   readonly child: ChildProcessWithoutNullStreams
   readonly exited: Promise<number | null>
   private closing?: Promise<number | null>
+  private stderrBuffer = ''
   constructor(binary: string, args: string[], profile: Profile, line: (frame: JsonFrame) => void) {
     this.child = spawn(binary, args, { cwd: profile.cwd, env: cliEnv(profile), detached: process.platform !== 'win32' })
     this.child.on('error', () => {}) // close supplies the terminal notification.
     this.child.stdin.on('error', () => {})
-    this.child.stderr.resume()
+    this.child.stderr.on('error', () => {})
+    this.child.stderr.setEncoding('utf8')
+    this.child.stderr.on('data', (chunk: string) => {
+      this.stderrBuffer = (this.stderrBuffer + chunk).slice(-1024)
+    })
     this.exited = new Promise(resolve => this.child.once('close', resolve))
     createInterface({ input: this.child.stdout }).on('line', raw => {
       let value
@@ -62,6 +67,7 @@ export class Stdio {
       if (value && typeof value === 'object' && !Array.isArray(value)) line(value)
     })
   }
+  get stderrTail() { return this.stderrBuffer.trim() }
   write(frame: object) {
     return new Promise<void>((resolve, reject) => {
       this.child.stdin.write(JSON.stringify(frame) + '\n', error => error ? reject(error) : resolve())
