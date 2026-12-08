@@ -852,8 +852,21 @@ function Workspace({ account, signOut, refreshAccount }: {
     })
   }
   const [linkCopied, setLinkCopied] = useState(false)
+  const [copiedChatId, setCopiedChatId] = useState<string | null>(null)
   const linkCopiedTimer = useRef<number | null>(null)
+  const copiedChatTimer = useRef<number | null>(null)
   function copy(text: string) { void navigator.clipboard.writeText(text).then(() => toast('Скопировано')).catch(report) }
+  function copyChatLink(chatId: string) {
+    const url = new URL(location.href)
+    url.searchParams.set('chat', chatId)
+    url.hash = ''
+    void navigator.clipboard.writeText(url.href).then(() => {
+      toast('Ссылка на чат скопирована')
+      setCopiedChatId(chatId)
+      if (copiedChatTimer.current) window.clearTimeout(copiedChatTimer.current)
+      copiedChatTimer.current = window.setTimeout(() => setCopiedChatId(null), 1600)
+    }).catch(report)
+  }
   function copyLink(messageId?: string) {
     const url = new URL(location.href)
     url.searchParams.set('chat', id)
@@ -1292,6 +1305,13 @@ function Workspace({ account, signOut, refreshAccount }: {
                         {modelLabel && <span class="chat-item__model" title={modelLabel}>{modelLabel}</span>}
                         <time class="chat-item__time" dateTime={new Date(entry.updatedAt).toISOString()}>{chatTime(entry.updatedAt)}</time>
                       </span>
+                    </button>
+                    <button type="button"
+                      class={`chat-row__copy${copiedChatId === entry.id ? ' is-copied' : ''}`}
+                      aria-label={`Копировать ссылку на чат ${entry.title}`}
+                      title="Копировать ссылку на чат"
+                      onClick={event => { event.stopPropagation(); copyChatLink(entry.id) }}>
+                      <Icon name={copiedChatId === entry.id ? 'check' : 'link'} size={13} />
                     </button>
                   </div>
                 })}

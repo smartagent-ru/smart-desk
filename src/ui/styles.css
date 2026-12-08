@@ -657,6 +657,43 @@ textarea:focus-visible,
 }
 
 .chat-row > .chat-item { flex: 1; min-width: 0; }
+.chat-row__copy {
+  position: absolute;
+  top: 4px;
+  right: 5px;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--text-muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  opacity: 0.45;
+  cursor: pointer;
+  transition: opacity 0.12s ease, color 0.12s ease, background 0.12s ease, border-color 0.12s ease;
+}
+.chat-row:hover .chat-row__copy,
+.chat-row__copy:focus-visible {
+  opacity: 0.9;
+}
+.chat-row__copy:hover {
+  opacity: 1;
+  color: var(--accent);
+  background: var(--bg-subtle);
+  border-color: var(--border);
+}
+.chat-row__copy.is-copied {
+  opacity: 1;
+  color: var(--status-ok);
+  background: var(--status-ok-bg, var(--bg-subtle));
+  border-color: var(--status-ok);
+}
+.chat-item__top {
+  padding-right: 22px;
+}
 .chat-row__handle {
   flex: 0 0 21px;
   display: grid;
