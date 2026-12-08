@@ -5,7 +5,7 @@ import { Modal } from './wave-controls'
 
 const speeds = [0.8, 1, 1.25, 1.5, 1.75, 2]
 const speedLabel = (speed: number) => `${speed === 1 ? '1.0' : speed}×`
-const kinds: Record<TtsKind, string> = { elevenlabs: 'ElevenLabs', 'openai-compat': 'OpenAI API', gemini: 'Google Gemini', browser: 'Браузер' }
+const kinds: Record<TtsKind, string> = { elevenlabs: 'ElevenLabs', 'openai-compat': 'OpenAI API', gemini: 'Google Gemini', silero: 'Silero (локально)', browser: 'Браузер' }
 const testText = 'Здравствуйте! Так звучит голос в Smart Desk.'
 type Status = 'loading' | 'playing' | 'paused'
 type Preferences = { providerId?: string; speed?: number; autoplay?: boolean; defaultSeen?: string }

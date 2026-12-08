@@ -82,17 +82,21 @@ export class Tts {
 
     const eleven = provider.kind === 'elevenlabs'
     const gemini = provider.kind === 'gemini'
+    const silero = provider.kind === 'silero'
     if (eleven && !voice) throw new HttpError(400, 'Укажите ID голоса ElevenLabs')
     const base = (provider.baseUrl ?? (
       eleven ? 'https://api.elevenlabs.io/v1'
         : gemini ? 'https://generativelanguage.googleapis.com/v1beta'
-          : 'https://api.openai.com/v1'
+          : silero ? 'http://127.0.0.1:3031'
+            : 'https://api.openai.com/v1'
     )).replace(/\/+$/, '')
     const url = eleven
       ? `${base}/text-to-speech/${encodeURIComponent(voice!)}?output_format=mp3_44100_128`
       : gemini
         ? `${base}/models/${encodeURIComponent(provider.model || 'gemini-3.1-flash-tts-preview')}:generateContent`
-        : `${base}/audio/speech`
+        : silero
+          ? `${base}/tts`
+          : `${base}/audio/speech`
     const payload = eleven
       ? { text, model_id: provider.model || 'eleven_flash_v2_5', ...(speed !== 1 && { voice_settings: { speed } }) }
       : gemini
@@ -103,7 +107,9 @@ export class Tts {
               speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: voice || 'Orus' } } }
             }
           }
-        : { model: provider.model || 'tts-1', voice, input: text, speed, response_format: 'mp3' }
+        : silero
+          ? { text, speaker: voice || 'xenia', speed }
+          : { model: provider.model || 'tts-1', voice, input: text, speed, response_format: 'mp3' }
     const keys = await this.keys(provider)
     const attempts = keys.length ? keys : [undefined]
     let status: number | undefined
@@ -127,6 +133,13 @@ export class Tts {
               return { kind: 'audio' as const, audio: pcmToWav(raw, Number.isFinite(rate) ? rate : 24000), contentType: 'audio/wav' }
             }
             return { kind: 'audio' as const, audio: raw, contentType: inline.mimeType || 'audio/wav' }
+          }
+          if (silero) {
+            return {
+              kind: 'audio' as const,
+              audio: Buffer.from(await response.arrayBuffer()),
+              contentType: response.headers.get('content-type') || 'audio/wav'
+            }
           }
           return { kind: 'audio' as const, audio: Buffer.from(await response.arrayBuffer()), contentType: 'audio/mpeg' }
         }

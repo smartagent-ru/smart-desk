@@ -189,3 +189,46 @@ kind = "browser"
   assert.equal(removed.statusCode, 200)
   assert.equal((await app.inject({ url: providers, headers: viewer })).json<TtsProviderInfo[]>().length, 3)
 })
+
+test('TTS synthesizes audio via local Silero provider', async t => {
+  const { directory, clean } = await scratch()
+  const requests: { path?: string; method?: string; body: unknown }[] = []
+  const wav = Buffer.from('RIFF\x24\x00\x00\x00WAVEfmt ', 'latin1')
+  const mock = createHttpServer(async (request, reply) => {
+    const parts: Buffer[] = []
+    for await (const part of request) parts.push(part)
+    requests.push({ path: request.url, method: request.method, body: JSON.parse(Buffer.concat(parts).toString()) })
+    reply.writeHead(200, { 'Content-Type': 'audio/wav' }).end(wav)
+  })
+  mock.listen(0, '127.0.0.1')
+  await once(mock, 'listening')
+  t.after(async () => { mock.close(); mock.closeAllConnections(); await clean() })
+  const address = mock.address() as { port: number }
+  const configPath = join(directory, 'silero.toml')
+  await writeFile(configPath, `
+[[tts.providers]]
+id = "silero-local"
+name = "Silero"
+kind = "silero"
+base_url = "http://127.0.0.1:${address.port}/"
+default = true
+`)
+  const { app } = await createServer(loadConfig({ COCKPIT_CONFIG: configPath, COCKPIT_DATA_DIR: directory,
+    COCKPIT_AUTH_MODE: 'proxy', COCKPIT_AGY_BIN: fixture }))
+  t.after(() => app.close())
+  const admin = { 'x-cockpit-user': 'operator' }
+  const resDefault = await app.inject({ method: 'POST', url: '/api/tts/speak', headers: admin,
+    payload: { text: 'Привет Silero' } })
+  assert.equal(resDefault.statusCode, 200, resDefault.body)
+  assert.equal(resDefault.headers['content-type'], 'audio/wav')
+  assert.deepEqual(resDefault.rawPayload, wav)
+  const resCustom = await app.inject({ method: 'POST', url: '/api/tts/speak', headers: admin,
+    payload: { text: 'Другой голос', providerId: 'silero-local', voice: 'aidar', speed: 1.25 } })
+  assert.equal(resCustom.statusCode, 200, resCustom.body)
+  assert.equal(resCustom.headers['content-type'], 'audio/wav')
+  assert.deepEqual(resCustom.rawPayload, wav)
+  assert.deepEqual(requests, [
+    { path: '/tts', method: 'POST', body: { text: 'Привет Silero', speaker: 'xenia', speed: 1 } },
+    { path: '/tts', method: 'POST', body: { text: 'Другой голос', speaker: 'aidar', speed: 1.25 } }
+  ])
+})
