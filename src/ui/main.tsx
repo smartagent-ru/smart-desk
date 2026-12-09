@@ -161,7 +161,7 @@ function Workspace({ account, signOut, refreshAccount }: {
   const [scheduleMenu, setScheduleMenu] = useState<HTMLElement | null>(null)
   const [scheduled, setScheduled] = useState<{ chatId: string; items: ScheduledMessage[] }>()
   const scheduledRequest = useRef(0)
-  const [enterSends] = useState(() => localStorage.getItem('cockpit.enterSends') === 'true')
+  const [enterSends, setEnterSends] = useState(() => localStorage.getItem('cockpit.enterSends') === 'true')
   const [urgent, setUrgent] = useState(false)
   const [queue, setQueue] = useState<{ chatId: string; value: QueueView }>()
   const queueRequest = useRef(0)
@@ -1231,6 +1231,13 @@ function Workspace({ account, signOut, refreshAccount }: {
                   localStorage.setItem(reorderChatsKey, String(next))
                   closeSidebarMenu()
                 }}><span class="menu-item__icon"><Icon name="swap" size={16} /></span><span>{reorderMode ? 'Выключить перетаскивание чатов' : 'Перетаскивание чатов'}</span></button>}
+                {canWrite && <button aria-pressed={enterSends} onClick={() => {
+                  const next = !enterSends
+                  setEnterSends(next)
+                  localStorage.setItem('cockpit.enterSends', String(next))
+                  closeSidebarMenu()
+                  toast(next ? 'Отправка по Enter включена' : 'Отправка по Ctrl+Enter (Enter — перенос строки)')
+                }}><span class="menu-item__icon"><Icon name="send" size={16} /></span><span>{enterSends ? 'Отправка по Enter: вкл' : 'Отправка по Enter: выкл'}</span></button>}
                 <button onClick={() => { void reloadSmartDesk() }}>
                   <span class="menu-item__icon"><Icon name="refresh" size={16} /></span><span>Перезагрузить Smart Desk (сбросить кэш)</span></button>
                 <div class="sidebar-menu__divider" role="separator" />
