@@ -286,9 +286,15 @@ export function probeProcess(target: ProbeTarget, now = Date.now()): ProcessProb
   const root = table.get(pid)
   const { entries, leaf } = root ? collectDescendants(pid, table) : { entries: [], leaf: null }
   const rootIo = root ? parseIoBytes(readText(`/proc/${pid}/io`)) : 0
-  const cpuTicks = (root?.cpuTicks ?? 0) + entries.reduce((sum, e) => sum + e.cpuTicks, 0)
-  const ioBytes = rootIo + entries.reduce((sum, e) => sum + e.ioBytes, 0)
   const childCount = entries.length
+  // When child commands exist, track ONLY child CPU/IO so parent `agy` keepalive ticks
+  // cannot mask a dead-hung child process (e.g. stuck `docker exec` with 0% CPU).
+  const cpuTicks = childCount > 0
+    ? entries.reduce((sum, e) => sum + e.cpuTicks, 0)
+    : (root?.cpuTicks ?? 0)
+  const ioBytes = childCount > 0
+    ? entries.reduce((sum, e) => sum + e.ioBytes, 0)
+    : rootIo
   const leafCommand = leaf ? sanitizeCommand(leaf.cmd) || null : null
   let output = readAgyLiveOutput(home, nativeId, startedAt)
 
