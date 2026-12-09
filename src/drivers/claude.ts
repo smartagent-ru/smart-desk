@@ -30,12 +30,6 @@ type Turn = { id: string; compact: boolean; content: ContentBlock[]; attempt: nu
   io?: Stdio; staged: boolean; initialized?: boolean; stopped: boolean; accepted: boolean; text: string;
   messages: Map<string, string>; tools: Set<string>; steps: Map<string, string>; messageId?: string; used?: number; terminal?: JsonFrame }
 
-function sanitizeStderr(raw: string): string {
-  return raw
-    .replace(/(?:sk-[A-Za-z0-9_-]{8,}|Bearer\s+[A-Za-z0-9._-]+|(?:api[_-]?key|token|secret|password)\s*[:=]\s*\S+)/gi, '[REDACTED]')
-    .slice(-400)
-}
-
 class ClaudeSession implements DriverSession {
   private readonly output: DriverEvents
   readonly events
@@ -206,7 +200,8 @@ class ClaudeSession implements DriverSession {
     }
     this.turn = undefined
     if (outcome === 'failed') {
-      const stderr = sanitizeStderr(turn.io?.stderrTail ?? '')
+      const stderrIo = io ?? turn.io
+      const stderrClass = stderrIo?.stderrClass ?? null
       console.warn('[claude] turn failed', {
         chatId: this.spec.chatId,
         turnId: turn.id,
@@ -214,7 +209,8 @@ class ClaudeSession implements DriverSession {
         subtype: result?.subtype ?? null,
         is_error: result?.is_error ?? null,
         exitCode: exitCode ?? null,
-        ...(stderr ? { stderr } : {}),
+        stderrBytes: stderrIo?.stderrBytes ?? 0,
+        ...(stderrClass ? { stderrClass } : {}),
       })
     }
     this.output.emit({ type: 'turnEnd', turnId: turn.id, text, safeToRetry: !turn.staged, outcome })

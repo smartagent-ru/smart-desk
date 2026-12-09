@@ -44,21 +44,35 @@ export class DriverEvents {
   close() { this.stream.emit('end') }
 }
 
+export type StderrClass = 'rate_limit' | 'auth' | 'timeout' | 'network' | 'server_error'
+
+function classifyStderrChunk(text: string): StderrClass | null {
+  if (/\b429\b|rate[-_ ]?limit|too many requests|overloaded/i.test(text)) return 'rate_limit'
+  if (/\b(?:401|403)\b|unauthori[sz]ed|forbidden|invalid[_ ]?(?:api[_ ]?key|token)|auth(?:entication|orization)?\s+(?:failed|error|required)/i.test(text)) return 'auth'
+  if (/timed?\s*out|etimedout|timeout|\b(?:408|504)\b/i.test(text)) return 'timeout'
+  if (/econnrefused|econnreset|enotfound|ehostunreach|enetunreach|eai_again|socket hang up|network\s+error|fetch failed/i.test(text)) return 'network'
+  if (/\b50[023]\b|internal server error|bad gateway|service unavailable/i.test(text)) return 'server_error'
+  return null
+}
+
 // JSON values from the CLI are inspected at the dispatch boundary of each adapter.
 export type JsonFrame = Record<string, any>
 export class Stdio {
   readonly child: ChildProcessWithoutNullStreams
   readonly exited: Promise<number | null>
   private closing?: Promise<number | null>
-  private stderrBuffer = ''
+  private _stderrBytes = 0
+  private _stderrClass: StderrClass | null = null
   constructor(binary: string, args: string[], profile: Profile, line: (frame: JsonFrame) => void) {
     this.child = spawn(binary, args, { cwd: profile.cwd, env: cliEnv(profile), detached: process.platform !== 'win32' })
     this.child.on('error', () => {}) // close supplies the terminal notification.
     this.child.stdin.on('error', () => {})
     this.child.stderr.on('error', () => {})
-    this.child.stderr.setEncoding('utf8')
-    this.child.stderr.on('data', (chunk: string) => {
-      this.stderrBuffer = (this.stderrBuffer + chunk).slice(-1024)
+    this.child.stderr.on('data', (chunk: Buffer | string) => {
+      this._stderrBytes += typeof chunk === 'string' ? Buffer.byteLength(chunk) : chunk.length
+      if (this._stderrClass === null) {
+        this._stderrClass = classifyStderrChunk(typeof chunk === 'string' ? chunk : chunk.toString('utf8'))
+      }
     })
     this.exited = new Promise(resolve => this.child.once('close', resolve))
     createInterface({ input: this.child.stdout }).on('line', raw => {
@@ -67,7 +81,8 @@ export class Stdio {
       if (value && typeof value === 'object' && !Array.isArray(value)) line(value)
     })
   }
-  get stderrTail() { return this.stderrBuffer.trim() }
+  get stderrBytes() { return this._stderrBytes }
+  get stderrClass() { return this._stderrClass }
   write(frame: object) {
     return new Promise<void>((resolve, reject) => {
       this.child.stdin.write(JSON.stringify(frame) + '\n', error => error ? reject(error) : resolve())

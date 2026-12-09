@@ -30,7 +30,8 @@ for await (const line of createInterface({ input: process.stdin })) {
   write({ type: 'system', subtype: 'init', model: 'synthetic-claude' })
 
   if (mode === 'fail-zero-usage') {
-    process.stderr.write('transient error Authorization: Bearer secret-token-123\\n')
+    const padding = 'x'.repeat(2100)
+    process.stderr.write('HTTP 429 Too Many Requests {"password":"synthetic-json-pass-999","api_key":"synthetic-json-key-888"} Authorization: Bearer secret-token-123 ' + padding + '\\n')
     write({
       type: 'result',
       subtype: 'error_during_execution',
@@ -109,7 +110,7 @@ async function runSingleTurn(scriptPath: string, profile: Profile, text: string)
   return events
 }
 
-test('failed/empty turn with usage=0 does not emit usage: 0 and logs sanitized diagnostic', async t => {
+test('failed/empty turn with usage=0 does not emit usage: 0 and logs allowlisted diagnostic', async t => {
   const { directory, clean } = await scratch()
   t.after(clean)
   const { scriptPath, statePath } = await makeFakeClaude(directory)
@@ -137,9 +138,14 @@ test('failed/empty turn with usage=0 does not emit usage: 0 and logs sanitized d
   assert.equal(payload.subtype, 'error_during_execution')
   assert.equal(payload.is_error, true)
   assert.equal(payload.attempt, 1)
-  assert.equal(typeof payload.stderr, 'string')
-  assert.ok(!(payload.stderr as string).includes('secret-token-123'), 'must redact secrets from stderr')
-  assert.ok((payload.stderr as string).includes('[REDACTED]'))
+  assert.equal(payload.stderr, undefined)
+  assert.equal(payload.stderrClass, 'rate_limit')
+  assert.equal(typeof payload.stderrBytes, 'number')
+  assert.ok((payload.stderrBytes as number) > 2048)
+  const serialized = JSON.stringify(payload)
+  assert.ok(!serialized.includes('synthetic-json-pass-999'), 'must not leak JSON password')
+  assert.ok(!serialized.includes('synthetic-json-key-888'), 'must not leak JSON api_key')
+  assert.ok(!serialized.includes('secret-token-123'), 'must not leak bearer token')
 })
 
 test('/compact turn with usage=0 still emits usage: 0', async t => {
