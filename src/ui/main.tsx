@@ -11,6 +11,7 @@ import { autoSeen } from './seen'
 import { applyOlderPage, computeOlderScrollTop, mergeHistoryMessages, shouldAutoLoadOlder, type OlderScrollAnchor } from './history-paging'
 import { TtsPlayer, TtsSettings, useTts } from './tts'
 import { detectNotificationSound, playNotificationSound, unlockNotificationSound } from './notify-sound'
+import { selectLiveSectionChats } from './live-section'
 import './styles.css'
 
 type Theme = 'auto' | 'light' | 'dark'
@@ -1168,11 +1169,29 @@ function Workspace({ account, signOut, refreshAccount }: {
     !query || `${chat.title} ${chat.preview}`.toLowerCase().includes(query)
   ) && (filter === 'all' || (filter === 'running' && (isRunning(chat) || (chat.liveStatus?.delegates ?? 0) > 0)) || (filter === 'unread' && chat.unread) ||
     (filter === 'asleep' && chat.sleeping)))
-  const groups = [
+  const liveSection = selectLiveSectionChats(shown, isRunning)
+  const groups: {
+    key: string
+    folder: string | null
+    name: string
+    entries: ChatSummary[]
+    archive: boolean
+    virtual: boolean
+    needReplyCount?: number
+  }[] = [
+    ...(liveSection.entries.length > 0 ? [{
+      key: 'live_now',
+      folder: null,
+      name: 'Сейчас',
+      entries: liveSection.entries,
+      archive: false,
+      virtual: true,
+      needReplyCount: liveSection.needReplyCount
+    }] : []),
     ...folders.map(folder => ({ key: `folder:${folder.id}`, folder: folder.id, name: folder.name,
-      entries: shown.filter(entry => !entry.archived && entry.folder === folder.id), archive: false })),
-    { key: 'unfiled', folder: null, name: 'Без папки', entries: shown.filter(entry => !entry.archived && !entry.folder), archive: false },
-    { key: 'archive', folder: null, name: 'Архив', entries: shown.filter(entry => entry.archived), archive: true }
+      entries: shown.filter(entry => !entry.archived && entry.folder === folder.id), archive: false, virtual: false })),
+    { key: 'unfiled', folder: null, name: 'Без папки', entries: shown.filter(entry => !entry.archived && !entry.folder), archive: false, virtual: false },
+    { key: 'archive', folder: null, name: 'Архив', entries: shown.filter(entry => entry.archived), archive: true, virtual: false }
   ]
   function toggleGroup(key: string, collapsed: boolean) {
     const next = { ...collapsedGroups, [key]: !collapsed }
@@ -1346,22 +1365,25 @@ function Workspace({ account, signOut, refreshAccount }: {
         <div class="chat-list" onDragLeave={event => {
           if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setDropTarget(undefined)
         }}>
-          {groups.filter(group => !group.archive || group.entries.length).map(group => {
+          {groups.filter(group => (!group.archive && !group.virtual) || group.entries.length).map(group => {
             const collapsed = group.key === 'unfiled' && folders.length === 0 ? false : (collapsedGroups[group.key] ?? group.archive)
-            const headingTarget = !group.archive && dropTarget?.folder === group.folder && !dropTarget.row
-            return <section class="chat-group" key={group.key} aria-label={group.name}>
+            const headingTarget = !group.archive && !group.virtual && dropTarget?.folder === group.folder && !dropTarget.row
+            const urgentLive = group.virtual && (group.needReplyCount ?? 0) > 0
+            return <section class={`chat-group${group.virtual ? ' chat-group--live' : ''}${urgentLive ? ' is-urgent' : ''}`} key={group.key} aria-label={group.name}>
               <button class={`chat-group__heading${headingTarget ? ' is-drop-target' : ''}`} aria-expanded={!collapsed}
                 onClick={() => toggleGroup(group.key, collapsed)}
-                onDragOver={group.archive ? undefined : event => acceptDrag(event, group.folder)}
-                onDrop={group.archive ? undefined : event => dropChat(event, group.folder)}>
+                onDragOver={group.archive || group.virtual ? undefined : event => acceptDrag(event, group.folder)}
+                onDrop={group.archive || group.virtual ? undefined : event => dropChat(event, group.folder)}>
                 <span aria-hidden="true">{collapsed ? '▸' : '▾'}</span>
-                <span class="chat-group__name">{group.name}</span><span>· {group.entries.length}</span>
+                {group.virtual && <span class="chat-group__live-dot" aria-hidden="true" />}
+                <span class="chat-group__name">{group.name}</span><span class="chat-group__count">· {group.entries.length}</span>
+                {urgentLive && <span class="chat-group__live-badge" title={`Нужен ответ: ${group.needReplyCount}`} aria-label={`Нужен ответ: ${group.needReplyCount}`}>❓ {group.needReplyCount}</span>}
               </button>
               {!collapsed && group.entries.length > 0 && <div class="chat-group__list" role="list">
                 {group.entries.map(entry => {
                   const modelLabel = shortModelLabel(entry.model ?? entry.actualModel)
-                  const draggable = reorderMode && canWrite && entry.owner && !group.archive
-                  const marker = dropTarget?.row === entry.id ? dropTarget.after ? ' is-drop-after' : ' is-drop-before' : ''
+                  const draggable = reorderMode && canWrite && entry.owner && !group.archive && !group.virtual
+                  const marker = !group.virtual && dropTarget?.row === entry.id ? dropTarget.after ? ' is-drop-after' : ' is-drop-before' : ''
                   const active = isRunning(entry)
                   const stalledMin = active ? stalledMinutes(entry, now) : null
                   const action = liveAction(entry)
