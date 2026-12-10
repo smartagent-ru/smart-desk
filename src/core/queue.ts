@@ -1,7 +1,7 @@
 import { bridgeRoute, sendLegacy } from '../adapters/legacy-bridge.js'
 import { createHash, randomUUID } from 'node:crypto'
 import type { ApprovalDecision, Driver, DriverEvent, DriverSession, GoalAction } from '../drivers/types.js'
-import type { Account, Approval, Goal, Progress, Quote, Receipt, QueueView, Sender, ToolStep, TurnOutcome } from '../shared/protocol.js'
+import type { Account, Approval, Goal, ProcessProbe, Progress, Quote, Receipt, QueueView, Sender, ToolStep, TurnOutcome } from '../shared/protocol.js'
 import type { Attachments } from '../storage/attachments.js'
 import { bridgeStage, transaction, type Db } from '../storage/db.js'
 import { attachmentIds, canAccessChat, chatById, messageById, readDraft, receipt, storeChatUsage, storeDraft, type QueueRow } from '../storage/history.js'
@@ -12,6 +12,13 @@ import { confirmedContext } from '../storage/context.js'
 import { Sleep } from './sleep.js'
 import { HttpError } from './errors.js'
 import type { Hub } from './hub.js'
+import { probeProcessAsync, type ProbeTarget } from './process-probe.js'
+
+export type QueueWatchdogOptions = {
+  silentCommandTimeoutMs?: number
+  probe?: (target: ProbeTarget) => Promise<ProcessProbe>
+  intervalMs?: number
+}
 
 export type Enqueue = {
   text: string; clientMessageId: string; attachments: string[]; quote: Quote | null; draftRevision?: number
@@ -35,10 +42,24 @@ export class Queue {
   private readonly shutdown = new AbortController()
   private readonly freshProcesses = new Set<string>()
   private readonly accounts = new Map<string, Account | null>()
+  private readonly silentCommandTimeoutMs: number
+  private readonly probe: (target: ProbeTarget) => Promise<ProcessProbe>
+  private readonly consecutiveWatchdogStops = new Map<string, number>()
+  private watchdogTimer?: NodeJS.Timeout
+  private watchdogRunning = false
   constructor(private readonly db: Db, private readonly hub: Hub, private readonly files: Attachments,
     private readonly drivers: Record<DriverName, Driver>, private readonly config: Config,
     private readonly legacy?: { beforeSend: (sourceId: string) => Promise<void>;
-      afterSend: (sourceId: string, accepted: boolean) => void }) {}
+      afterSend: (sourceId: string, accepted: boolean) => void },
+    watchdog?: QueueWatchdogOptions) {
+    this.silentCommandTimeoutMs = watchdog?.silentCommandTimeoutMs ?? config.silentCommandTimeoutMs ?? 0
+    this.probe = watchdog?.probe ?? probeProcessAsync
+    if (this.silentCommandTimeoutMs > 0) {
+      const intervalMs = watchdog?.intervalMs ?? 60_000
+      this.watchdogTimer = setInterval(() => { void this.checkSilentTurns() }, intervalMs)
+      this.watchdogTimer.unref()
+    }
+  }
 
   private bridgeRoute(chatId: string) {
     for (const source of this.config.sources) {
@@ -182,6 +203,7 @@ export class Queue {
       this.hub.append(chatId, 'chat_deleted', {})
     })
     this.freshProcesses.delete(chatId)
+    this.consecutiveWatchdogStops.delete(chatId)
     this.hub.notify()
   }
 
@@ -390,6 +412,55 @@ export class Queue {
     return true
   }
 
+  async checkSilentTurns() {
+    if (this.stopping || this.silentCommandTimeoutMs <= 0 || this.watchdogRunning) return
+    this.watchdogRunning = true
+    try {
+      for (const [chatId, worker] of [...this.workers.entries()]) {
+        if (this.stopping) break
+        const active = worker.active
+        if (!active || active.stopped) continue
+        if (Date.now() - active.progress.startedAt < this.silentCommandTimeoutMs) continue
+        const info = this.processInfo(chatId)
+        if (!info) continue
+        let probe: ProcessProbe
+        try { probe = await this.probe(info) } catch { continue }
+        if (this.stopping || worker.active !== active || active.stopped) continue
+        if (probe.state === 'active') continue
+        const lastActivityAt = Math.max(probe.lastChangeAt ?? active.progress.startedAt, probe.outputUpdatedAt ?? 0)
+        const quietMs = Date.now() - lastActivityAt
+        if (quietMs < this.silentCommandTimeoutMs) continue
+        const quietMin = Math.round(quietMs / 60_000)
+        console.warn('[watchdog] interrupting silent hung turn', {
+          chatId,
+          ticket: active.row.ticket,
+          quietMin,
+          leafCommand: probe.leafCommand
+        })
+        let stopped = false
+        try { stopped = await this.stop(chatId, active.row.ticket) } catch { continue }
+        if (!stopped) continue
+        const stops = (this.consecutiveWatchdogStops.get(chatId) ?? 0) + 1
+        this.consecutiveWatchdogStops.set(chatId, stops)
+        if (stops === 1) {
+          const chat = chatById(this.db, chatId)
+          if (chat && chat.deleted_at === null) {
+            const author = chat.owner || 'system'
+            this.enqueue(chatId, author, {
+              clientMessageId: 'watchdog-' + active.row.ticket,
+              text: 'Команда прервана автоматически после ' + quietMin + ' мин без активности. Проверь причину зависания и продолжи задачу с timeout или в фоне.',
+              attachments: [],
+              quote: null,
+              attribution: { senderKind: 'script', senderLabel: 'watchdog', senderSource: 'cockpit-lite' }
+            })
+          }
+        }
+      }
+    } finally {
+      this.watchdogRunning = false
+    }
+  }
+
   private ephemera(chatId: string, kind: string, value: unknown) {
     this.hub.append(chatId, kind, value)
     this.hub.notify()
@@ -585,6 +656,7 @@ export class Queue {
         await this.closeSession(chatId, worker)
       }
       const end = await completed
+      if (end.outcome === 'completed') this.consecutiveWatchdogStops.delete(chatId)
       clearTimeout(worker.flush)
       worker.flush = undefined
       const trailingDelta = worker.delta
@@ -772,6 +844,10 @@ export class Queue {
 
   async close() {
     this.stopping = true
+    if (this.watchdogTimer) {
+      clearInterval(this.watchdogTimer)
+      this.watchdogTimer = undefined
+    }
     this.shutdown.abort()
     await Promise.all([...this.workers.entries()].map(async ([chatId, worker]) => {
       worker.sleep.activity()

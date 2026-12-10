@@ -162,7 +162,9 @@ export async function createServer(config: Config, driver?: Driver) {
     catch { /* doctor reports CLI contract diagnostics */ }
   }))
   const legacy = new LegacyPoller(config, db, hub, files)
-  const queue = new Queue(db, hub, files, drivers, config, legacy)
+  const queue = new Queue(db, hub, files, drivers, config, legacy, {
+    silentCommandTimeoutMs: config.silentCommandTimeoutMs
+  })
   let legacyStatuses = new Map<string, LiveStatus>()
   const statusAbort = new AbortController()
   const bridgeChatIds = new Set(config.sources.filter(source => source.bridgeSendCommand).map(source => source.chatId))
