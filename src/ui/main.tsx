@@ -16,8 +16,6 @@ type Theme = 'auto' | 'light' | 'dark'
 type Tab = 'delegates' | 'goal' | 'session'
 type Filter = 'all' | 'running' | 'unread' | 'asleep'
 type DropTarget = { folder: string | null; row?: string; after?: boolean }
-const documents = '.txt,.md,.json,.log,.csv,.pdf,.yaml,.yml,.xml'
-const images = 'image/png,image/jpeg,image/gif,image/webp'
 const sidebarCollapsedKey = 'cockpit.sidebarCollapsed'
 const filterBarHiddenKey = 'cockpit.filterBarHidden'
 const clampWidth = (width: number) => Math.round(Math.max(136, Math.min(480, width)))
@@ -986,8 +984,8 @@ function Workspace({ account, signOut, refreshAccount }: {
   async function upload(files: File[]) {
     const chatId = selected.current
     if (!files.length || !chatId || uploading.current) return
-    if (files.length > 8 - book.get(chatId).attachments.length) {
-      toast('Можно прикрепить до восьми файлов')
+    if (files.length > 20 - book.get(chatId).attachments.length) {
+      toast('Можно прикрепить до 20 файлов')
       return
     }
     uploading.current = true
@@ -1622,8 +1620,8 @@ function Workspace({ account, signOut, refreshAccount }: {
               <button ref={chatsTrigger} class="thumb-chats-btn mobile-only" aria-label="Открыть список чатов"
                 aria-expanded={drawer} onClick={() => setDrawer(!drawer)}><Icon name="menu" size={16} /><span class="thumb-chats-btn__label">Чаты</span></button>
               {chat && <button class="icon-btn" aria-label="Прикрепить файл" title="Прикрепить файл"
-                disabled={Boolean(filePreview) || draft.attachments.length >= 8} onClick={() => picker.current?.click()}>📎</button>}
-              <input ref={picker} type="file" accept={chat?.images ? images + ',' + documents : documents} multiple hidden
+                disabled={Boolean(filePreview) || draft.attachments.length >= 20} onClick={() => picker.current?.click()}>📎</button>}
+              <input ref={picker} type="file" multiple hidden
                 onChange={event => {
                   const files = Array.from(event.currentTarget.files ?? [])
                   event.currentTarget.value = ''

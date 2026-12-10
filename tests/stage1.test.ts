@@ -467,8 +467,32 @@ test('Wave 1: document attachment uses a private stored path and a downloadable 
     method: 'POST', url: '/api/attachments?' + new URLSearchParams({ name }),
     headers: { 'content-type': 'application/octet-stream' }, payload
   })
-  assert.equal((await upload('script.exe')).statusCode, 415)
-  assert.equal((await upload('large.txt', Buffer.alloc(25 * 1024 * 1024 + 1))).statusCode, 413)
+  // Unnamed non-image bytes are still rejected with 415
+  assert.equal((await call({
+    method: 'POST', url: '/api/attachments',
+    headers: { 'content-type': 'application/octet-stream' }, payload: bytes
+  })).statusCode, 415)
+  // Arbitrary named files (.sig, .zip, extensionless, unknown extension) are accepted
+  const sig = await upload('contract.sig', Buffer.from('signature-bytes'))
+  assert.equal(sig.statusCode, 201)
+  assert.equal(sig.json().name, 'contract.sig')
+  assert.equal(sig.json().mime, 'application/pgp-signature')
+  assert.match(sig.json().id, /^[a-f0-9]{64}\.sig$/)
+  assert.deepEqual((await call({ url: '/api/attachments/' + sig.json().id })).rawPayload, Buffer.from('signature-bytes'))
+  const zip = await upload('archive.zip', Buffer.from('PK\x03\x04zip'))
+  assert.equal(zip.statusCode, 201)
+  assert.equal(zip.json().mime, 'application/zip')
+  assert.match(zip.json().id, /^[a-f0-9]{64}\.zip$/)
+  const noExt = await upload('Makefile', Buffer.from('all:\n\techo ok\n'))
+  assert.equal(noExt.statusCode, 201)
+  assert.equal(noExt.json().name, 'Makefile')
+  assert.equal(noExt.json().mime, 'application/octet-stream')
+  assert.match(noExt.json().id, /^[a-f0-9]{64}\.bin$/)
+  const unknownExt = await upload('data.customext', Buffer.from('custom'))
+  assert.equal(unknownExt.statusCode, 201)
+  assert.equal(unknownExt.json().mime, 'application/octet-stream')
+  assert.match(unknownExt.json().id, /^[a-f0-9]{64}\.customext$/)
+  assert.equal((await upload('large.txt', Buffer.alloc(100 * 1024 * 1024 + 1))).statusCode, 413)
   const boundary = await upload('limit.txt', Buffer.alloc(25 * 1024 * 1024, 65))
   assert.equal(boundary.statusCode, 201)
   assert.equal(boundary.json().size, 25 * 1024 * 1024)
@@ -488,6 +512,17 @@ test('Wave 1: document attachment uses a private stored path and a downloadable 
     return rows.some(row => row.text === 'Документ прочитан: synthetic document') && rows
   })
   assert.deepEqual(rows.find(row => row.id === queued.json().messageId)?.attachmentInfo, [info])
+  // Up to 20 attachments allowed; 21 rejected with 400
+  const ids: string[] = []
+  for (let i = 0; i < 21; i++) {
+    const res = await upload(`file-${i}.sig`, Buffer.from(`payload-${i}`))
+    assert.equal(res.statusCode, 201)
+    ids.push(res.json().id)
+  }
+  assert.equal((await send(chat, 'too many', 'many-21', { attachments: ids })).statusCode, 400)
+  const twenty = await send(chat, 'twenty ok', 'many-20', { attachments: ids.slice(0, 20) })
+  assert.equal(twenty.statusCode, 202)
+  await until(async () => (await messages(chat)).find(row => row.id === twenty.json().messageId)?.receipt?.outcome === 'completed')
 })
 
 test('Wave 1: concise thinking and tool summaries survive reopening SQLite', async t => {

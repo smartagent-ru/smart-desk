@@ -108,8 +108,8 @@ function integer(value: unknown, max = Number.MAX_SAFE_INTEGER) {
 }
 function attachments(value: unknown): string[] {
   if (value === undefined) return []
-  if (!Array.isArray(value) || value.length > 8) throw new HttpError(400, 'Expected up to eight attachments')
-  return [...new Set(value.map(id => string(id, 80)))]
+  if (!Array.isArray(value) || value.length > 20) throw new HttpError(400, 'Expected up to twenty attachments')
+  return [...new Set(value.map(id => string(id, 96)))]
 }
 function param(request: FastifyRequest) { return request.params as Params }
 function query(request: FastifyRequest) { return request.query as Query }

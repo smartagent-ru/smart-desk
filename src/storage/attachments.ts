@@ -4,39 +4,57 @@ import { extname, join } from 'node:path'
 import { transaction, type Db } from './db.js'
 import { HttpError } from '../core/errors.js'
 
-export const maxImageBytes = 10 * 1024 * 1024
-export const maxAttachmentBytes = 25 * 1024 * 1024
-const documents = new Map([
-  ['txt', 'text/plain'], ['md', 'text/markdown'], ['json', 'application/json'], ['log', 'text/plain'],
-  ['csv', 'text/csv'], ['pdf', 'application/pdf'], ['yaml', 'application/yaml'], ['yml', 'application/yaml'],
-  ['xml', 'application/xml']
+export const maxImageBytes = 25 * 1024 * 1024
+export const maxAttachmentBytes = 100 * 1024 * 1024
+const imageExtensions = new Set(['png', 'jpg', 'jpeg', 'gif', 'webp'])
+const mimeTypes = new Map([
+  ['txt', 'text/plain'], ['md', 'text/markdown'], ['log', 'text/plain'],
+  ['json', 'application/json'], ['csv', 'text/csv'], ['pdf', 'application/pdf'],
+  ['yaml', 'application/yaml'], ['yml', 'application/yaml'], ['xml', 'application/xml'],
+  ['sig', 'application/pgp-signature'], ['zip', 'application/zip'], ['gz', 'application/gzip'],
+  ['tar', 'application/x-tar'],
+  ['docx', 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'],
+  ['xlsx', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'],
+  ['pptx', 'application/vnd.openxmlformats-officedocument.presentationml.presentation'],
+  ['doc', 'application/msword'], ['xls', 'application/vnd.ms-excel'], ['rtf', 'application/rtf'],
+  ['pem', 'application/x-pem-file'], ['crt', 'application/x-x509-ca-cert'], ['key', 'application/octet-stream'],
+  ['ovpn', 'application/x-openvpn-profile'], ['conf', 'text/plain'], ['ini', 'text/plain'],
+  ['toml', 'application/toml'], ['py', 'text/x-python'], ['js', 'text/javascript'],
+  ['ts', 'text/typescript'], ['sh', 'application/x-sh'], ['sql', 'application/sql'],
+  ['html', 'text/html'], ['css', 'text/css'], ['svg', 'image/svg+xml'],
+  ['mp3', 'audio/mpeg'], ['wav', 'audio/wav'], ['ogg', 'audio/ogg'],
+  ['mp4', 'video/mp4'], ['webm', 'video/webm']
 ])
-const idPattern = new RegExp(`^[a-f0-9]{64}\\.(png|jpe?g|gif|webp|${[...documents.keys()].join('|')})$`)
+const safeExtension = /^[a-z0-9]{1,16}$/
+const idPattern = /^[a-f0-9]{64}\.[a-z0-9]{1,16}$/
 const png = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10])
-function identify(bytes: Buffer) {
+function identifyImage(bytes: Buffer): [string, string] | null {
   if (bytes.subarray(0, 8).equals(png)) return ['png', 'image/png']
   if (bytes[0] === 255 && bytes[1] === 216 && bytes[2] === 255) return ['jpg', 'image/jpeg']
   if (['GIF87a', 'GIF89a'].includes(bytes.subarray(0, 6).toString('ascii'))) return ['gif', 'image/gif']
   if (bytes.subarray(0, 4).toString('ascii') === 'RIFF' && bytes.subarray(8, 12).toString('ascii') === 'WEBP') {
     return ['webp', 'image/webp']
   }
-  throw new HttpError(415, 'Supported images: PNG, JPEG, GIF, WebP')
+  return null
 }
 
 export class Attachments {
   constructor(private readonly db: Db, private readonly dataDir: string) {}
   async put(user: string, bytes: Buffer, filename?: string) {
-    if (bytes.length > maxAttachmentBytes) throw new HttpError(413, 'Attachment exceeds 25 MiB')
+    if (bytes.length > maxAttachmentBytes) throw new HttpError(413, 'Attachment exceeds 100 MiB')
     const name = filename?.split(/[\\/]/).at(-1)?.normalize()
-    const extension = name && extname(name).slice(1).toLowerCase()
-    const documentMime = extension && documents.get(extension)
-    if (documentMime && (name!.length > 255 || /[\p{Cc}\p{Cf}]/u.test(name!))) {
+    if (name && (name.length > 255 || /[\p{Cc}\p{Cf}]/u.test(name))) {
       throw new HttpError(400, 'Invalid attachment name')
     }
-    if (!documentMime && bytes.length > maxImageBytes) throw new HttpError(413, 'Image exceeds 10 MiB')
-    const [ext, mime] = documentMime ? [extension, documentMime] : identify(bytes)
+    const rawExt = name ? extname(name).slice(1).toLowerCase() : ''
+    const image = (!name || imageExtensions.has(rawExt)) ? identifyImage(bytes) : null
+    if (!name && !image) throw new HttpError(415, 'Supported images: PNG, JPEG, GIF, WebP')
+    if (image && bytes.length > maxImageBytes) throw new HttpError(413, 'Image exceeds 25 MiB')
+    const ext = image ? image[0] : (safeExtension.test(rawExt) && !imageExtensions.has(rawExt) ? rawExt : 'bin')
+    const mime = image ? image[1] : (mimeTypes.get(ext) ?? 'application/octet-stream')
+    const storedName = image ? null : name!
     const sha = createHash('sha256').update(bytes).digest('hex')
-    const key = documentMime ? createHash('sha256').update(JSON.stringify([sha, name])).digest('hex') : sha
+    const key = storedName !== null ? createHash('sha256').update(JSON.stringify([sha, storedName])).digest('hex') : sha
     const id = `${key}.${ext}`
     const directory = join(this.dataDir, 'attachments')
     await mkdir(directory, { recursive: true, mode: 0o700 })
@@ -53,10 +71,10 @@ export class Attachments {
     } finally { await rm(temporary, { force: true }) }
     transaction(this.db, () => {
       this.db.prepare('INSERT OR IGNORE INTO attachments(id,sha256,ext,mime,size,name) VALUES (?,?,?,?,?,?)')
-        .run(id, sha, ext, mime, bytes.length, documentMime ? name! : null)
+        .run(id, sha, ext, mime, bytes.length, storedName)
       this.db.prepare('INSERT OR IGNORE INTO attachment_owners VALUES (?, ?)').run(id, user)
     })
-    return { id, mime, size: bytes.length, name: documentMime ? name! : null }
+    return { id, mime, size: bytes.length, name: storedName }
   }
   owns(user: string, id: string) {
     return idPattern.test(id) && Boolean(this.db.prepare(
