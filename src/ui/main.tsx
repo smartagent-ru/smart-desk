@@ -10,6 +10,7 @@ import { Login, roleLabels, UserManager } from './accounts'
 import { autoSeen } from './seen'
 import { applyOlderPage, computeOlderScrollTop, mergeHistoryMessages, shouldAutoLoadOlder, type OlderScrollAnchor } from './history-paging'
 import { TtsPlayer, TtsSettings, useTts } from './tts'
+import { detectNotificationSound, playNotificationSound, unlockNotificationSound } from './notify-sound'
 import './styles.css'
 
 type Theme = 'auto' | 'light' | 'dark'
@@ -113,10 +114,12 @@ function Workspace({ account, signOut, refreshAccount }: {
   const chatStorageKey = `cockpit.chat:${user}`
   const collapsedGroupsKey = `cockpit.collapsedChatGroups:${user}`
   const reorderChatsKey = `cockpit.reorderChats:${user}`
+  const notifySoundKey = `cockpit.notifySound:${user}`
   const [userManager, setUserManager] = useState(false)
   const [leaving, setLeaving] = useState(false)
   const mounted = useRef(true)
   const [chats, setChats] = useState<ChatSummary[]>([])
+  const prevChatsRef = useRef<ChatSummary[]>([])
   const [profiles, setProfiles] = useState<Profile[]>([])
   const initialChat = useRef(linkedChat() ?? sessionStorage.getItem(chatStorageKey))
   const [id, setId] = useState('')
@@ -161,6 +164,9 @@ function Workspace({ account, signOut, refreshAccount }: {
   const [scheduled, setScheduled] = useState<{ chatId: string; items: ScheduledMessage[] }>()
   const scheduledRequest = useRef(0)
   const [enterSends, setEnterSends] = useState(() => localStorage.getItem('cockpit.enterSends') === 'true')
+  const [soundEnabled, setSoundEnabled] = useState(() => localStorage.getItem(notifySoundKey) !== 'false')
+  const soundEnabledRef = useRef(soundEnabled)
+  soundEnabledRef.current = soundEnabled
   const [urgent, setUrgent] = useState(false)
   const [queue, setQueue] = useState<{ chatId: string; value: QueueView }>()
   const queueRequest = useRef(0)
@@ -449,7 +455,13 @@ function Workspace({ account, signOut, refreshAccount }: {
     const request = ++listRequest.current
     const all = await api.chats()
     if (request !== listRequest.current) return all
+    const prev = prevChatsRef.current
+    prevChatsRef.current = all
     setChats(all)
+    if (soundEnabledRef.current) {
+      const kind = detectNotificationSound(prev, all, selected.current, document.visibilityState === 'visible')
+      if (kind) playNotificationSound(kind)
+    }
     if (!all.some(entry => entry.id === selected.current)) {
       const match = all.find(entry => entry.id === initialChat.current)
       select(match?.id ?? all.find(entry => !entry.archived)?.id ?? all[0]?.id ?? '', false)
@@ -491,7 +503,11 @@ function Workspace({ account, signOut, refreshAccount }: {
     }, 75)
   }
   function patchChat(chatId: string, patch: Partial<ChatSummary>) {
-    setChats(all => all.map(entry => entry.id === chatId ? { ...entry, ...patch } : entry))
+    setChats(all => {
+      const next = all.map(entry => entry.id === chatId ? { ...entry, ...patch } : entry)
+      prevChatsRef.current = next
+      return next
+    })
   }
   function select(chatId: string, rememberPrevious = true) {
     const url = new URL(location.href)
@@ -848,6 +864,16 @@ function Workspace({ account, signOut, refreshAccount }: {
       window.clearTimeout(listTimer.current)
       window.clearTimeout(noticeTimer.current)
       socket?.close()
+    }
+  }, [])
+
+  useEffect(() => {
+    const unlock = () => { unlockNotificationSound() }
+    window.addEventListener('click', unlock, { once: true, capture: true })
+    window.addEventListener('keydown', unlock, { once: true, capture: true })
+    return () => {
+      window.removeEventListener('click', unlock, { capture: true })
+      window.removeEventListener('keydown', unlock, { capture: true })
     }
   }, [])
 
@@ -1290,6 +1316,14 @@ function Workspace({ account, signOut, refreshAccount }: {
                   closeSidebarMenu()
                   toast(next ? 'Отправка по Enter включена' : 'Отправка по Ctrl+Enter (Enter — перенос строки)')
                 }}><span class="menu-item__icon"><Icon name="send" size={16} /></span><span>{enterSends ? 'Отправка по Enter: вкл' : 'Отправка по Enter: выкл'}</span></button>}
+                <button aria-pressed={soundEnabled} onClick={() => {
+                  const next = !soundEnabled
+                  setSoundEnabled(next)
+                  localStorage.setItem(notifySoundKey, String(next))
+                  if (next) playNotificationSound('message', { force: true })
+                  closeSidebarMenu()
+                  toast(next ? 'Звук уведомлений включён' : 'Звук уведомлений выключен')
+                }}><span class="menu-item__icon"><Icon name="volume" size={16} /></span><span>{soundEnabled ? 'Звук уведомлений: вкл' : 'Звук уведомлений: выкл'}</span></button>
                 <button onClick={() => { void reloadSmartDesk() }}>
                   <span class="menu-item__icon"><Icon name="refresh" size={16} /></span><span>Перезагрузить Smart Desk (сбросить кэш)</span></button>
                 <div class="sidebar-menu__divider" role="separator" />
@@ -1774,7 +1808,11 @@ function Workspace({ account, signOut, refreshAccount }: {
           {dialog === 'new' ? <form class="stage1-form" onSubmit={event => {
             event.preventDefault()
             void api.create(title, newProfile).then(created => {
-              setChats(all => [created, ...all.filter(entry => entry.id !== created.id)])
+              setChats(all => {
+                const next = [created, ...all.filter(entry => entry.id !== created.id)]
+                prevChatsRef.current = next
+                return next
+              })
               if (collapsedGroups.unfiled) toggleGroup('unfiled', true)
               setTitle(''); setDialog(null); setFilter('all'); setSearch(''); select(created.id)
             }).catch(report)
