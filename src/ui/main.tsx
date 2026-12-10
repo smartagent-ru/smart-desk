@@ -8,6 +8,7 @@ import { Drafts, emptyDraft } from './drafts'
 import { AccountQuotas, AnchoredPopover, BulkModels, ChatControls, FolderControls, Modal, ScheduleControls, WaitingQueue } from './wave-controls'
 import { Login, roleLabels, UserManager } from './accounts'
 import { autoSeen } from './seen'
+import { applyOlderPage, computeOlderScrollTop, mergeHistoryMessages, shouldAutoLoadOlder, type OlderScrollAnchor } from './history-paging'
 import { TtsPlayer, TtsSettings, useTts } from './tts'
 import './styles.css'
 
@@ -105,10 +106,7 @@ function DelegateCard({ run, driver, now, jump }: {
   </article>
 }
 
-function merge(first: HistoryMessage[], second: HistoryMessage[]) {
-  return [...new Map([...first, ...second].map(message => [message.id, message])).values()]
-    .sort((left, right) => left.createdAt - right.createdAt || left.seq - right.seq)
-}
+const merge = mergeHistoryMessages
 
 function Workspace({ account, signOut, refreshAccount }: {
   account: UserProfile; signOut: () => Promise<void>; refreshAccount: () => Promise<void>
@@ -134,6 +132,9 @@ function Workspace({ account, signOut, refreshAccount }: {
   const historyCache = useRef(new Map<string, HistoryPage>())
   const pageRef = useRef(page)
   const pagedCountsRequest = useRef(0)
+  const [paging, setPaging] = useState<'older' | 'newer' | null>(null)
+  const pagingRef = useRef<'older' | 'newer' | null>(null)
+  const olderScrollAnchor = useRef<OlderScrollAnchor & { chatId: string }>()
   const [loading, setLoading] = useState(true)
   const [offline, setOffline] = useState(false)
   const [search, setSearch] = useState('')
@@ -374,6 +375,16 @@ function Workspace({ account, signOut, refreshAccount }: {
   function feedScrolled() {
     const top = unreadLanding.current?.scrollTop
     if (top !== undefined && atHistoryEnd() && Math.abs(feed.current!.scrollTop - top) > 1) releaseUnreadLanding()
+    const element = feed.current
+    if (element && shouldAutoLoadOlder({
+      scrollTop: element.scrollTop,
+      scrollHeight: element.scrollHeight,
+      clientHeight: element.clientHeight,
+      cursor: pageRef.current.cursor,
+      opening: openingHistory.current,
+      loadingOlder: pagingRef.current === 'older',
+      landingPending: Boolean(unreadLanding.current && unreadLanding.current.scrollTop === undefined)
+    })) loadOlder()
     measurePill()
   }
   function measurePill() {
@@ -398,7 +409,23 @@ function Workspace({ account, signOut, refreshAccount }: {
       setBelowInDom(below)
     })
   }
-  useLayoutEffect(measurePill, [page])
+  useLayoutEffect(() => {
+    const saved = olderScrollAnchor.current
+    if (saved) {
+      olderScrollAnchor.current = undefined
+      const element = feed.current
+      if (element && selected.current === saved.chatId) {
+        const anchor = saved.id ? document.getElementById(`msg-${saved.id}`) : null
+        const nextTop = computeOlderScrollTop(saved, {
+          scrollTop: element.scrollTop,
+          scrollHeight: element.scrollHeight,
+          anchorTop: anchor && element.contains(anchor) ? anchor.getBoundingClientRect().top : undefined
+        })
+        if (nextTop !== null) element.scrollTo({ top: nextTop, behavior: 'instant' })
+      }
+    }
+    measurePill()
+  }, [page])
   useLayoutEffect(() => {
     const element = feed.current
     const inner = element?.firstElementChild
@@ -578,6 +605,9 @@ function Workspace({ account, signOut, refreshAccount }: {
     setPillPct(0)
     pillDist0.current = 0
     pagedCountsRequest.current++
+    pagingRef.current = null
+    setPaging(null)
+    olderScrollAnchor.current = undefined
     setJumpMode('mine')
     jumpAnchor.current = undefined
     navigationRequest.current++
@@ -823,23 +853,47 @@ function Workspace({ account, signOut, refreshAccount }: {
     }
   }, [])
 
+  function loadOlder() {
+    const cursor = pageRef.current.cursor
+    if (!cursor || pagingRef.current === 'older') return
+    void pageAround({ cursor }, 'older').catch(report)
+  }
   async function pageAround(options: Record<string, string>, mode: 'older' | 'newer' | 'anchor') {
     const chatId = selected.current
     if (!chatId) return
-    const element = feed.current
-    const beforeHeight = element?.scrollHeight ?? 0
+    if ((mode === 'older' || mode === 'newer') && pagingRef.current === mode) return
+    const nextPaging = mode === 'anchor' ? null : mode
+    pagingRef.current = nextPaging
+    setPaging(nextPaging)
     historyRequest.current?.abort()
     const controller = new AbortController()
     historyRequest.current = controller
-    const result = await api.messages(chatId, options, controller.signal)
-    if (selected.current !== chatId || controller.signal.aborted) return
-    const old = pageRef.current
-    if (mode === 'older') {
-      usePage({ ...old, messages: merge(result.messages, old.messages), cursor: result.cursor, total: result.total })
-      adjustScroll(element => { element.scrollTop += element.scrollHeight - beforeHeight })
-    } else if (mode === 'newer') {
-      usePage({ ...result, messages: merge(old.messages, result.messages), cursor: old.cursor })
-    } else usePage(result)
+    try {
+      const result = await api.messages(chatId, options, controller.signal)
+      if (selected.current !== chatId || controller.signal.aborted) return
+      const old = pageRef.current
+      if (mode === 'older') {
+        const element = feed.current
+        if (element) {
+          const anchor = element.querySelector<HTMLElement>('[data-msg-id]')
+          olderScrollAnchor.current = {
+            chatId,
+            id: anchor?.dataset.msgId,
+            top: anchor ? anchor.getBoundingClientRect().top : 0,
+            beforeHeight: element.scrollHeight,
+            beforeTop: element.scrollTop
+          }
+        }
+        usePage(applyOlderPage(old, result))
+      } else if (mode === 'newer') {
+        usePage({ ...result, messages: merge(old.messages, result.messages), cursor: old.cursor })
+      } else usePage(result)
+    } finally {
+      if (historyRequest.current === controller) {
+        pagingRef.current = null
+        setPaging(null)
+      }
+    }
   }
   async function jump(messageId: string) {
     const chatId = selected.current
@@ -1441,9 +1495,10 @@ function Workspace({ account, signOut, refreshAccount }: {
                 <button class="btn-secondary" onClick={() => { void api.approval(id, approval.requestId, 'deny').catch(report) }}>Отклонить</button>
               </div>}
             </div>)}
-            {page.cursor && <button class="text-btn feed-nav" onClick={() => {
-              void pageAround({ cursor: page.cursor! }, 'older').catch(report)
-            }}>Загрузить предыдущие</button>}
+            {page.cursor && <button type="button" class="text-btn feed-nav" disabled={paging === 'older'}
+              aria-busy={paging === 'older' || undefined} onClick={loadOlder}>
+              {paging === 'older' ? 'Загрузка…' : 'Загрузить предыдущие'}
+            </button>}
             {visibleMessages.map((entry, index) => {
               const day = date(entry.createdAt)
               return <Fragment key={entry.id}>
@@ -1463,9 +1518,13 @@ function Workspace({ account, signOut, refreshAccount }: {
               </Fragment>
             })}
             {delta && <article class="msg msg--assistant msg--streaming"><div class="msg__bubble"><div class="msg__text"><p>{delta}</p></div></div></article>}
-            {page.nextCursor && <button class="text-btn feed-nav" onClick={() => {
-              void pageAround({ after: page.nextCursor! }, 'newer').catch(report)
-            }}>Загрузить следующие</button>}
+            {page.nextCursor && <button type="button" class="text-btn feed-nav" disabled={paging === 'newer'}
+              aria-busy={paging === 'newer' || undefined} onClick={() => {
+                if (pagingRef.current === 'newer') return
+                void pageAround({ after: page.nextCursor! }, 'newer').catch(report)
+              }}>
+              {paging === 'newer' ? 'Загрузка…' : 'Загрузить следующие'}
+            </button>}
             {!delta && !visibleMessages.length && <div class="empty-feed">
               <span class="empty-feed__icon"><Icon name="bubble" size={25} /></span>
               <h2 class="empty-feed__title">{loading ? 'Загрузка…' : chat ? 'Пустая лента чата' : (canWrite ? 'Выберите или создайте чат' : 'Выберите чат')}</h2>

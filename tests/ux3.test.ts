@@ -10,6 +10,8 @@ import { openDb } from '../src/storage/db.js'
 import { createChat } from '../src/storage/history.js'
 import { classifySender, visibleMessageText } from '../src/storage/senders.js'
 import { autoSeen } from '../src/ui/seen.js'
+import { applyOlderPage, computeOlderScrollTop, shouldAutoLoadOlder } from '../src/ui/history-paging.js'
+import type { HistoryMessage, HistoryPage } from '../src/shared/protocol.js'
 import { fixture, scratch } from './helpers.mjs'
 
 async function setup(t: TestContext) {
@@ -195,4 +197,61 @@ test('automatic read waits for a visible tab at the latest page and cancels pend
   stop()
   t.mock.timers.tick(500)
   assert.equal(calls, 1)
+})
+
+test('older history paging merges windows, prevents double scroll shift and gates top auto-load', () => {
+  const msg = (id: string, seq: number, createdAt: number): HistoryMessage => ({
+    id, seq, role: 'user', text: id, createdAt, quote: null, attachments: [], toolSteps: []
+  })
+  const current: HistoryPage = {
+    messages: [msg('m3', 3, 300), msg('m4', 4, 400)],
+    cursor: 'm3',
+    nextCursor: 'm4',
+    total: 5,
+    afterCount: 1,
+    seenSeq: 2
+  }
+  const older: HistoryPage = {
+    messages: [msg('m1', 1, 100), msg('m2', 2, 200)],
+    cursor: null,
+    nextCursor: 'm2',
+    total: 5,
+    afterCount: 3
+  }
+  const merged = applyOlderPage(current, older)
+  assert.deepEqual(merged.messages.map(entry => entry.id), ['m1', 'm2', 'm3', 'm4'])
+  assert.equal(merged.cursor, null)
+  assert.equal(merged.nextCursor, 'm4')
+  assert.equal(merged.afterCount, 1)
+  assert.equal(merged.seenSeq, 2)
+
+  // Defensive guard: if server repeats the exact same window and cursor, stop paging.
+  const stuck = applyOlderPage(current, { ...current, messages: [msg('m3', 3, 300)] })
+  assert.equal(stuck.cursor, null)
+
+  // Scroll anchor: no browser overflow-anchor shift -> restore exact delta.
+  assert.equal(
+    computeOlderScrollTop({ id: 'm3', top: 100, beforeHeight: 1000, beforeTop: 0 }, { scrollTop: 0, scrollHeight: 2800, anchorTop: 1900 }),
+    1800
+  )
+  // Browser overflow-anchor already kept anchor at top=100 -> do not double-shift.
+  assert.equal(
+    computeOlderScrollTop({ id: 'm3', top: 100, beforeHeight: 1000, beforeTop: 30 }, { scrollTop: 1830, scrollHeight: 2800, anchorTop: 100 }),
+    null
+  )
+  // Fallback when anchor node is absent.
+  assert.equal(
+    computeOlderScrollTop({ top: 0, beforeHeight: 1000, beforeTop: 20 }, { scrollTop: 20, scrollHeight: 2500 }),
+    1520
+  )
+
+  const base = { scrollTop: 0, scrollHeight: 2000, clientHeight: 600, cursor: 'm3', opening: false, loadingOlder: false, landingPending: false }
+  assert.equal(shouldAutoLoadOlder(base), true)
+  assert.equal(shouldAutoLoadOlder({ ...base, scrollTop: 80 }), true)
+  assert.equal(shouldAutoLoadOlder({ ...base, scrollTop: 81 }), false)
+  assert.equal(shouldAutoLoadOlder({ ...base, cursor: null }), false)
+  assert.equal(shouldAutoLoadOlder({ ...base, opening: true }), false)
+  assert.equal(shouldAutoLoadOlder({ ...base, loadingOlder: true }), false)
+  assert.equal(shouldAutoLoadOlder({ ...base, landingPending: true }), false)
+  assert.equal(shouldAutoLoadOlder({ ...base, scrollHeight: 600, clientHeight: 600 }), false)
 })

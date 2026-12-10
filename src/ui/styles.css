@@ -2897,6 +2897,7 @@ textarea:focus-visible,
 .goal-form { flex-direction: column; align-items: stretch; }
 .goal-form textarea { flex: auto; width: 100%; resize: vertical; }
 .feed-nav { align-self: center; }
+.feed-nav:disabled { opacity: .6; cursor: default; pointer-events: none; }
 .stage1-dialog { padding-bottom: max(12px, env(safe-area-inset-bottom)); }
 .context-popover { bottom: 76px; left: clamp(12px, calc(var(--sidebar-w) + 32px), calc(100vw - 325px)); }
 @media (max-width: 719px) {
