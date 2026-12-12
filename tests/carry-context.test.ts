@@ -173,6 +173,15 @@ test('carries more than 10 KiB of dated history through the mocked CLI', async t
   }
 })
 
+test('carries Moscow timestamps across the October 2014 offset change', async t => {
+  const s = await setup(t)
+  const chat = await s.create('codex')
+  s.seedImportedMessages(chat, ['Before the offset change', 'After the offset change'], 'human', Date.UTC(2014, 9, 25, 21, 59))
+  await s.send(chat, 'Continue from the imported dates')
+  const [prompt] = await s.inputs('codex')
+  assert.match(prompt, /2014-10-26 01:59 \(МСК\) user: Before the offset change\n\n2014-10-26 01:00 \(МСК\) user: After the offset change/)
+})
+
 test('all CLI transports carry a multibyte transcript beyond the per-argument size limit', async t => {
   const messages = Array.from({ length: 12 }, (_, index) => `Imported message ${index}\n${'漢'.repeat(4000)}`)
   for (const [profile, driver] of [['default', 'agy'], ['deepinfra', 'claude'], ['codex', 'codex']] as const) {

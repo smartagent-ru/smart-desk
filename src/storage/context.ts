@@ -15,18 +15,21 @@ const CARRY_FRAMING = [
 const SHORT_CARRY_FRAMING = 'Продолжай чат по этой памяти, без лишних перепроверок.'
 const MINIMAL_CARRY_FRAMING = 'Память чата'
 
-const moscowTime = new Intl.DateTimeFormat('en-CA', {
-  timeZone: 'Europe/Moscow',
-  year: 'numeric',
-  month: '2-digit',
-  day: '2-digit',
-  hour: '2-digit',
-  minute: '2-digit',
-  hourCycle: 'h23',
-})
+// Europe/Moscow has used UTC+03:00 since the October 2014 transition.
+const MSK_STANDARD_SINCE = Date.UTC(2014, 9, 25, 22)
+const MSK_OFFSET_MS = 3 * 60 * 60 * 1000
+let historicalMoscowTime: Intl.DateTimeFormat | undefined
 
 function formatMoscowTimestamp(timestampMs: number) {
-  const parts = Object.fromEntries(moscowTime.formatToParts(timestampMs).map(part => [part.type, part.value]))
+  if (timestampMs >= MSK_STANDARD_SINCE) {
+    return new Date(timestampMs + MSK_OFFSET_MS).toISOString().slice(0, 16).replace('T', ' ')
+  }
+  // Load historical time zone rules only for older imported messages.
+  historicalMoscowTime ??= new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Europe/Moscow', year: 'numeric', month: '2-digit', day: '2-digit',
+    hour: '2-digit', minute: '2-digit', hourCycle: 'h23'
+  })
+  const parts = Object.fromEntries(historicalMoscowTime.formatToParts(timestampMs).map(part => [part.type, part.value]))
   return `${parts.year}-${parts.month}-${parts.day} ${parts.hour}:${parts.minute}`
 }
 
