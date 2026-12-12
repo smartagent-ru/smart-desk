@@ -97,7 +97,7 @@ for await (const line of createInterface({ input: process.stdin })) {
     notify('thread/tokenUsage/updated', { threadId, tokenUsage: { last: { totalTokens: 12 }, modelContextWindow: 2048 } })
     finish(turn, 'completed')
   } else if (method === 'turn/start') {
-    const text = params.input[0].text
+    const text = (params.input[0]?.text ?? '').split('\n\nТекущее сообщение:\n').at(-1)
     const turn = { id: 'turn-' + randomUUID(), threadId }
     turns.set(turn.id, turn)
     result(id, { turn: { id: turn.id, status: 'inProgress' } })

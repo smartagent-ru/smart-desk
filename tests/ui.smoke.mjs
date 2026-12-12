@@ -299,7 +299,9 @@ bridge_send_command = ${JSON.stringify([process.execPath, bridgeScript, bridgeTr
         await page.getByRole('button', { name: 'Войти', exact: true }).click()
         await page.getByRole('heading', { name: 'Проверка релиза' }).waitFor()
         const header = page.locator('.chat-header')
-        await header.getByRole('group', { name: 'Навигация по сообщениям' }).waitFor()
+        const navigation = page.locator('.feed-window').getByRole('group', { name: 'Навигация и озвучка' })
+        await navigation.getByRole('button', { name: 'Предыдущее моё сообщение', exact: true }).waitFor()
+        await navigation.getByRole('button', { name: 'Следующее моё сообщение', exact: true }).waitFor()
         assert.equal(await header.evaluate(element => element.scrollWidth <= element.clientWidth), true)
         const feed = page.getByRole('region', { name: 'Лента сообщений' })
         const initialMessage = feed.locator('.msg__text').getByText('Начальная проверка', { exact: true })
@@ -308,15 +310,17 @@ bridge_send_command = ${JSON.stringify([process.execPath, bridgeScript, bridgeTr
         await initialArticle.locator('.msg__bubble > .msg__status-inline').getByText('Доставлено', { exact: true }).waitFor()
         assert.equal(await initialArticle.locator('.msg__footer .receipt').count(), 0)
         const toolbar = page.locator('.composer__toolbar')
-        await toolbar.getByRole('button', { name: 'Озвучить ответы агента' }).waitFor()
+        await navigation.getByRole('button', { name: 'Озвучить с текущего места и ждать новых' }).waitFor()
         const modelPill = toolbar.locator('.model-pill')
         await modelPill.waitFor()
         await toolbar.getByTitle('Модель · 5ч: 88%, Неделя: 65%', { exact: true }).waitFor()
         const quotaTracks = modelPill.locator('.model-pill__quotas > .model-pill__quota')
         assert.deepEqual(await quotaTracks.evaluateAll(tracks => tracks.map(track => [
-          track.offsetHeight, track.offsetTop, track.offsetWidth === track.parentElement.parentElement.clientWidth,
+          track.getBoundingClientRect().height,
+          track.getBoundingClientRect().top - track.parentElement.getBoundingClientRect().top,
+          track.offsetWidth === track.parentElement.parentElement.clientWidth,
           track.firstElementChild.style.width, track.firstElementChild.style.background
-        ])), [[2, 0, true, '88%', 'var(--status-ok)'], [2, 3, true, '65%', 'var(--status-ok)']])
+        ])), [[2.5, 0, true, '88%', 'var(--status-ok)'], [2.5, 3.5, true, '65%', 'var(--status-ok)']])
         assert.equal(await page.locator('.model-pill').count(), 1)
         assert.equal(await header.locator('.model-pill').count(), 0)
         assert.equal(await toolbar.getByRole('button', { name: 'Настройки композера' }).count(), 0)
@@ -419,7 +423,12 @@ bridge_send_command = ${JSON.stringify([process.execPath, bridgeScript, bridgeTr
         })
         const sidebar = page.getByRole('complementary', { name: 'Список чатов' })
         if (width === 390) await page.getByRole('button', { name: 'Открыть список чатов' }).click()
-        const releaseModel = sidebar.locator('.chat-item').filter({ hasText: 'Проверка релиза' }).locator('.chat-item__model')
+        const unfiledChats = sidebar.getByRole('region', { name: 'Без папки', exact: true })
+        const releaseGroup = width === 1440
+          ? sidebar.getByRole('region', { name: 'Синтетическая папка', exact: true })
+          : unfiledChats
+        const releaseCard = releaseGroup.locator('.chat-item').filter({ hasText: 'Проверка релиза' })
+        const releaseModel = releaseCard.locator('.chat-item__model')
         await releaseModel.waitFor()
         assert.equal(await releaseModel.textContent(), 'fixture-model')
         const sidebarHeader = sidebar.locator('.sidebar__header')
@@ -434,6 +443,11 @@ bridge_send_command = ${JSON.stringify([process.execPath, bridgeScript, bridgeTr
         assert.ok(boxes[0].x < boxes[1].x && boxes[1].x < boxes[2].x)
         const closeChats = () => page.getByRole('button', { name: 'Закрыть список чатов', exact: true })
           .click({ position: { x: width - 12, y: 30 } })
+        assert.equal(await sidebar.locator('.chat-row__handle').count(), 0)
+        const reorderMenu = page.getByRole('dialog', { name: 'Меню', exact: true })
+        await sidebarHeader.getByRole('button', { name: 'Меню', exact: true }).click()
+        await reorderMenu.getByRole('button', { name: 'Перетаскивание чатов', exact: true, pressed: false }).click()
+        await reorderMenu.waitFor({ state: 'hidden' })
         if (width === 390 || width === 800) {
           const handle = sidebar.locator('.chat-row__handle').first()
           assert.equal(await handle.evaluate(element => getComputedStyle(element).display), 'none')
@@ -699,11 +713,12 @@ bridge_send_command = ${JSON.stringify([process.execPath, bridgeScript, bridgeTr
           await menu.getByRole('button', { name: 'Закрыть', exact: true }).tap()
           await page.getByRole('button', { name: 'Открыть список чатов' }).click()
           const mobileGroup = page.getByRole('region', { name: 'Папка для телефона' })
-          await mobileGroup.getByRole('button', { name: /Проверка релиза/ }).waitFor()
+          const movedCard = mobileGroup.locator('.chat-item').filter({ hasText: 'Проверка релиза' })
+          await movedCard.waitFor()
           await mobileGroup.getByTitle('Перетащить чат').waitFor({ state: 'hidden' })
           await mobileGroup.getByRole('button', { name: 'Папка для телефона · 1' }).tap()
-          await mobileGroup.getByRole('button', { name: /Проверка релиза/ }).waitFor({ state: 'hidden' })
-          await page.getByRole('button', { name: /Заметки/ }).waitFor()
+          await movedCard.waitFor({ state: 'hidden' })
+          await unfiledChats.locator('.chat-item').filter({ hasText: 'Заметки' }).waitFor()
           const list = page.locator('.chat-list')
           await list.evaluate(element => { element.scrollTop = 0 })
           assert.ok(await list.evaluate(element => element.scrollHeight > element.clientHeight &&
@@ -752,7 +767,11 @@ bridge_send_command = ${JSON.stringify([process.execPath, bridgeScript, bridgeTr
             .locator('.msg__bubble > .msg__status-inline')
           await slowStatus.getByText('Получено движком', { exact: true }).waitFor()
           await directProgress.getByRole('status').getByText('Выполняет команду: npm run build').waitFor()
-          assert.ok(await directProgress.evaluate(element => element.offsetWidth === element.closest('.main-area').clientWidth))
+          assert.deepEqual(await directProgress.evaluate(element => {
+            const progress = element.getBoundingClientRect()
+            const composer = element.closest('.main-area').querySelector('.composer').getBoundingClientRect()
+            return [progress.left - composer.left, progress.right - composer.right]
+          }), [0, 0])
           await directProgress.getByText('Ход 2 ·').waitFor()
           await directProgress.getByRole('progressbar', { name: 'Прогноз выполнения хода' }).waitFor()
           const imageReply = page.getByText(/^Изображение прочитано/)
@@ -835,7 +854,8 @@ bridge_send_command = ${JSON.stringify([process.execPath, bridgeScript, bridgeTr
           await post(`/api/chats/${first.id}/messages`, { text: 'Проверка прочтения', clientMessageId: 'seen-smoke' })
           await mode.waitFor({ state: 'hidden' })
           await page.getByRole('button', { name: 'Предыдущее моё сообщение' }).waitFor()
-          assert.equal(await page.locator('.chat-item').filter({ hasText: 'Проверка релиза' }).locator('.question-badge').count(), 0)
+          await releaseCard.waitFor()
+          assert.equal(await releaseCard.locator('.question-badge').count(), 0)
           const markRead = page.getByRole('button', { name: /Прочитано/ })
           await markRead.waitFor()
           assert.ok(await header.evaluate(element => element.scrollWidth <= element.clientWidth))
@@ -864,9 +884,12 @@ bridge_send_command = ${JSON.stringify([process.execPath, bridgeScript, bridgeTr
           await chatDialog.getByRole('button', { name: 'Снять замок маршрута' }).waitFor()
           await chatDialog.getByRole('button', { name: 'Назначить папку' }).click()
           await chatDialog.getByRole('combobox', { name: 'Папка чата' }).selectOption({ label: 'Синтетическая папка' })
-          await chatDialog.getByRole('button', { name: 'Копировать ссылку на чат' }).click()
-          assert.equal(new URL(await page.evaluate(() => navigator.clipboard.readText())).hash, '')
+          await page.keyboard.press('Escape')
           await chatDialog.waitFor({ state: 'hidden' })
+          await header.getByRole('button', { name: 'Копировать ссылку на чат', exact: true }).click()
+          const chatLink = new URL(await page.evaluate(() => navigator.clipboard.readText()))
+          assert.equal(chatLink.searchParams.get('chat'), first.id)
+          assert.equal(chatLink.hash, '')
           await page.getByRole('button', { name: 'Меню', exact: true }).click()
           await page.getByRole('dialog', { name: 'Меню' }).getByRole('button', { name: 'Массовая смена модели' }).click()
           const bulk = page.getByRole('dialog', { name: 'Массовая смена модели' })
@@ -1060,7 +1083,7 @@ bridge_send_command = ${JSON.stringify([process.execPath, bridgeScript, bridgeTr
       } finally { await page.close() }
     })
   }
-  await t.test('Composer TTS starts at the first visible answer and reads the loaded answers in order', async () => {
+  await t.test('Feed TTS starts at the first visible answer and reads the loaded answers in order', async () => {
     const active = await post('/api/chats', { title: 'Проверка чтения с экрана' })
     const path = `/api/chats/${active.id}/messages`
     const medium = 'Начало видимой цепочки'
@@ -1098,12 +1121,14 @@ bridge_send_command = ${JSON.stringify([process.execPath, bridgeScript, bridgeTr
         element.getBoundingClientRect().bottom <= element.closest('.feed').getBoundingClientRect().top))
       assert.ok(await replies.last().evaluate(element =>
         element.getBoundingClientRect().top >= element.closest('.feed').getBoundingClientRect().bottom))
-      const speak = page.getByRole('button', { name: 'Озвучить ответы агента' })
-      assert.equal(await speak.getAttribute('title'), 'Озвучить с текущего места')
+      const navigation = page.getByRole('group', { name: 'Навигация и озвучка' })
+      const speak = navigation.getByRole('button', { name: 'Озвучить с текущего места и ждать новых', exact: true })
+      const stop = navigation.getByRole('button', { name: 'Остановить озвучку', exact: true })
+      assert.equal(await speak.getAttribute('title'), 'Озвучить с текущего места вниз')
       await speak.click()
       await page.locator('.msg.is-speaking').getByText(`Ответ: ${medium}`, { exact: true }).waitFor()
-      assert.equal(await speak.getAttribute('aria-pressed'), 'true')
-      await speak.click()
+      assert.equal(await stop.getAttribute('aria-pressed'), 'true')
+      await stop.click()
       await page.evaluate(() => window.finishTts())
       assert.equal(await speak.getAttribute('aria-pressed'), 'false')
       assert.equal(await page.locator('.msg.is-speaking').count(), 0)
@@ -1115,9 +1140,15 @@ bridge_send_command = ${JSON.stringify([process.execPath, bridgeScript, bridgeTr
         await page.evaluate(() => window.finishTts())
       }
       await page.locator('.msg.is-speaking').waitFor({ state: 'detached' })
-      assert.equal(await speak.getAttribute('aria-pressed'), 'false')
-      assert.deepEqual(await page.evaluate(() => window.ttsCalls.slice(1).map(call => call.text)),
+      assert.equal(await stop.getAttribute('aria-pressed'), 'true')
+      assert.equal(await stop.getAttribute('title'), 'Ждёт новых сообщений · нажмите, чтобы остановить')
+      const spoken = await page.evaluate(() => window.ttsCalls.slice(1).map(call => call.text))
+      const timestamp = /^Сообщение в [^.]+\. /
+      for (const text of spoken) assert.match(text, timestamp)
+      assert.deepEqual(spoken.map(text => text.replace(timestamp, '')),
         prompts.slice(1).map(prompt => `Ответ: ${prompt.text.split('\n')[0]} блок кода.`))
+      await stop.click()
+      assert.equal(await speak.getAttribute('aria-pressed'), 'false')
     } finally { await page.close() }
   })
   await t.test('TTS autoplay reads new agent messages in the open chat', async () => {
@@ -1154,8 +1185,12 @@ bridge_send_command = ${JSON.stringify([process.execPath, bridgeScript, bridgeTr
       await page.getByRole('button', { name: 'Войти', exact: true }).click()
       await page.getByRole('heading', { name: 'Чат моста' }).waitFor()
       await page.getByRole('tab', { name: 'В работе' }).click()
-      const card = page.locator('.chat-item').filter({ hasText: 'Чат моста' })
+      const card = page.getByRole('region', { name: 'Без папки', exact: true })
+        .locator('.chat-item').filter({ hasText: 'Чат моста' })
+      const nowCard = page.getByRole('region', { name: 'Сейчас', exact: true })
+        .locator('.chat-item').filter({ hasText: 'Чат моста' })
       assert.equal(await card.count(), 0)
+      assert.equal(await nowCard.count(), 0)
       const header = page.locator('.chat-header')
       const progress = page.locator('.live-progress')
       const timer = progress.locator('.live-progress__timer')
@@ -1169,6 +1204,7 @@ bridge_send_command = ${JSON.stringify([process.execPath, bridgeScript, bridgeTr
       await publish(active)
       const mini = card.getByRole('progressbar', { name: 'Думает…' })
       await mini.waitFor()
+      await nowCard.getByRole('progressbar', { name: 'Думает…' }).waitFor()
       assert.deepEqual(await mini.evaluate(element => {
         const { width, height } = element.getBoundingClientRect()
         return [width, height, element.querySelector('text').textContent,
@@ -1317,6 +1353,7 @@ bridge_send_command = ${JSON.stringify([process.execPath, bridgeScript, bridgeTr
       await workerCard.waitFor({ state: 'hidden' })
       await panel.getByRole('button', { name: 'Закрыть панель деталей' }).click()
       await card.waitFor({ state: 'hidden' })
+      await nowCard.waitFor({ state: 'hidden' })
       await page.getByRole('tab', { name: 'Все' }).click()
       await card.getByRole('img', { name: 'Остановился' }).waitFor()
     } finally { await page.close() }
@@ -1434,14 +1471,14 @@ bridge_send_command = ${JSON.stringify([process.execPath, bridgeScript, bridgeTr
       })
       const input = page.getByRole('textbox', { name: 'Текст сообщения' })
       const send = page.getByRole('button', { name: 'Отправить сообщение' })
-      const feed = page.getByRole('region', { name: 'Лента сообщений' })
+      const queue = page.getByRole('region', { name: 'Очередь сообщений' })
       const sendMessage = async (text, fill = true) => {
         if (fill) await input.fill(text)
         const accepted = page.waitForResponse(response => response.url() === messagesUrl && response.request().method() === 'POST',
           { timeout: 5000 })
         await input.press('Control+Enter')
         assert.equal((await accepted).status(), 202)
-        await feed.getByText(text, { exact: true }).waitFor({ timeout: 5000 })
+        await queue.getByRole('listitem').getByText(text, { exact: true }).waitFor({ timeout: 5000 })
         assert.equal(await input.inputValue(), '')
       }
 
@@ -1492,22 +1529,30 @@ bridge_send_command = ${JSON.stringify([process.execPath, bridgeScript, bridgeTr
       await feed.getByText('История моста', { exact: true }).waitFor()
       const input = 'Отправлено через мост'
       const bubble = page.locator('.msg--user .msg__text').getByText(input, { exact: true })
+      const queued = page.getByRole('region', { name: 'Очередь сообщений' }).getByText(input, { exact: true })
       await page.getByRole('textbox', { name: 'Текст сообщения' }).fill(input)
+      const accepted = page.waitForResponse(response => response.url() === address + '/api/chats/smoke-bridge/messages' &&
+        response.request().method() === 'POST')
       await page.getByRole('button', { name: 'Отправить сообщение' }).click()
-      await bubble.waitFor()
-      assert.equal(await bubble.count(), 1)
+      const receiptResponse = await accepted
+      assert.equal(receiptResponse.status(), 202)
+      const { messageId } = await receiptResponse.json()
+      assert.ok(messageId)
+      await queued.waitFor()
+      assert.equal(await queued.count(), 1)
+      assert.equal(await bubble.count(), 0)
       assert.equal(await page.getByText('Восстанавливаем соединение').isVisible(), true)
-      const messageId = await bubble.locator('xpath=ancestor::article').getAttribute('data-msg-id')
       reconnect = true
       await post('/api/chats/smoke-bridge/queue/pause', { paused: false })
       await feed.getByText('Ответ через мост', { exact: true }).waitFor()
+      await queued.waitFor({ state: 'hidden' })
       assert.equal(await bubble.count(), 1)
       assert.equal(await bubble.locator('xpath=ancestor::article').getAttribute('data-msg-id'), messageId)
       assert.equal(await page.getByText('Доставлено через мост', { exact: true }).count(), 0)
       assert.equal(await page.getByText(/Служба «node»/).count(), 0)
       await page.getByText('Восстанавливаем соединение').waitFor({ state: 'hidden' })
       await page.getByRole('button', { name: 'Управление чатом', exact: true }).click()
-      await page.getByRole('button', { name: 'Синхронизация со старым Пультом (вкл)' }).waitFor()
+      await page.getByRole('button', { name: 'Отключить синхронизацию со старым Пультом', pressed: true }).waitFor()
       await page.keyboard.press('Escape')
       await page.evaluate(() => {
         window.deliveryToastSeen = false
