@@ -211,6 +211,47 @@ bridge_send_command = ${JSON.stringify([process.execPath, bridgeScript, bridgeTr
   browser = await chromium.launch({ executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE || undefined,
     env: { PATH: process.env.PATH, HOME: directory, TMPDIR: directory, LANG: process.env.LANG },
     headless: true })
+  await t.test('model menu saves failover on mobile and locks manual route selections', async () => {
+    const chat = await post('/api/chats', { title: 'Проверка автопереключения' })
+    const page = await browser.newPage({ viewport: { width: 390, height: 844 }, hasTouch: true })
+    try {
+      await page.goto(address + '/?chat=' + chat.id)
+      await page.getByLabel('Логин', { exact: true }).fill('local')
+      await page.getByLabel('Пароль', { exact: true }).fill(operatorPassword)
+      await page.getByRole('button', { name: 'Войти', exact: true }).click()
+      const pill = page.locator('.model-pill')
+      const model = page.getByRole('dialog', { name: 'Модель, усилие и аккаунт' })
+      const autofailover = checked => model.getByRole('checkbox', {
+        name: 'Автопереключение при лимите', exact: true, checked
+      })
+      await pill.tap()
+      await autofailover(true).waitFor()
+      assert.ok(await autofailover(true).evaluate(input => input.labels[0].getBoundingClientRect().height >= 44))
+      await model.getByRole('button', { name: 'Codex', exact: true }).tap()
+      const codex = model.getByRole('button', { name: 'fixture-codex', exact: true })
+      await codex.tap()
+      await model.waitFor({ state: 'hidden' })
+      await pill.tap()
+      await autofailover(false).waitFor()
+      await autofailover(false).tap()
+      await autofailover(true).waitFor()
+      await model.getByRole('button', { name: 'xhigh', exact: true }).tap()
+      await model.getByRole('button', { name: 'xhigh', exact: true, pressed: true }).waitFor()
+      await codex.tap()
+      await model.waitFor({ state: 'hidden' })
+      await pill.tap()
+      await autofailover(false).waitFor()
+      const current = await proxyFetch(address + '/api/chats/' + chat.id).then(response => response.json())
+      assert.equal(current.profileId, 'codex')
+      assert.equal(current.model, 'fixture-codex')
+      assert.equal(current.effort, 'xhigh')
+      assert.equal(current.routerLocked, true)
+    } finally {
+      await page.close()
+      const deleted = await proxyFetch(address + '/api/chats/' + chat.id, { method: 'DELETE' })
+      assert.equal(deleted.status, 200)
+    }
+  })
   for (const [width, height] of [[390, 844], [800, 860], [1440, 900]]) {
     await t.test(`${width}×${height}`, async () => {
       if (width === 800) {

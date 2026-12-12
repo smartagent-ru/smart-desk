@@ -3489,6 +3489,25 @@ textarea:focus-visible,
 }
 .model-dialog__filters button:hover,
 .model-dialog__filters .is-active { background: var(--accent-soft); }
+.model-dialog__autofailover {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: var(--sp-2);
+  min-height: 44px;
+  padding: var(--sp-1) var(--sp-3);
+  border-top: 1px solid var(--border);
+  font-size: 13px;
+}
+.model-dialog__autofailover input {
+  margin: 0;
+  accent-color: var(--accent);
+}
+.model-dialog__autofailover small {
+  display: block;
+  color: var(--text-secondary);
+  font-size: 12px;
+}
 .model-dialog__footer {
   display: flex;
   align-items: center;

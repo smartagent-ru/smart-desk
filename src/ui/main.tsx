@@ -1868,8 +1868,8 @@ function Workspace({ account, signOut, refreshAccount }: {
                   <div class="account-panel__models">{profile.models.map(model => {
                     const chosen = profile.id === chat?.profileId && model.id === chat.model
                     return <button key={model.id ?? ''} class={`account-card${chosen ? ' is-selected' : ''}`}
-                      aria-pressed={chosen} disabled={!chat?.canManage} onClick={() => {
-                        void api.profile(id, profile.id, { model: model.id, carryContext }).then(value => {
+                      aria-pressed={chosen} disabled={!canWrite || !chat?.canManage} onClick={() => {
+                        void api.setProfile(id, profile.id, { model: model.id, carryContext, routerLocked: true }).then(value => {
                           patchChat(id, value); setDialog(null)
                         }).catch(report)
                       }}>
@@ -1882,12 +1882,26 @@ function Workspace({ account, signOut, refreshAccount }: {
             })}
           </>}
         </div>
+        {dialog === 'model' && chat && <label class="model-dialog__autofailover">
+          <input type="checkbox" checked={!chat.routerLocked} disabled={!canWrite || !chat.canManage}
+            aria-labelledby="model-autofailover-label" aria-describedby="model-autofailover-status" onClick={event => {
+              event.preventDefault()
+              void api.updateChat(chat.id, { routerLocked: !chat.routerLocked })
+                .then(({ routerLocked }) => patchChat(chat.id, { routerLocked })).catch(report)
+            }} />
+          <span>
+            <span id="model-autofailover-label">Автопереключение при лимите</span>
+            <small id="model-autofailover-status">{chat.routerLocked
+              ? 'Маршрут закреплён'
+              : 'При исчерпании квоты чат может сменить маршрут'}</small>
+          </span>
+        </label>}
         {dialog === 'model' && <div class="model-dialog__footer">
           {chat && efforts.length > 0 && <div class="segmented" role="group" aria-label="Уровень усилия">
             {['low', 'medium', 'high', 'xhigh', 'max'].map(effort => <button key={effort} aria-pressed={chat.effort === effort}
               disabled={!chat.canManage || !efforts.includes(effort)}
               class={`segmented__btn${chat.effort === effort ? ' is-active' : ''}`} onClick={() => {
-                void api.profile(id, chat.profileId, { effort }).then(value => patchChat(id, value)).catch(report)
+                void api.setProfile(id, chat.profileId, { effort }).then(value => patchChat(id, value)).catch(report)
               }}>{effort === 'medium' ? 'med' : effort}</button>)}
           </div>}
           <label class="carry-context" title="Перенести подтверждённый текст в новый сеанс"><input type="checkbox" checked={carryContext}

@@ -67,7 +67,8 @@ export const api = {
   cancelSchedule: (id: string, item: string) =>
     request<ScheduledMessage>(chat(id) + '/scheduled/' + encodeURIComponent(item), 'DELETE'),
   create: (title: string, profileId: string) => request<ChatSummary>('/api/chats', 'POST', { title, profileId }),
-  profile: (id: string, profileId: string, options: { effort?: string | null; model?: string | null; carryContext?: boolean }) =>
+  setProfile: (id: string, profileId: string,
+    options: { effort?: string | null; model?: string | null; carryContext?: boolean; routerLocked?: boolean }) =>
     request<ChatSummary>(chat(id) + '/profile', 'PUT', { profileId, ...options }),
   prefs: (id: string, prefs: { seen?: boolean; pinned?: boolean }) =>
     request<ChatSummary>(chat(id) + '/preferences', 'PUT', prefs),

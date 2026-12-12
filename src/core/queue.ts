@@ -245,12 +245,13 @@ export class Queue {
     return result
   }
 
-  async changeProfile(chatId: string, profileId: string, effort: string | null, model: string | null, carry: boolean) {
-    await this.changeProfiles([chatId], profileId, effort, model, carry, false)
+  async changeProfile(chatId: string, profileId: string, effort: string | null | undefined, model: string | null,
+    carry: boolean, routerLocked?: boolean) {
+    await this.changeProfiles([chatId], profileId, effort, model, carry, false, routerLocked)
   }
 
-  async changeProfiles(ids: string[], profileId: string, effort: string | null, model: string | null,
-    carry: boolean, respectLocks: boolean) {
+  async changeProfiles(ids: string[], profileId: string, effort: string | null | undefined, model: string | null,
+    carry: boolean, respectLocks: boolean, routerLocked?: boolean) {
     await Promise.all(ids.map(async id => {
       const worker = this.workers.get(id)
       await worker?.control?.catch(() => {})
@@ -269,7 +270,15 @@ export class Queue {
         }
         const routeChanged = chat.profile_id !== profileId ||
           (chat.selected_model ?? this.config.profiles[chat.profile_id]?.model ?? null) !== (model ?? profile.model ?? null)
-        if (!routeChanged && chat.effort === effort) continue
+        const nextEffort = effort === undefined ? (routeChanged ? null : chat.effort) : effort
+        const nextLock = routerLocked === undefined ? chat.router_locked : Number(routerLocked)
+        if (!routeChanged && chat.effort === nextEffort) {
+          if (nextLock !== chat.router_locked) {
+            this.db.prepare('UPDATE chats SET router_locked=? WHERE id=?').run(nextLock, id)
+            this.hub.append(id, 'chat', {})
+          }
+          continue
+        }
         const worker = this.workers.get(id)
         if (this.hasWork(id) || worker?.controls || worker?.restarting || worker?.background ||
           worker?.dependent.size || worker?.approvals.size) {
@@ -284,7 +293,8 @@ export class Queue {
           this.hub.append(id, 'goal', null)
           this.createSegment(id, profileId, profile.driver, model ?? profile.model ?? null, context || null)
         }
-        this.db.prepare('UPDATE chats SET profile_id=?,effort=?,selected_model=? WHERE id=?').run(profileId, effort, model, id)
+        this.db.prepare('UPDATE chats SET profile_id=?,effort=?,selected_model=?,router_locked=? WHERE id=?')
+          .run(profileId, nextEffort, model, nextLock, id)
         this.hub.append(id, 'chat', {})
         changedIds.push(id)
       }

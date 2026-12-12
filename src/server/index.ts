@@ -455,6 +455,10 @@ export async function createServer(config: Config, driver?: Driver) {
     return (db.prepare('SELECT * FROM chats WHERE deleted_at IS NULL ORDER BY sort_order ASC,updated_at DESC,id').all() as Chat[])
       .filter(chat => canRead(account, chat)).map(chat => summary(chat, account))
   })
+  app.get('/api/chats/:id', async request => {
+    const { chat } = requireChat(request)
+    return summary(chat, auth(request).account)
+  })
   app.post('/api/chats', async (request, reply) => {
     const { account } = auth(request)
     const data = body(request)
@@ -601,7 +605,9 @@ export async function createServer(config: Config, driver?: Driver) {
     const { chat } = ownChat(request)
     const data = body(request)
     const { profileId, model, effort } = routeSettings(auth(request).account, data, chat)
-    await queue.changeProfile(chat.id, profileId, effort, model, data.carryContext !== false)
+    const routerLocked = data.routerLocked === undefined ? undefined : flag(data.routerLocked)
+    const nextEffort = routerLocked !== undefined && data.effort === undefined ? undefined : effort
+    await queue.changeProfile(chat.id, profileId, nextEffort, model, data.carryContext !== false, routerLocked)
     return summary(chatById(db, chat.id)!, auth(request).account)
   })
   app.post('/api/models/bulk', async request => {
