@@ -1,8 +1,8 @@
 import { randomUUID } from 'node:crypto'
 import type { Profile } from '../core/config.js'
-import { confirmedContext, textCost } from '../storage/context.js'
+import { buildCarryText, confirmedContext, textCost } from '../storage/context.js'
 import type { Db } from '../storage/db.js'
-import { DriverEvents, imageData, isImageAttachment, promptText } from './transport.js'
+import { CURRENT_MESSAGE_HEADER, DriverEvents, imageData, isImageAttachment, promptText } from './transport.js'
 import type { Capabilities, Driver, DriverSession, NativeSession, SessionSpec, TurnInput } from './types.js'
 
 export const compatCapabilities: Capabilities = { lifecycle: 'http', resume: true, images: false,
@@ -83,13 +83,21 @@ class CompatSession implements DriverSession {
         const { media_type, data } = await imageData(file.path)
         return { type: 'image_url', image_url: { url: `data:${media_type};base64,${data}` } }
       }))
-      let prompt = promptText(input)
+      const basePrompt = promptText({ ...input, context: undefined })
       const limit = model.contextTokens ?? 8192
       const ceiling = limit - Math.max(8, Math.floor(limit / 8)) - images.length * 1024
-      if (input.context && textCost(prompt) > ceiling) prompt = promptText({ ...input, context: undefined })
-      const budget = ceiling - textCost(prompt)
+      const budget = ceiling - textCost(basePrompt)
       if (budget < 0) throw new Error('Input exceeds model context budget')
-      const history = confirmedContext(this.db, this.spec.chatId, budget, this.spec.segmentId)
+      const carryOverhead = Buffer.byteLength(CURRENT_MESSAGE_HEADER) + 2 + (basePrompt && !input.text ? 2 : 0)
+      const carryCost = input.context ? Buffer.byteLength(input.context) + carryOverhead : 0
+      // Reserve room for both the current segment and the carried history on stateless requests.
+      const reserved = Math.min(carryCost, Math.floor(budget / 2))
+      const history = confirmedContext(this.db, this.spec.chatId, budget - reserved, this.spec.segmentId, input.messageId)
+      const carryBudget = budget - history.reduce((used, message) => used + textCost(message.content), 0)
+      const context = carryCost <= carryBudget ? input.context : buildCarryText(this.db, this.spec.chatId, {
+        byteBudget: carryBudget - carryOverhead, beforeSegmentId: this.spec.segmentId, excludeMessageId: input.messageId
+      })
+      const prompt = context ? promptText({ ...input, context }) : basePrompt
       const key = endpoint.apiKeyEnv && process.env[endpoint.apiKeyEnv]
       signal.throwIfAborted()
       dispatched = true

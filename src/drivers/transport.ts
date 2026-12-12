@@ -16,9 +16,11 @@ export function isImageAttachment(file: TurnInput['attachments'][number]) {
   return /\.(?:png|jpe?g|gif|webp)$/i.test(file.id)
 }
 
+export const CURRENT_MESSAGE_HEADER = 'Текущее сообщение:\n'
+
 export function promptText({ text, quote, goal, context, attachments }: TurnInput) {
   const documents = attachments.filter(file => !isImageAttachment(file))
-  return [context && `Confirmed transcript from an earlier session:\n${context}`, text,
+  return [context, context ? CURRENT_MESSAGE_HEADER + text : text,
     documents.length && `Attached documents:\n${documents.map(file => file.path).join('\n')}`,
     quote && `Quoted message:\n${quote.text}`, goal && `Current goal for this conversation:\n${goal}`]
     .filter(Boolean).join('\n\n')

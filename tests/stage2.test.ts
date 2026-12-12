@@ -13,7 +13,7 @@ type WireLog = { pid: number; method?: string; id?: string | number; params?: { 
   reply?: { decision: string }; previousAlive?: boolean; resume?: string | null; text?: string; signal?: string }
 type Segment = { id: number; driver: string; native_id: string; writable: number }
 
-async function setup(t: TestContext, options: { idleMinutes?: number; closeGate?: boolean; api?: string } = {}) {
+async function setup(t: TestContext, options: { idleMinutes?: number; closeGate?: boolean; api?: string; apiContextTokens?: number } = {}) {
   const { directory, clean } = await scratch()
   const gate = join(directory, 'release-close')
   const codexLog = join(directory, 'codex.ndjson')
@@ -44,7 +44,7 @@ base_url = ${JSON.stringify(options.api)}
 stream_usage = true
 
 [profiles.api.models."fixture-api"]
-context_tokens = 128
+context_tokens = ${options.apiContextTokens ?? 128}
 ` : ''}`
   await writeFile(configPath, toml)
   const config = loadConfig({ COCKPIT_AUTH_MODE: 'proxy', COCKPIT_CONFIG: configPath, COCKPIT_DATA_DIR: directory, COCKPIT_AGY_BIN: fixture,
@@ -232,6 +232,49 @@ test('OpenAI-compatible SSE streams and aborts HTTP, using only confirmed SQLite
   assert.equal(requests.length, 4)
 })
 
+test('OpenAI-compatible requests retain carried history after acceptance and fit the model budget', async t => {
+  const requests: { role: string; content: string }[][] = []
+  const api = createHttpServer(async (request, response) => {
+    let raw = ''
+    for await (const chunk of request) raw += chunk
+    requests.push(JSON.parse(raw).messages)
+    response.writeHead(200, { 'Content-Type': 'text/event-stream' })
+    response.end('data: {"id":"fixture","choices":[{"index":0,"delta":{"content":"An API answer"}}]}\n\ndata: [DONE]\n\n')
+  }).listen(0, '127.0.0.1')
+  t.after(() => {
+    const closed = once(api, 'close')
+    api.close()
+    api.closeAllConnections()
+    return closed
+  })
+  await once(api, 'listening')
+  const address = api.address()
+  assert.ok(address && typeof address !== 'string')
+  for (const limit of [128_000, 2048]) {
+    const s = await setup(t, { api: `http://127.0.0.1:${address.port}/v1/`, apiContextTokens: limit })
+    const chat = await s.create('codex')
+    const original = 'History from Codex '.repeat(190)
+    const before = await s.send(chat, original, 'before-switch')
+    await s.waitForReceipt(chat, before.ticket, 'completed')
+    await s.request(s.route(chat, 'profile'), 'PUT', { profileId: 'api' })
+    requests.length = 0
+    for (const prompt of ['First API turn', 'Second API turn']) {
+      const turn = await s.send(chat, prompt)
+      await s.waitForReceipt(chat, turn.ticket, 'completed')
+    }
+    assert.equal(requests.length, 2)
+    for (const messages of requests) {
+      const carriedPrompt = messages.at(-1)!.content
+      assert.match(carriedPrompt, /история этого же чата/)
+      assert.match(carriedPrompt, /assistant: Codex: History from Codex/)
+      const size = messages.reduce((total, message) => total + Buffer.byteLength(message.content) + 8, 0)
+      assert.ok(size <= limit - Math.floor(limit / 8))
+      if (limit === 128_000) assert.ok(carriedPrompt.includes(original.trimEnd()))
+    }
+    assert.ok(requests[1].some(message => message.role === 'assistant' && message.content === 'An API answer'))
+  }
+})
+
 test('12 chats release every CLI, and Codex resumes the same thread after sleep and server restart', async t => {
   const s = await setup(t, { idleMinutes: 0.04 })
   const chats = await Promise.all(Array.from({ length: 12 }, (_, index) =>
@@ -319,9 +362,29 @@ test('switching from Codex to Claude creates a new writable segment and preserve
   assert.equal(history.at(-2)?.text, 'after switch')
   const [claude] = await s.claude()
   assert.equal(claude.resume, null)
-  assert.equal(claude.text, 'Confirmed transcript from an earlier session:\nuser: original\n\nassistant: Codex: original\n\nafter switch')
+  assert.match(claude.text, /\d{4}-\d{2}-\d{2} \d{2}:\d{2}.*user: original\n\n\d{4}-\d{2}-\d{2} \d{2}:\d{2}.*assistant: Codex: original\n\nТекущее сообщение:\nafter switch$/)
   const stored = s.db.prepare('SELECT segment_id FROM messages WHERE chat_id=? ORDER BY row_id').all(chat)
   assert.deepEqual(stored.map(row => row.segment_id), [archived.id, archived.id, current.id, current.id])
+})
+
+test('a native Codex compact command leaves carried history for the first text turn', async t => {
+  const s = await setup(t)
+  const chat = await s.create('default')
+  const before = await s.send(chat, 'Earlier discussion')
+  await s.waitForReceipt(chat, before.ticket, 'completed')
+  await s.request(s.route(chat, 'profile'), 'PUT', { profileId: 'codex' })
+
+  const carrySent = () => s.db.prepare('SELECT carry_sent FROM session_segments WHERE chat_id=? AND writable=1')
+    .get(chat)?.carry_sent
+  const compact = await s.send(chat, '/compact')
+  await s.waitForReceipt(chat, compact.ticket, 'completed')
+  assert.equal(carrySent(), 0)
+
+  const after = await s.send(chat, 'Continue after compact')
+  await s.waitForReceipt(chat, after.ticket, 'completed')
+  const turn = (await s.codex()).find(frame => frame.method === 'turn/start')
+  assert.match(turn?.params?.input?.[0].text ?? '', /user: Earlier discussion/)
+  assert.equal(carrySent(), 1)
 })
 
 test('Wave 2: restarting an active chat resumes its thread in a new process and keeps queued work', async t => {

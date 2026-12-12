@@ -8,7 +8,7 @@ import { attachmentIds, canAccessChat, chatById, messageById, readDraft, receipt
 import { allowed, type Config, type DriverName } from './config.js'
 import { userById } from '../storage/users.js'
 import { classifySender } from '../storage/senders.js'
-import { confirmedContext } from '../storage/context.js'
+import { buildCarryText } from '../storage/context.js'
 import { AgyFailover, agyChatLoad, agySnapshotAccount, evaluateAgyAccountQuota, isQuotaFailureMessage,
   selectAlternativeAgyProfile } from './agy-failover.js'
 import { Sleep } from './sleep.js'
@@ -28,9 +28,9 @@ export type Enqueue = {
   attribution?: Sender
   metadata?: { sender?: string; replyAddress?: string }
 }
-type Segment = { id: number; native_id: string | null; driver: DriverName; profile_id: string
+type Segment = { id: number; native_id: string | null; driver: DriverName; profile_id: string; model: string | null
   selected_model: string | null; carry_text: string | null; carry_sent: number }
-type Active = { row: QueueRow; segment: Segment; stopped: boolean; wait: AbortController; done: (end: End) => void; progress: Progress; steps: Map<string, ToolStep>; toolStarted: boolean }
+type Active = { row: QueueRow; segment: Segment; nativeCompact: boolean; stopped: boolean; wait: AbortController; done: (end: End) => void; progress: Progress; steps: Map<string, ToolStep>; toolStarted: boolean }
 type End = Pick<Extract<DriverEvent, { type: 'turnEnd' }>, 'outcome' | 'text' | 'safeToRetry' | 'quotaExhausted' | 'toolSteps'>
 type ChatWorker = { running?: Promise<void>; session?: DriverSession; active?: Active; generation: number;
   sleep: Sleep; closing?: Promise<void>; opening?: Promise<DriverSession>; stream?: Promise<void>
@@ -285,8 +285,7 @@ export class Queue {
           throw new HttpError(409, 'Wait for the current queue to finish', { chatId: id })
         }
         if (routeChanged) {
-          const context = carry ? confirmedContext(this.db, id, 6000)
-            .map(({ role, content }) => `${role}: ${content}`).join('\n\n') : ''
+          const context = carry ? buildCarryText(this.db, id) : ''
           this.db.prepare('UPDATE session_segments SET writable=0 WHERE chat_id=? AND writable=1').run(id)
           this.db.prepare('DELETE FROM chat_usage WHERE chat_id=?').run(id)
           this.db.prepare('DELETE FROM goals WHERE chat_id=?').run(id)
@@ -528,16 +527,17 @@ export class Queue {
   private createSegment(chatId: string, profileId: string, driver: DriverName, model: string | null, carry: string | null, nativeId: string | null = null) {
     const id = this.db.prepare(`INSERT INTO session_segments(chat_id,profile_id,driver,selected_model,carry_text,created_at,native_id)
       VALUES (?,?,?,?,?,?,?)`).run(chatId, profileId, driver, model, carry, Date.now(), nativeId).lastInsertRowid
-    return { id: Number(id), profile_id: profileId, native_id: nativeId, driver, selected_model: model, carry_text: carry, carry_sent: 0 }
+    return { id: Number(id), profile_id: profileId, native_id: nativeId, driver, model: null,
+      selected_model: model, carry_text: carry, carry_sent: 0 }
   }
 
-  private segment(chatId: string) {
+  private segment(chatId: string, excludeMessageId?: string) {
     const chat = chatById(this.db, chatId)!
     const profile = this.config.profiles[chat.profile_id]
     const current = this.currentSegment(chatId)
     const model = chat.selected_model ?? profile?.model ?? null
     if (current && current.profile_id === profile?.id && current.driver === profile.driver &&
-      (current.selected_model === model || current.selected_model === null)) {
+      (current.selected_model === model || (current.selected_model === null && (!current.model || current.model === model)))) {
       if (current.selected_model !== model) this.db.prepare('UPDATE session_segments SET selected_model=? WHERE id=?').run(model, current.id)
       return current
     }
@@ -547,8 +547,9 @@ export class Queue {
         WHERE chat_id=? AND source_resume=1 AND profile_id=? AND driver=? AND (selected_model IS NULL OR selected_model=?)
         AND NOT EXISTS (SELECT 1 FROM session_segments WHERE chat_id=? AND source_id IS NULL)
         ORDER BY id DESC LIMIT 1`).get(chatId, chat.profile_id, profile?.driver ?? 'agy', model, chatId)
-      return this.createSegment(chatId, chat.profile_id, profile?.driver ?? 'agy', model, null,
-        typeof imported?.native_id === 'string' ? imported.native_id : null)
+      const nativeId = typeof imported?.native_id === 'string' ? imported.native_id : null
+      const carry = nativeId ? null : buildCarryText(this.db, chatId, { excludeMessageId }) || null
+      return this.createSegment(chatId, chat.profile_id, profile?.driver ?? 'agy', model, carry, nativeId)
     })
   }
 
@@ -639,12 +640,12 @@ export class Queue {
       }
       const inputMessage = messageById(this.db, row.message_id)
       const isCompact = inputMessage?.text.trim() === '/compact'
-      await this.switchChatProfileForFailover(chatId, worker)
+      await this.switchChatProfileForFailover(chatId, worker, undefined, row.message_id)
       let { active, end } = await this.runItem(chatId, worker, row, isCompact)
       if (row.attempt === 1 && active.segment.driver === 'agy' && end.outcome === 'failed' && !active.toolStarted &&
         (end.toolSteps === undefined || end.toolSteps === 0) && (end.safeToRetry || end.toolSteps === 0) &&
         (end.quotaExhausted ?? isQuotaFailureMessage(end.text))) {
-        const retry = await this.switchChatProfileForFailover(chatId, worker, row.ticket)
+        const retry = await this.switchChatProfileForFailover(chatId, worker, row.ticket, row.message_id)
         if (retry && !active.stopped && !this.stopping) {
           this.takeDelta(worker)
           this.hub.append(chatId, 'progress', null)
@@ -699,26 +700,39 @@ export class Queue {
   private async runItem(chatId: string, worker: ChatWorker, row: QueueRow, isCompact: boolean) {
     const progress = { ticket: row.ticket, startedAt: row.started_at!, action: isCompact ? 'Сжимаем контекст…' : 'Думает…',
       stepCount: 0, activeToolCount: 0 }
-    const segment = this.segment(chatId)
+    const segment = this.segment(chatId, row.message_id)
     this.db.prepare('UPDATE messages SET segment_id=? WHERE id=?').run(segment.id, row.message_id)
     let done!: Active['done']
     const completed = new Promise<End>(resolve => { done = resolve })
-    const active: Active = { row, segment, stopped: false, wait: new AbortController(), done, progress, steps: new Map(), toolStarted: false }
+    const active: Active = { row, segment, nativeCompact: false, stopped: false, wait: new AbortController(), done,
+      progress, steps: new Map(), toolStarted: false }
     worker.active = active
     this.hub.append(chatId, 'progress', progress)
     this.hub.notify()
     let sent = false
     try {
+      if (worker.session && worker.segment?.id !== segment.id) await this.closeSession(chatId, worker)
       const session = await this.openSession(chatId, worker)
       await session.waitUntilIdle?.(active.wait.signal).catch(() => {})
       if (active.stopped || this.stopping || chatById(this.db, chatId)?.deleted_at !== null) done({ outcome: 'interrupted', text: '', safeToRetry: true })
       else {
         const input = messageById(this.db, row.message_id)!
         const goal = this.goalSnapshot(chatId)
-        const context = segment.driver === 'openai-compat' || !segment.carry_sent ? segment.carry_text : null
+        const attachments = attachmentIds(this.db, row.message_id).map(id => ({ id, path: this.files.path(id) }))
+        active.nativeCompact = isCompact && segment.driver !== 'openai-compat' &&
+          (segment.driver !== 'codex' || (!input.quote && !attachments.length))
+        let context: string | null = null
+        if (!active.nativeCompact && segment.carry_text) {
+          if (segment.driver === 'openai-compat') context = segment.carry_text
+          else if (!segment.carry_sent) {
+            context = buildCarryText(this.db, chatId, { excludeMessageId: row.message_id }) || segment.carry_text
+            if (context !== segment.carry_text) {
+              this.db.prepare('UPDATE session_segments SET carry_text=? WHERE id=?').run(context, segment.id)
+            }
+          }
+        }
         sent = true
-        await session.send({ id: this.turnId(row), messageId: row.message_id, text: input.text, quote: input.quote,
-          attachments: attachmentIds(this.db, row.message_id).map(id => ({ id, path: this.files.path(id) })),
+        await session.send({ id: this.turnId(row), messageId: row.message_id, text: input.text, quote: input.quote, attachments,
           context: context ?? undefined, goal: segment.driver !== 'codex' && goal?.status === 'active' ? goal.text : undefined })
       }
     } catch (error) {
@@ -745,7 +759,7 @@ export class Queue {
     return chat
   }
 
-  private async switchChatProfileForFailover(chatId: string, worker: ChatWorker, retryTicket?: string) {
+  private async switchChatProfileForFailover(chatId: string, worker: ChatWorker, retryTicket?: string, excludeMessageId?: string) {
     const chat = this.canSwitchAgyProfile(chatId, worker)
     if (!chat) return
     const snapshot = await this.agyFailover.snapshot()
@@ -766,8 +780,7 @@ export class Queue {
     const result = transaction(this.db, () => {
       const currentChat = this.canSwitchAgyProfile(chatId, worker, currentProfile.id)
       if (!currentChat || !this.agyFailover.isEnabled()) return
-      const context = confirmedContext(this.db, chatId, 6000)
-        .map(({ role, content }) => `${role}: ${content}`).join('\n\n')
+      const context = buildCarryText(this.db, chatId, { excludeMessageId })
       const target = this.config.profiles[next.profileId]
       this.db.prepare('UPDATE session_segments SET writable=0 WHERE chat_id=? AND writable=1').run(chatId)
       this.db.prepare('DELETE FROM chat_usage WHERE chat_id=?').run(chatId)
@@ -869,7 +882,10 @@ export class Queue {
       transaction(this.db, () => {
         this.db.prepare("UPDATE queue_items SET status='delivered',native_id=? WHERE ticket=? AND attempt=?")
           .run(event.nativeId ?? null, active.row.ticket, active.row.attempt)
-        this.db.prepare('UPDATE session_segments SET carry_sent=1 WHERE id=?').run(segment.id)
+        if (!active.nativeCompact) {
+          this.db.prepare('UPDATE session_segments SET carry_sent=1 WHERE id=?').run(segment.id)
+          segment.carry_sent = 1
+        }
         this.publish(this.get(active.row.ticket))
       })
     } else if (event.type === 'textDelta') {

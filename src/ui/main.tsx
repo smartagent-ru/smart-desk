@@ -1904,7 +1904,7 @@ function Workspace({ account, signOut, refreshAccount }: {
                 void api.setProfile(id, chat.profileId, { effort }).then(value => patchChat(id, value)).catch(report)
               }}>{effort === 'medium' ? 'med' : effort}</button>)}
           </div>}
-          <label class="carry-context" title="Перенести подтверждённый текст в новый сеанс"><input type="checkbox" checked={carryContext}
+          <label class="carry-context" title="Перенести историю разговора в новый сеанс"><input type="checkbox" checked={carryContext}
             onChange={event => setCarryContext(event.currentTarget.checked)} />Перенести контекст</label>
         </div>}
     </Modal>}

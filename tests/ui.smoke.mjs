@@ -60,7 +60,7 @@ await appendFile(file, [
   await writeFile(accountQuotaFile, JSON.stringify({ accounts: [{ provider: 'google', nick: 'agy-work',
     quota_cache: { 'gemini-5h': { remaining_pct: 94 }, 'gemini-weekly': { remaining_pct: 4 },
       '3p-5h': { remaining_pct: 40 }, '3p-weekly': { remaining_pct: 0 } } }] }))
-  const codexLog = JSON.stringify(join(directory, 'codex.ndjson'))
+  const codexLog = join(directory, 'codex.ndjson')
   await writeFile(config, `
 [profiles.default]
 driver = "agy"
@@ -80,7 +80,7 @@ models = { "fixture-lab-pro" = {}, "fixture-lab-fast" = {}, "fixture-lab-lite" =
 driver = "codex"
 label = "Синтетический профиль"
 model = "fixture-codex"
-env = { FAKE_CODEX_LOG = ${codexLog}, FAKE_CODEX_QUOTAS = "1" }
+env = { FAKE_CODEX_LOG = ${JSON.stringify(codexLog)}, FAKE_CODEX_QUOTAS = "1" }
 
 [[quotas.sources]]
 profile = "default"
@@ -211,8 +211,15 @@ bridge_send_command = ${JSON.stringify([process.execPath, bridgeScript, bridgeTr
   browser = await chromium.launch({ executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE || undefined,
     env: { PATH: process.env.PATH, HOME: directory, TMPDIR: directory, LANG: process.env.LANG },
     headless: true })
-  await t.test('model menu saves failover on mobile and locks manual route selections', async () => {
+  await t.test('model menu saves failover, locks manual route selections and carries history', async () => {
     const chat = await post('/api/chats', { title: 'Проверка автопереключения' })
+    const messagesPath = `/api/chats/${chat.id}/messages`
+    const waitCompleted = ticket => until(async () => {
+      const { messages } = await proxyFetch(address + messagesPath).then(response => response.json())
+      return messages.some(message => message.receipt?.ticket === ticket && message.receipt.outcome === 'completed')
+    })
+    const before = await post(messagesPath, { text: 'Решение до смены модели', clientMessageId: 'carry-before' })
+    await waitCompleted(before.ticket)
     const page = await browser.newPage({ viewport: { width: 390, height: 844 }, hasTouch: true })
     try {
       await page.goto(address + '/?chat=' + chat.id)
@@ -246,6 +253,13 @@ bridge_send_command = ${JSON.stringify([process.execPath, bridgeScript, bridgeTr
       assert.equal(current.model, 'fixture-codex')
       assert.equal(current.effort, 'xhigh')
       assert.equal(current.routerLocked, true)
+      const { ticket } = await post(messagesPath, { text: 'Продолжай после смены', clientMessageId: 'carry-after' })
+      await waitCompleted(ticket)
+      const turns = (await readFile(codexLog, 'utf8')).trim().split('\n').map(line => JSON.parse(line))
+      const carriedPrompt = turns.find(frame => frame.method === 'turn/start' &&
+        frame.params.input[0].text.endsWith('\n\nТекущее сообщение:\nПродолжай после смены'))?.params.input[0].text ?? ''
+      assert.match(carriedPrompt, /user: Решение до смены модели/)
+      assert.match(carriedPrompt, /assistant: Ответ: Решение до смены модели/)
     } finally {
       await page.close()
       const deleted = await proxyFetch(address + '/api/chats/' + chat.id, { method: 'DELETE' })

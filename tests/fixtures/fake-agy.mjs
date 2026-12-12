@@ -24,15 +24,16 @@ write({ event: 'init', conversation_id: conversationId, init: { model: 'fixture-
 let index = 0
 for await (const line of createInterface({ input: process.stdin })) {
   const frame = JSON.parse(line)
-  const content = frame.message?.content
-  if (frame.event !== 'user' || typeof content !== 'string') process.exit(21)
+  const prompt = frame.message?.content
+  if (frame.event !== 'user' || typeof prompt !== 'string') process.exit(21)
+  const content = prompt.split('\n\nТекущее сообщение:\n').at(-1)
   const stateFile = process.env.FAKE_STATE
   let prior = []
   if (stateFile) {
     try { prior = readFileSync(stateFile, 'utf8').trim().split('\n').filter(Boolean).map(JSON.parse) } catch {}
-    appendFileSync(stateFile, JSON.stringify({ content, resumed, pid: process.pid }) + '\n')
+    appendFileSync(stateFile, JSON.stringify({ content: prompt, resumed, pid: process.pid }) + '\n')
   }
-  const attempt = prior.filter(row => row.content === content).length
+  const attempt = prior.filter(row => row.content === prompt).length
   if (content.startsWith('recover') && attempt < 2) {
     if (!attempt) console.error('stream input cancelled')
     result({ status: 'CANCELED', response: '', finished_reason: 'interrupted', input_accepted: false })
