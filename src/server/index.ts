@@ -16,6 +16,7 @@ import { efforts, loadConfig, type Config } from '../core/config.js'
 import { Hub } from '../core/hub.js'
 import { Scheduler } from '../core/scheduler.js'
 import { Quotas } from '../core/quotas.js'
+import { AgyFailover, agyChatLoad, selectInitialAgyProfile } from '../core/agy-failover.js'
 import { Queue } from '../core/queue.js'
 import { probeProcessAsync } from '../core/process-probe.js'
 import { LegacyPoller } from '../adapters/legacy-poller.js'
@@ -162,9 +163,10 @@ export async function createServer(config: Config, driver?: Driver) {
     catch { /* doctor reports CLI contract diagnostics */ }
   }))
   const legacy = new LegacyPoller(config, db, hub, files)
+  const agyFailover = new AgyFailover(config)
   const queue = new Queue(db, hub, files, drivers, config, legacy, {
     silentCommandTimeoutMs: config.silentCommandTimeoutMs
-  })
+  }, agyFailover)
   let legacyStatuses = new Map<string, LiveStatus>()
   const statusAbort = new AbortController()
   const bridgeChatIds = new Set(config.sources.filter(source => source.bridgeSendCommand).map(source => source.chatId))
@@ -454,7 +456,7 @@ export async function createServer(config: Config, driver?: Driver) {
       .filter(chat => canRead(account, chat)).map(chat => summary(chat, account))
   })
   app.post('/api/chats', async (request, reply) => {
-    const user = identity(request)
+    const { account } = auth(request)
     const data = body(request)
     const title = string(data.title, 160).trim()
     const profileId = string(data.profileId ?? 'default', 100)
@@ -467,14 +469,19 @@ export async function createServer(config: Config, driver?: Driver) {
         cwd = canonical
       } catch { throw new HttpError(400, 'Invalid working directory') }
     }
-    if (!profilesFor(auth(request).account).some(profile => profile.id === profileId)) throw new HttpError(404, 'Profile not found')
+    const profiles = profilesFor(account)
+    if (!profiles.some(profile => profile.id === profileId)) throw new HttpError(404, 'Profile not found')
+    const snapshot = profileId === 'default' && config.profiles[profileId].driver === 'agy'
+      ? await agyFailover.snapshot() : undefined
     const chat = transaction(db, () => {
-      const chat = createChat(db, { owner: user, title, profileId, cwd })
+      const selected = snapshot && agyFailover.isEnabled() ? selectInitialAgyProfile({ ...snapshot, profiles,
+        fallbackProfileId: profileId, chatLoadByProfile: agyChatLoad(db), limits: agyFailover.limits }) : profileId
+      const chat = createChat(db, { owner: account.id, title, profileId: selected, cwd })
       hub.append(chat.id, 'chat', {})
       return chat
     })
     hub.notify()
-    return reply.code(201).send(summary(chat, auth(request).account))
+    return reply.code(201).send(summary(chat, account))
   })
   app.get('/api/folders', async request => db.prepare(`SELECT id,name,sort_order AS sortOrder FROM folders
     WHERE owner=? ORDER BY sort_order ASC,updated_at DESC,id`)

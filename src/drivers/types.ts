@@ -49,7 +49,8 @@ export type DriverEvent = Event & (
   | { type: 'delegate'; delegate: Delegate; dependent?: boolean }
   | { type: 'goal'; goal: GoalSnapshot }
   | { type: 'approvalRequired'; requestId: string; action: string }
-  | { type: 'turnEnd'; outcome: Exclude<TurnOutcome, 'pending'>; text: string; safeToRetry: boolean }
+  | { type: 'turnEnd'; outcome: Exclude<TurnOutcome, 'pending'>; text: string; safeToRetry: boolean;
+      quotaExhausted?: boolean; toolSteps?: number }
   | { type: 'exit'; code: number | null; recoverable: boolean }
 )
 export interface Driver {

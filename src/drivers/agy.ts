@@ -4,6 +4,7 @@ import { createInterface } from 'node:readline'
 import { promisify } from 'node:util'
 import { setTimeout as delay } from 'node:timers/promises'
 import { formatToolActivity } from '../core/activity.js'
+import { isQuotaFailureMessage } from '../core/agy-failover.js'
 import { cliEnv, isImageAttachment, promptText } from './transport.js'
 import type { Profile } from '../core/config.js'
 import type { Capabilities, Driver, DriverEvent, DriverSession, NativeSession, SessionSpec as Spec, TurnInput } from './types.js'
@@ -32,7 +33,8 @@ export class AgyDriver implements Driver {
 
 type Turn = {
   input: TurnInput; accepted: boolean; work: boolean; stopped: boolean; written: boolean
-  attempts: number; text: string; steps: Set<number>; tools: Set<number>; toolActions: Map<number, string>
+  attempts: number; text: string; stderr: string; toolSteps: number
+  steps: Set<number>; tools: Set<number>; toolActions: Map<number, string>
 }
 type Process = {
   child: ChildProcessWithoutNullStreams
@@ -80,6 +82,8 @@ class AgySession implements DriverSession {
     let tail = ''
     child.stderr.setEncoding('utf8').on('data', chunk => {
       tail = (tail + chunk).slice(-4096)
+      const turn = this.turn
+      if (turn && this.current === process) turn.stderr = (turn.stderr + chunk).slice(-4096)
       if (!cancelled.test(tail) || this.current !== process || process.cancelled) return
       process.cancelled = true
       // Give a terminal frame a chance to arrive after the stderr diagnostic.
@@ -98,7 +102,7 @@ class AgySession implements DriverSession {
       this.emit({ type: 'exit', code, recoverable: process.cancelled || code !== 0 })
       if (!turn) return
       if (turn.stopped) this.finish('interrupted', turn.text, !turn.written)
-      else if (!turn.written) this.recover(turn)
+      else if (!turn.written && !isQuotaFailureMessage(turn.stderr)) this.recover(turn)
       else this.finish('failed', turn.text, false)
     })
     return process
@@ -107,7 +111,7 @@ class AgySession implements DriverSession {
   async send(input: TurnInput) {
     if (this.closed || this.turn || this.restarting) throw new Error('Session is unavailable')
     const turn: Turn = { input, accepted: false, work: false, stopped: false, written: false,
-      attempts: 0, text: '', steps: new Set(), tools: new Set(), toolActions: new Map() }
+      attempts: 0, text: '', stderr: '', toolSteps: 0, steps: new Set(), tools: new Set(), toolActions: new Map() }
     this.turn = turn
     await this.write(turn)
   }
@@ -160,6 +164,7 @@ class AgySession implements DriverSession {
     if (step.step_type !== 'user_input') turn.work = true
     if (index !== undefined) turn.steps.add(index)
     const tool = step.step_type === 'tool'
+    if (tool) turn.toolSteps++
     if (tool && index !== undefined) {
       if (step.state === 'ACTIVE') turn.tools.add(index)
       else turn.tools.delete(index)
@@ -210,7 +215,8 @@ class AgySession implements DriverSession {
   private result(process: Process, turn: Turn, result: Record<string, unknown>) {
     if (this.nativeId && result.conversation_id && result.conversation_id !== this.nativeId) return
     const text = typeof result.response === 'string' ? result.response : turn.text
-    const diagnostic = [result.error, result.finished_reason, result.status].map(String).join(' ')
+    const diagnostic = [result.error, result.finished_reason, result.status].map(value =>
+      typeof value === 'object' ? JSON.stringify(value) : String(value)).join(' ')
     const interrupted = /(?:interrupt|cancel)/i.test(diagnostic)
     if ((cancelled.test(diagnostic) || interrupted) && !text.trim() && !turn.accepted && !turn.work
       && (result.input_accepted === false || result.finished_reason === 'input_cancelled_before_dispatch')) {
@@ -228,7 +234,7 @@ class AgySession implements DriverSession {
       })
       return
     }
-    this.finish(outcome, text, false)
+    this.finish(outcome, text, false, diagnostic)
   }
 
   private async retire(instance: Process, signal?: NodeJS.Signals) {
@@ -258,6 +264,7 @@ class AgySession implements DriverSession {
       if (turn.stopped || this.closed || turn.attempts >= 2) return false
       turn.attempts++
       turn.written = false
+      turn.stderr = ''
       this.emit({ type: 'toolStep', action: `Восстанавливаем чат · ${turn.attempts}/2`, stepCount: 0, activeToolCount: 0 })
       await delay(80 * turn.attempts)
       return true
@@ -269,9 +276,11 @@ class AgySession implements DriverSession {
     }).catch(() => this.finish('failed', '', false))
   }
 
-  private finish(outcome: 'completed' | 'failed' | 'interrupted', text: string, safeToRetry: boolean) {
-    if (!this.turn) return
-    this.emit({ type: 'turnEnd', outcome, text, safeToRetry })
+  private finish(outcome: 'completed' | 'failed' | 'interrupted', text: string, safeToRetry: boolean, diagnostic = '') {
+    const turn = this.turn
+    if (!turn) return
+    const quotaExhausted = outcome === 'failed' && isQuotaFailureMessage([diagnostic, turn.stderr, text].join(' '))
+    this.emit({ type: 'turnEnd', outcome, text, safeToRetry, quotaExhausted, toolSteps: turn.toolSteps })
     this.turn = undefined
   }
 

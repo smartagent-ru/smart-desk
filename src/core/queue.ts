@@ -1,7 +1,7 @@
 import { bridgeRoute, sendLegacy } from '../adapters/legacy-bridge.js'
 import { createHash, randomUUID } from 'node:crypto'
 import type { ApprovalDecision, Driver, DriverEvent, DriverSession, GoalAction } from '../drivers/types.js'
-import type { Account, Approval, Goal, ProcessProbe, Progress, Quote, Receipt, QueueView, Sender, ToolStep, TurnOutcome } from '../shared/protocol.js'
+import type { Account, Approval, Goal, ProcessProbe, Progress, Quote, Receipt, QueueView, Sender, ToolStep } from '../shared/protocol.js'
 import type { Attachments } from '../storage/attachments.js'
 import { bridgeStage, transaction, type Db } from '../storage/db.js'
 import { attachmentIds, canAccessChat, chatById, messageById, readDraft, receipt, storeChatUsage, storeDraft, type QueueRow } from '../storage/history.js'
@@ -9,6 +9,8 @@ import { allowed, type Config, type DriverName } from './config.js'
 import { userById } from '../storage/users.js'
 import { classifySender } from '../storage/senders.js'
 import { confirmedContext } from '../storage/context.js'
+import { AgyFailover, agyChatLoad, agySnapshotAccount, evaluateAgyAccountQuota, isQuotaFailureMessage,
+  selectAlternativeAgyProfile } from './agy-failover.js'
 import { Sleep } from './sleep.js'
 import { HttpError } from './errors.js'
 import type { Hub } from './hub.js'
@@ -28,8 +30,8 @@ export type Enqueue = {
 }
 type Segment = { id: number; native_id: string | null; driver: DriverName; profile_id: string
   selected_model: string | null; carry_text: string | null; carry_sent: number }
-type Active = { row: QueueRow; segment: Segment; stopped: boolean; wait: AbortController; done: (end: End) => void; progress: Progress; steps: Map<string, ToolStep> }
-type End = { outcome: Exclude<TurnOutcome, 'pending'>; text: string; safeToRetry: boolean }
+type Active = { row: QueueRow; segment: Segment; stopped: boolean; wait: AbortController; done: (end: End) => void; progress: Progress; steps: Map<string, ToolStep>; toolStarted: boolean }
+type End = Pick<Extract<DriverEvent, { type: 'turnEnd' }>, 'outcome' | 'text' | 'safeToRetry' | 'quotaExhausted' | 'toolSteps'>
 type ChatWorker = { running?: Promise<void>; session?: DriverSession; active?: Active; generation: number;
   sleep: Sleep; closing?: Promise<void>; opening?: Promise<DriverSession>; stream?: Promise<void>
   control?: Promise<unknown>; restarting?: Promise<void>; controls: number; segment?: Segment; background: boolean; dependent: Set<string>
@@ -51,7 +53,7 @@ export class Queue {
     private readonly drivers: Record<DriverName, Driver>, private readonly config: Config,
     private readonly legacy?: { beforeSend: (sourceId: string) => Promise<void>;
       afterSend: (sourceId: string, accepted: boolean) => void },
-    watchdog?: QueueWatchdogOptions) {
+    watchdog?: QueueWatchdogOptions, private readonly agyFailover = new AgyFailover(config)) {
     this.silentCommandTimeoutMs = watchdog?.silentCommandTimeoutMs ?? config.silentCommandTimeoutMs ?? 0
     this.probe = watchdog?.probe ?? probeProcessAsync
     if (this.silentCommandTimeoutMs > 0) {
@@ -627,40 +629,23 @@ export class Queue {
       }
       const inputMessage = messageById(this.db, row.message_id)
       const isCompact = inputMessage?.text.trim() === '/compact'
-      const progress = { ticket: row.ticket, startedAt: row.started_at!, action: isCompact ? 'Сжимаем контекст…' : 'Думает…',
-        stepCount: 0, activeToolCount: 0 }
-      const segment = this.segment(chatId)
-      this.db.prepare('UPDATE messages SET segment_id=? WHERE id=?').run(segment.id, row.message_id)
-      let done!: Active['done']
-      const completed = new Promise<End>(resolve => { done = resolve })
-      const active: Active = { row, segment, stopped: false, wait: new AbortController(), done, progress, steps: new Map() }
-      worker.active = active
-      this.hub.append(chatId, 'progress', progress)
-      this.hub.notify()
-      let sent = false
-      try {
-        const session = await this.openSession(chatId, worker)
-        await session.waitUntilIdle?.(active.wait.signal).catch(() => {})
-        if (active.stopped || this.stopping) done({ outcome: 'interrupted', text: '', safeToRetry: true })
-        else {
-          const input = messageById(this.db, row.message_id)!
-          const goal = this.goalSnapshot(chatId)
-          const context = segment.driver === 'openai-compat' || !segment.carry_sent ? segment.carry_text : null
-          sent = true
-          await session.send({ id: this.turnId(row), messageId: row.message_id, text: input.text, quote: input.quote,
-            attachments: attachmentIds(this.db, row.message_id).map(id => ({ id, path: this.files.path(id) })),
-            context: context ?? undefined, goal: segment.driver !== 'codex' && goal?.status === 'active' ? goal.text : undefined })
+      await this.switchChatProfileForFailover(chatId, worker)
+      let { active, end } = await this.runItem(chatId, worker, row, isCompact)
+      if (row.attempt === 1 && active.segment.driver === 'agy' && end.outcome === 'failed' && !active.toolStarted &&
+        (end.toolSteps === undefined || end.toolSteps === 0) && (end.safeToRetry || end.toolSteps === 0) &&
+        (end.quotaExhausted ?? isQuotaFailureMessage(end.text))) {
+        const retry = await this.switchChatProfileForFailover(chatId, worker, row.ticket)
+        if (retry && !active.stopped && !this.stopping) {
+          this.takeDelta(worker)
+          this.hub.append(chatId, 'progress', null)
+          const retried = await this.runItem(chatId, worker, retry, isCompact)
+          active = retried.active
+          end = retried.end
         }
-      } catch {
-        done({ outcome: 'failed', text: '', safeToRetry: !sent })
-        await this.closeSession(chatId, worker)
       }
-      const end = await completed
+      const { segment } = active
       if (end.outcome === 'completed') this.consecutiveWatchdogStops.delete(chatId)
-      clearTimeout(worker.flush)
-      worker.flush = undefined
-      const trailingDelta = worker.delta
-      worker.delta = ''
+      const trailingDelta = this.takeDelta(worker)
       worker.active = undefined
       transaction(this.db, () => {
         if (trailingDelta) this.hub.append(chatId, 'delta', { ticket: row.ticket, text: trailingDelta })
@@ -699,6 +684,99 @@ export class Queue {
       if (segment.driver === 'claude') await this.closeSession(chatId, worker)
       if (!this.hasWork(chatId)) break
     }
+  }
+
+  private async runItem(chatId: string, worker: ChatWorker, row: QueueRow, isCompact: boolean) {
+    const progress = { ticket: row.ticket, startedAt: row.started_at!, action: isCompact ? 'Сжимаем контекст…' : 'Думает…',
+      stepCount: 0, activeToolCount: 0 }
+    const segment = this.segment(chatId)
+    this.db.prepare('UPDATE messages SET segment_id=? WHERE id=?').run(segment.id, row.message_id)
+    let done!: Active['done']
+    const completed = new Promise<End>(resolve => { done = resolve })
+    const active: Active = { row, segment, stopped: false, wait: new AbortController(), done, progress, steps: new Map(), toolStarted: false }
+    worker.active = active
+    this.hub.append(chatId, 'progress', progress)
+    this.hub.notify()
+    let sent = false
+    try {
+      const session = await this.openSession(chatId, worker)
+      await session.waitUntilIdle?.(active.wait.signal).catch(() => {})
+      if (active.stopped || this.stopping || chatById(this.db, chatId)?.deleted_at !== null) done({ outcome: 'interrupted', text: '', safeToRetry: true })
+      else {
+        const input = messageById(this.db, row.message_id)!
+        const goal = this.goalSnapshot(chatId)
+        const context = segment.driver === 'openai-compat' || !segment.carry_sent ? segment.carry_text : null
+        sent = true
+        await session.send({ id: this.turnId(row), messageId: row.message_id, text: input.text, quote: input.quote,
+          attachments: attachmentIds(this.db, row.message_id).map(id => ({ id, path: this.files.path(id) })),
+          context: context ?? undefined, goal: segment.driver !== 'codex' && goal?.status === 'active' ? goal.text : undefined })
+      }
+    } catch (error) {
+      const quotaExhausted = segment.driver === 'agy' && error instanceof Error && isQuotaFailureMessage(error.message)
+      done({ outcome: 'failed', text: '', safeToRetry: !sent, quotaExhausted })
+      await this.closeSession(chatId, worker)
+    }
+    return { active, end: await completed }
+  }
+
+  private takeDelta(worker: ChatWorker) {
+    clearTimeout(worker.flush)
+    worker.flush = undefined
+    const text = worker.delta
+    worker.delta = ''
+    return text
+  }
+
+  private canSwitchAgyProfile(chatId: string, worker: ChatWorker, profileId?: string) {
+    const chat = chatById(this.db, chatId)
+    if (!chat || chat.deleted_at !== null || chat.router_locked || (profileId && chat.profile_id !== profileId) ||
+      this.config.profiles[chat.profile_id]?.driver !== 'agy' || this.stopping || worker.active?.stopped ||
+      worker.restarting || worker.controls || worker.background || worker.dependent.size || worker.approvals.size) return
+    return chat
+  }
+
+  private async switchChatProfileForFailover(chatId: string, worker: ChatWorker, retryTicket?: string) {
+    const chat = this.canSwitchAgyProfile(chatId, worker)
+    if (!chat) return
+    const snapshot = await this.agyFailover.snapshot()
+    if (!snapshot) return
+    const currentProfile = this.config.profiles[chat.profile_id]
+    const latest = this.canSwitchAgyProfile(chatId, worker, currentProfile.id)
+    if (!latest || !this.agyFailover.isEnabled()) return
+    const model = latest.selected_model ?? currentProfile.model
+    const limits = this.agyFailover.limits
+    const current = evaluateAgyAccountQuota(agySnapshotAccount(snapshot.snapshotAccounts, currentProfile), model, limits)
+    if (!retryTicket && !current.shouldSwitch) return
+    const username = userById(this.db, latest.owner)?.username ?? latest.owner
+    const profiles = Object.values(this.config.profiles).filter(profile => !profile.users || profile.users.includes(username))
+    const next = selectAlternativeAgyProfile({ ...snapshot, currentProfileId: currentProfile.id,
+      model: latest.selected_model, profiles, chatLoadByProfile: agyChatLoad(this.db), limits })
+    if (!next) return
+    await this.closeSession(chatId, worker)
+    const result = transaction(this.db, () => {
+      const currentChat = this.canSwitchAgyProfile(chatId, worker, currentProfile.id)
+      if (!currentChat || !this.agyFailover.isEnabled()) return
+      const context = confirmedContext(this.db, chatId, 6000)
+        .map(({ role, content }) => `${role}: ${content}`).join('\n\n')
+      const target = this.config.profiles[next.profileId]
+      this.db.prepare('UPDATE session_segments SET writable=0 WHERE chat_id=? AND writable=1').run(chatId)
+      this.db.prepare('DELETE FROM chat_usage WHERE chat_id=?').run(chatId)
+      this.createSegment(chatId, target.id, target.driver, currentChat.selected_model ?? target.model ?? null, context || null)
+      this.db.prepare('UPDATE chats SET profile_id=? WHERE id=?').run(target.id, chatId)
+      let retry: QueueRow | undefined
+      if (retryTicket) {
+        this.db.prepare('UPDATE queue_items SET attempt=attempt+1 WHERE ticket=?').run(retryTicket)
+        retry = this.get(retryTicket)
+      }
+      this.hub.append(chatId, 'chat', {})
+      return { retry }
+    })
+    if (!result) return
+    const pct = (value: number | null) => value === null ? '?' : `${value}%`
+    console.info(`[agy-failover] ${retryTicket ? 'reactive' : 'proactive'} switch chat=${chatId} ${currentProfile.id} -> ${next.profileId} ` +
+      `(weekly=${pct(current.weeklyPct)}, 5h=${pct(current.h5Pct)} -> weekly=${pct(next.weeklyPct)}, 5h=${pct(next.h5Pct)})`)
+    this.hub.notify()
+    return result.retry
   }
 
   private turnId(row: QueueRow) { return `${row.ticket}:${row.attempt}` }
@@ -798,6 +876,7 @@ export class Queue {
         this.hub.notify()
       }, 45)
     } else if (event.type === 'toolStep') {
+      if (event.activeToolCount || event.step?.kind === 'tool_use') active.toolStarted = true
       if (event.step) {
         const { id, kind, label } = event.step
         active.steps.set(id, { kind, label: label ?? active.steps.get(id)?.label ?? event.action })

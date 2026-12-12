@@ -40,17 +40,24 @@ const windows = [
 const field = (value: unknown) => typeof value === 'string' && value.trim() ? value.trim() : undefined
 const identity = (value: string) => value.trim().toLowerCase()
 
-export function snapshotAccount(accounts: unknown[], profile: Profile, at: number, login?: string): Account | undefined {
+export function matchProfileAccount<T extends Record<string, unknown>>(candidates: T[], profile: Profile, login?: string): T | undefined {
   const homes = [profile.env.CODEX_HOME, profile.env.HOME].filter(Boolean).map(home => normalize(home).replace(/\/$/, ''))
-  const provider = profile.driver === 'agy' ? ['agy', 'antigravity', 'google'] : [profile.driver]
-  const candidates = accounts.map(record).filter(account => field(account.provider)?.toLowerCase()
-    .split(/[+/\s,]+/).some(value => provider.includes(value)))
   const names = [profile.id, profile.label, profile.id.replace(/^(agy|codex|claude)[_-]/, ''),
     ...homes.map(home => basename(home))].map(identity)
-  const account = (login && candidates.find(account => identity(field(account.login) ?? '') === identity(login))) ||
-    candidates.find(account => field(account.home) && homes.includes(normalize(String(account.home)).replace(/\/$/, ''))) ||
-    candidates.find(account => [field(account.login), ...(field(account.nick)?.split('/') ?? [])]
+  return (login ? candidates.find(account => identity(field(account.login) ?? '') === identity(login)) : undefined) ??
+    candidates.find(account => field(account.home) && homes.includes(normalize(String(account.home)).replace(/\/$/, ''))) ??
+    candidates.find(account => [field(account.login), field(account.name), ...(field(account.nick)?.split('/') ?? [])]
       .some(name => name && names.includes(identity(name))))
+}
+
+export function snapshotProviderAccounts(accounts: unknown[], driver: Profile['driver']) {
+  const provider = driver === 'agy' ? ['agy', 'antigravity', 'google'] : [driver]
+  return accounts.map(record).filter(account => field(account.provider)?.toLowerCase()
+    .split(/[+/\s,]+/).some(value => provider.includes(value)))
+}
+
+export function snapshotAccount(accounts: unknown[], profile: Profile, at: number, login?: string): Account | undefined {
+  const account = matchProfileAccount(snapshotProviderAccounts(accounts, profile.driver), profile, login)
   if (!account) return
   const cache = record(account.quota_cache)
   const measured: number[] = []
@@ -83,7 +90,7 @@ function snapshot(value: unknown, fallbackTime: number): Account | undefined {
     plan: typeof data.plan === 'string' ? data.plan : undefined, updatedAt, quotaAt: updatedAt, quota }
 }
 
-async function sourceData(source: QuotaSource, profile?: Profile) {
+export async function sourceData(source: QuotaSource, profile?: Profile) {
   if (source.file) {
     const handle = await open(source.file, 'r')
     try {
