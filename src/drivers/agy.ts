@@ -4,7 +4,7 @@ import { createInterface } from 'node:readline'
 import { promisify } from 'node:util'
 import { setTimeout as delay } from 'node:timers/promises'
 import { formatToolActivity } from '../core/activity.js'
-import { isQuotaFailureMessage } from '../core/agy-failover.js'
+import { isAccountBannedMessage, isQuotaFailureMessage } from '../core/agy-failover.js'
 import { cliEnv, isImageAttachment, promptText } from './transport.js'
 import type { Profile } from '../core/config.js'
 import type { Capabilities, Driver, DriverEvent, DriverSession, NativeSession, SessionSpec as Spec, TurnInput } from './types.js'
@@ -279,7 +279,9 @@ class AgySession implements DriverSession {
   private finish(outcome: 'completed' | 'failed' | 'interrupted', text: string, safeToRetry: boolean, diagnostic = '') {
     const turn = this.turn
     if (!turn) return
-    const quotaExhausted = outcome === 'failed' && isQuotaFailureMessage([diagnostic, turn.stderr, text].join(' '))
+    const detail = [diagnostic, turn.stderr, text].join(' ')
+    // Бан аккаунта (403 ToS) — тоже повод сменить аккаунт: ход на нём не пройдёт никогда.
+    const quotaExhausted = outcome === 'failed' && (isQuotaFailureMessage(detail) || isAccountBannedMessage(detail))
     this.emit({ type: 'turnEnd', outcome, text, safeToRetry, quotaExhausted, toolSteps: turn.toolSteps })
     this.turn = undefined
   }

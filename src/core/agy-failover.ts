@@ -102,6 +102,17 @@ export function isQuotaFailureMessage(text: string) {
     .test(text.replaceAll('_', ' '))
 }
 
+/**
+ * 13.12.2026: аккаунт забанен Google (403 ToS) — это не исчерпание квоты, но ход на нём
+ * уже не пройдёт никогда. Без отдельного признака пять чатов на agy_pp06 бились бы в
+ * мёртвый аккаунт каждый ход: автопереключение ждало «quota», а приходил «PERMISSION_DENIED».
+ * Смена аккаунта здесь — реакция на отказ входа, а не обход запрета.
+ */
+export function isAccountBannedMessage(text: string) {
+  return /(?:violation of Terms of Service|PERMISSION_DENIED \(code 403\)|service has been disabled in this account)/i
+    .test(text)
+}
+
 type Snapshot = { snapshotAccounts: unknown[]; directPool?: unknown[] }
 
 export class AgyFailover {

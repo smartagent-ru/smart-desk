@@ -9,8 +9,8 @@ import { allowed, type Config, type DriverName } from './config.js'
 import { userById } from '../storage/users.js'
 import { classifySender } from '../storage/senders.js'
 import { buildCarryText } from '../storage/context.js'
-import { AgyFailover, agyChatLoad, agySnapshotAccount, evaluateAgyAccountQuota, isQuotaFailureMessage,
-  selectAlternativeAgyProfile } from './agy-failover.js'
+import { AgyFailover, agyChatLoad, agySnapshotAccount, evaluateAgyAccountQuota, isAccountBannedMessage,
+  isQuotaFailureMessage, selectAlternativeAgyProfile } from './agy-failover.js'
 import { Sleep } from './sleep.js'
 import { HttpError } from './errors.js'
 import type { Hub } from './hub.js'
@@ -644,7 +644,7 @@ export class Queue {
       let { active, end } = await this.runItem(chatId, worker, row, isCompact)
       if (row.attempt === 1 && active.segment.driver === 'agy' && end.outcome === 'failed' && !active.toolStarted &&
         (end.toolSteps === undefined || end.toolSteps === 0) && (end.safeToRetry || end.toolSteps === 0) &&
-        (end.quotaExhausted ?? isQuotaFailureMessage(end.text))) {
+        (end.quotaExhausted ?? (isQuotaFailureMessage(end.text) || isAccountBannedMessage(end.text)))) {
         const retry = await this.switchChatProfileForFailover(chatId, worker, row.ticket, row.message_id)
         if (retry && !active.stopped && !this.stopping) {
           this.takeDelta(worker)
