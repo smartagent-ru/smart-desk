@@ -3,7 +3,8 @@ import { readFile, unlink, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { test, type TestContext } from 'node:test'
 import {
-  AgyFailover, agySnapshotAccount, evaluateAgyAccountQuota, isQuotaFailureMessage, isSnapshotAccountBlocked,
+  AgyFailover, agySnapshotAccount, evaluateAgyAccountQuota, isAccountBannedMessage, isQuotaFailureMessage,
+  isSnapshotAccountBlocked,
   selectAlternativeAgyProfile, selectInitialAgyProfile, shouldProactivelySwitchAccount
 } from '../src/core/agy-failover.js'
 import { loadConfig, type Profile } from '../src/core/config.js'
@@ -41,6 +42,22 @@ test('weekly and five-hour thresholds use raw percentages and strict comparisons
   }
   assert.equal(agySnapshotAccount([{ ...snapshotAccounts[0], nick: 'wrong' }], profiles[0])?.nick, 'wrong')
   assert.equal(agySnapshotAccount([{ ...snapshotAccounts[1], home: undefined, nick: 'Google / 635' }], profiles[1])?.provider, 'Google')
+})
+
+test('a Terms-of-Service ban is a switch trigger, not only a quota event', () => {
+  // 13.12.2026: n061 и pp06 получили 403 «violation of Terms of Service». Ход на них не
+  // пройдёт никогда, а признак quota не срабатывал — чаты бились в мёртвый аккаунт.
+  const ban = 'AGY_ERROR: {"error_code":403,"short_error":"PERMISSION_DENIED (code 403): '
+    + 'This service has been disabled in this account for violation of Terms of Service."}'
+  assert.equal(isAccountBannedMessage(ban), true)
+  assert.equal(isQuotaFailureMessage(ban), false, 'бан не должен притворяться исчерпанием квоты')
+  assert.equal(isAccountBannedMessage('RESOURCE_EXHAUSTED: quota'), false)
+  assert.equal(isAccountBannedMessage('обычный ответ модели'), false)
+  // Статус из реестра доходит до снимка: забаненный аккаунт не выбирается.
+  const banned = { ...account('pp06', 1.9, 100), status: 'заблокирован (403 ToS 13.12, апелляция)' }
+  assert.equal(isSnapshotAccountBlocked(banned, gemini), true)
+  const next = selectAlternativeAgyProfile({ ...selection, currentProfileId: 'agy_pp06' })
+  assert.notEqual(next?.profileId, 'agy_pp06')
 })
 
 test('zero, disabled, unavailable and unknown accounts have distinct quota states', () => {
