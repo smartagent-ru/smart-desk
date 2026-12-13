@@ -50,7 +50,7 @@ export type DriverEvent = Event & (
   | { type: 'goal'; goal: GoalSnapshot }
   | { type: 'approvalRequired'; requestId: string; action: string }
   | { type: 'turnEnd'; outcome: Exclude<TurnOutcome, 'pending'>; text: string; safeToRetry: boolean;
-      quotaExhausted?: boolean; toolSteps?: number }
+      quotaExhausted?: boolean; failureKind?: 'missing_session'; toolSteps?: number }
   | { type: 'exit'; code: number | null; recoverable: boolean }
 )
 export interface Driver {

@@ -44,6 +44,11 @@ type Process = {
 }
 const cancelled = /stream input cancell?ed/i
 
+export function isMissingSessionMessage(text: string) {
+  return /\b(?:conversation|session)\s+(?:"[^"]+"|'[^']+'|[\w.:-]+)\s+not\s+found\b|\bconversation\s+not\s+found\b/i
+    .test(text)
+}
+
 class AgySession implements DriverSession {
   private readonly stream = new EventEmitter()
   private current?: Process
@@ -99,10 +104,11 @@ class AgySession implements DriverSession {
       this.current = undefined
       if (this.closed) return
       const turn = this.turn
-      this.emit({ type: 'exit', code, recoverable: process.cancelled || code !== 0 })
+      const missing = Boolean(this.nativeId) && !turn?.accepted && !turn?.work && isMissingSessionMessage(turn?.stderr ?? tail)
+      this.emit({ type: 'exit', code, recoverable: !missing && (process.cancelled || code !== 0) })
       if (!turn) return
       if (turn.stopped) this.finish('interrupted', turn.text, !turn.written)
-      else if (!turn.written && !isQuotaFailureMessage(turn.stderr)) this.recover(turn)
+      else if (!turn.written && !isQuotaFailureMessage(turn.stderr) && !missing) this.recover(turn)
       else this.finish('failed', turn.text, false)
     })
     return process
@@ -261,7 +267,7 @@ class AgySession implements DriverSession {
     this.current = undefined
     this.restarting = (async () => {
       if (process) await this.retire(process)
-      if (turn.stopped || this.closed || turn.attempts >= 2) return false
+      if (turn.stopped || this.closed || turn.attempts >= 2 || (this.nativeId && isMissingSessionMessage(turn.stderr))) return false
       turn.attempts++
       turn.written = false
       turn.stderr = ''
@@ -280,9 +286,12 @@ class AgySession implements DriverSession {
     const turn = this.turn
     if (!turn) return
     const detail = [diagnostic, turn.stderr, text].join(' ')
+    const missingSession = outcome === 'failed' && Boolean(this.nativeId) && !turn.accepted && !turn.work &&
+      isMissingSessionMessage(detail)
     // Бан аккаунта (403 ToS) — тоже повод сменить аккаунт: ход на нём не пройдёт никогда.
-    const quotaExhausted = outcome === 'failed' && (isQuotaFailureMessage(detail) || isAccountBannedMessage(detail))
-    this.emit({ type: 'turnEnd', outcome, text, safeToRetry, quotaExhausted, toolSteps: turn.toolSteps })
+    const quotaExhausted = outcome === 'failed' && !missingSession && (isQuotaFailureMessage(detail) || isAccountBannedMessage(detail))
+    const failureKind = missingSession ? 'missing_session' as const : undefined
+    this.emit({ type: 'turnEnd', outcome, text, safeToRetry: safeToRetry || missingSession, quotaExhausted, failureKind, toolSteps: turn.toolSteps })
     this.turn = undefined
   }
 

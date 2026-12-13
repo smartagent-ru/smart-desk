@@ -1,6 +1,7 @@
 import { bridgeRoute, sendLegacy } from '../adapters/legacy-bridge.js'
 import { createHash, randomUUID } from 'node:crypto'
 import type { ApprovalDecision, Driver, DriverEvent, DriverSession, GoalAction } from '../drivers/types.js'
+import { isMissingSessionMessage } from '../drivers/agy.js'
 import type { Account, Approval, Goal, ProcessProbe, Progress, Quote, Receipt, QueueView, Sender, ToolStep } from '../shared/protocol.js'
 import type { Attachments } from '../storage/attachments.js'
 import { bridgeStage, transaction, type Db } from '../storage/db.js'
@@ -31,7 +32,7 @@ export type Enqueue = {
 type Segment = { id: number; native_id: string | null; driver: DriverName; profile_id: string; model: string | null
   selected_model: string | null; carry_text: string | null; carry_sent: number }
 type Active = { row: QueueRow; segment: Segment; nativeCompact: boolean; stopped: boolean; wait: AbortController; done: (end: End) => void; progress: Progress; steps: Map<string, ToolStep>; toolStarted: boolean }
-type End = Pick<Extract<DriverEvent, { type: 'turnEnd' }>, 'outcome' | 'text' | 'safeToRetry' | 'quotaExhausted' | 'toolSteps'>
+type End = Pick<Extract<DriverEvent, { type: 'turnEnd' }>, 'outcome' | 'text' | 'safeToRetry' | 'quotaExhausted' | 'failureKind' | 'toolSteps'>
 type ChatWorker = { running?: Promise<void>; session?: DriverSession; active?: Active; generation: number;
   sleep: Sleep; closing?: Promise<void>; opening?: Promise<DriverSession>; stream?: Promise<void>
   control?: Promise<unknown>; restarting?: Promise<void>; controls: number; segment?: Segment; background: boolean; dependent: Set<string>
@@ -642,6 +643,17 @@ export class Queue {
       const isCompact = inputMessage?.text.trim() === '/compact'
       await this.switchChatProfileForFailover(chatId, worker, undefined, row.message_id)
       let { active, end } = await this.runItem(chatId, worker, row, isCompact)
+      if (end.outcome === 'failed' && end.failureKind === 'missing_session' && !active.stopped && !this.stopping &&
+        !active.toolStarted && this.get(row.ticket).status !== 'delivered') {
+        const retry = await this.rotateMissingSession(chatId, worker, active, row)
+        if (retry && !active.stopped && !this.stopping) {
+          this.takeDelta(worker)
+          this.hub.append(chatId, 'progress', null)
+          const retried = await this.runItem(chatId, worker, retry, isCompact)
+          active = retried.active
+          end = retried.end
+        }
+      }
       if (row.attempt === 1 && active.segment.driver === 'agy' && end.outcome === 'failed' && !active.toolStarted &&
         (end.toolSteps === undefined || end.toolSteps === 0) && (end.safeToRetry || end.toolSteps === 0) &&
         (end.quotaExhausted ?? (isQuotaFailureMessage(end.text) || isAccountBannedMessage(end.text)))) {
@@ -737,8 +749,12 @@ export class Queue {
           context: context ?? undefined, goal: segment.driver !== 'codex' && goal?.status === 'active' ? goal.text : undefined })
       }
     } catch (error) {
-      const quotaExhausted = segment.driver === 'agy' && error instanceof Error && isQuotaFailureMessage(error.message)
-      done({ outcome: 'failed', text: '', safeToRetry: !sent, quotaExhausted })
+      const missingSession = segment.driver === 'agy' && Boolean(segment.native_id) && error instanceof Error &&
+        isMissingSessionMessage(error.message)
+      const quotaExhausted = segment.driver === 'agy' && !missingSession && error instanceof Error &&
+        isQuotaFailureMessage(error.message)
+      done({ outcome: 'failed', text: '', safeToRetry: !sent || missingSession, quotaExhausted,
+        failureKind: missingSession ? 'missing_session' : undefined })
       await this.closeSession(chatId, worker)
     }
     return { active, end: await completed }
@@ -750,6 +766,26 @@ export class Queue {
     const text = worker.delta
     worker.delta = ''
     return text
+  }
+
+  private async rotateMissingSession(chatId: string, worker: ChatWorker, active: Active, row: QueueRow) {
+    await this.closeSession(chatId, worker)
+    const rotated = transaction(this.db, () => {
+      const chat = chatById(this.db, chatId)
+      if (!chat || chat.deleted_at !== null || this.stopping || active.stopped) return
+      if (this.get(row.ticket).status === 'delivered') return
+      const context = buildCarryText(this.db, chatId, { excludeMessageId: row.message_id }) || null
+      this.db.prepare('UPDATE session_segments SET writable=0 WHERE chat_id=? AND writable=1').run(chatId)
+      this.db.prepare('DELETE FROM chat_usage WHERE chat_id=?').run(chatId)
+      const nextSegment = this.createSegment(chatId, active.segment.profile_id, active.segment.driver,
+        active.segment.selected_model, context, null)
+      this.db.prepare('UPDATE queue_items SET attempt=attempt+1 WHERE ticket=?').run(row.ticket)
+      return { nextSegment, retry: this.get(row.ticket), hasCarry: Boolean(context) }
+    })
+    if (!rotated) return
+    console.info(`[agy-session] missing native session chat=${chatId} seg=${active.segment.id} -> seg=${rotated.nextSegment.id} ` +
+      `rotated${rotated.hasCarry ? ' with carry_text' : ''}`)
+    return rotated.retry
   }
 
   private canSwitchAgyProfile(chatId: string, worker: ChatWorker, profileId?: string) {
