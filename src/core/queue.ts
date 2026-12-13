@@ -8,7 +8,7 @@ import { attachmentIds, canAccessChat, chatById, messageById, readDraft, receipt
 import { allowed, type Config, type DriverName } from './config.js'
 import { userById } from '../storage/users.js'
 import { classifySender } from '../storage/senders.js'
-import { buildCarryText } from '../storage/context.js'
+import { buildCarryText, refreshChatSummary, storeChatSummary } from '../storage/context.js'
 import { AgyFailover, agyChatLoad, agySnapshotAccount, evaluateAgyAccountQuota, isAccountBannedMessage,
   isQuotaFailureMessage, selectAlternativeAgyProfile } from './agy-failover.js'
 import { Sleep } from './sleep.js'
@@ -673,6 +673,7 @@ export class Queue {
           .run(status, end.outcome, Date.now(), Number(end.safeToRetry), row.ticket)
         const answerText = end.text || (isCompact && end.outcome === 'completed' ? '✓ Контекст сжат' : '')
         if (answerText || active.steps.size) this.saveAnswer(chatId, segment.id, answerText, [...active.steps.values()])
+        if (isCompact && end.outcome === 'completed') this.saveCompactSummary(chatId, row.message_id, end.text)
         if (this.restartRecovery && status === 'delivered' && end.outcome === 'interrupted' && !end.text.trim()) {
           const resumeClientId = `restart-resume:${row.ticket}`
           const already = this.db.prepare('SELECT 1 FROM queue_items WHERE chat_id=? AND client_id=?').get(chatId, resumeClientId)
@@ -920,6 +921,18 @@ export class Queue {
       VALUES (?,?,?,'assistant',?,?,?,'agent','Агент')`).run(id, chatId, segmentId, text, now, JSON.stringify(steps))
     this.db.prepare('UPDATE chats SET updated_at=? WHERE id=?').run(now, chatId)
     this.hub.append(chatId, 'message', messageById(this.db, id))
+  }
+
+  private saveCompactSummary(chatId: string, compactMessageId: string, summaryText: string) {
+    const compactRow = this.db.prepare('SELECT row_id FROM messages WHERE id=?').get(compactMessageId)
+    if (!compactRow) return
+    const upToRowId = Number(compactRow.row_id)
+    const trimmed = summaryText.trim()
+    if (trimmed && trimmed !== '✓ Контекст сжат' && trimmed !== 'Контекст сжат') {
+      storeChatSummary(this.db, chatId, trimmed, upToRowId)
+    } else {
+      refreshChatSummary(this.db, chatId, upToRowId)
+    }
   }
 
   private closeSession(chatId: string, worker: ChatWorker) {
