@@ -83,6 +83,15 @@ export function seenSequence(db: Db, user: string, chatId: string) {
   return Number(db.prepare('SELECT last_read_seq FROM user_chats WHERE user_id=? AND chat_id=?').get(user, chatId)?.last_read_seq ?? 0)
 }
 
+export function setManualUnread(db: Db, user: string, chatId: string, unread: boolean) {
+  if (unread) {
+    db.prepare(`INSERT INTO user_chats(user_id,chat_id,manual_unread) VALUES (?,?,1)
+      ON CONFLICT(user_id,chat_id) DO UPDATE SET manual_unread=1`).run(user, chatId)
+  } else {
+    markRead(db, user, chatId)
+  }
+}
+
 const humanUnreadCondition = `m.chat_id=? AND m.bridge_staging<>${bridgeStage.hidden} AND m.role='assistant' AND trim(m.text)!='' AND m.row_id>? AND (
   m.needs_answer=1 OR COALESCE((
     SELECT u.sender_kind FROM messages u
@@ -221,13 +230,14 @@ export function updateUserChatPreferences(
   now = Date.now()
 ) {
   const old = db.prepare(
-    'SELECT pinned,seen_at,last_read_seq,click_score,click_at FROM user_chats WHERE user_id=? AND chat_id=?'
+    'SELECT pinned,seen_at,last_read_seq,click_score,click_at,manual_unread FROM user_chats WHERE user_id=? AND chat_id=?'
   ).get(user, chatId) as {
     pinned: number
     seen_at: number
     last_read_seq: number
     click_score: number
     click_at: number
+    manual_unread: number
   } | undefined
 
   const latest = prefs.seen === true
@@ -237,6 +247,7 @@ export function updateUserChatPreferences(
   const seen = prefs.seen === true ? now : Number(old?.seen_at ?? 0)
   const seq = prefs.seen === true ? Number(latest?.seq ?? 0) : Number(old?.last_read_seq ?? 0)
   const pinned = typeof prefs.pinned === 'boolean' ? Number(prefs.pinned) : Number(old?.pinned ?? 0)
+  const manualUnread = prefs.seen === true ? 0 : Number(old?.manual_unread ?? 0)
 
   let clickScore = Number(old?.click_score ?? 0)
   let clickAt = Number(old?.click_at ?? 0)
@@ -248,10 +259,10 @@ export function updateUserChatPreferences(
     clickAt = now
   }
 
-  db.prepare(`INSERT INTO user_chats(user_id,chat_id,seen_at,pinned,last_read_seq,click_score,click_at) VALUES (?,?,?,?,?,?,?)
+  db.prepare(`INSERT INTO user_chats(user_id,chat_id,seen_at,pinned,last_read_seq,click_score,click_at,manual_unread) VALUES (?,?,?,?,?,?,?,?)
     ON CONFLICT(user_id,chat_id) DO UPDATE SET pinned=excluded.pinned,seen_at=excluded.seen_at,
-    last_read_seq=excluded.last_read_seq,click_score=excluded.click_score,click_at=excluded.click_at`)
-    .run(user, chatId, seen, pinned, seq, clickScore, clickAt)
+    last_read_seq=excluded.last_read_seq,click_score=excluded.click_score,click_at=excluded.click_at,manual_unread=excluded.manual_unread`)
+    .run(user, chatId, seen, pinned, seq, clickScore, clickAt, manualUnread)
 
   return { seenAt: seen, pinned: Boolean(pinned), lastReadSeq: seq, clickScore, clickAt }
 }

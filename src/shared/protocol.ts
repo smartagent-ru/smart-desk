@@ -97,7 +97,7 @@ export type ChatSummary = {
   bridgeAvailable: boolean; bridgeEnabled: boolean
   id: string; title: string; profileId: string; profileLabel: string; model: string | null
   effort: string | null; actualModel: string | null; updatedAt: number; preview: string; progress: Progress | null; usage: Usage | null
-  activeGoal: boolean; unread: boolean; pinned: boolean; sleeping: boolean; processState: ProcessState; driver: string; approvals: Approval[]
+  activeGoal: boolean; unread: boolean; manual_unread?: boolean; pinned: boolean; sleeping: boolean; processState: ProcessState; driver: string; approvals: Approval[]
   seenSeq?: number
   folder: string | null; sortOrder: number; pinned_at: number | null; archived: boolean; unread_count: number; question_count: number;
   oldestQuestionAt?: number | null

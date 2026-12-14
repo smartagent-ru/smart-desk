@@ -204,6 +204,9 @@ const migrations: (string | ((db: DatabaseSync) => void))[] = [`
   if (!columns.some(column => column.name === 'click_at')) {
     db.exec('ALTER TABLE user_chats ADD COLUMN click_at INTEGER NOT NULL DEFAULT 0')
   }
+  if (!columns.some(column => column.name === 'manual_unread')) {
+    db.exec('ALTER TABLE user_chats ADD COLUMN manual_unread INTEGER NOT NULL DEFAULT 0')
+  }
 }]
 
 export function transaction<T>(db: DatabaseSync, run: () => T): T {

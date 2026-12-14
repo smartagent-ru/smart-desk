@@ -9,7 +9,7 @@ import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } 
 import { fileURLToPath } from 'node:url'
 import { bridgeStage, databaseName, openDb, transaction } from '../storage/db.js'
 import { Attachments, maxAttachmentBytes } from '../storage/attachments.js'
-import { allBaseChatSortMetrics, applySingleUserChatSortBoost, applyUserChatSortBoost, canAccessChat, chatById, chatSortMetrics, createChat, firstMessageAfter, history, lastTurnIssue, messageById, messageCounts, jumpMessage, quoteFor, readDraft, seenSequence, storeDraft, updateUserChatPreferences, type BaseChatSortMetrics, type Chat, type ChatSortMetrics } from '../storage/history.js'
+import { allBaseChatSortMetrics, applySingleUserChatSortBoost, applyUserChatSortBoost, canAccessChat, chatById, chatSortMetrics, createChat, firstMessageAfter, history, lastTurnIssue, messageById, messageCounts, jumpMessage, quoteFor, readDraft, seenSequence, setManualUnread, storeDraft, updateUserChatPreferences, type BaseChatSortMetrics, type Chat, type ChatSortMetrics } from '../storage/history.js'
 import { createDrivers, modelCapabilities } from '../drivers/registry.js'
 import type { Driver } from '../drivers/types.js'
 import { HttpError } from '../core/errors.js'
@@ -336,8 +336,9 @@ export async function createServer(config: Config, driver?: Driver) {
     const profile = config.profiles[chat.profile_id]
     const latest = db.prepare(`SELECT text,role,created_at FROM messages WHERE chat_id=? AND bridge_staging<>${bridgeStage.hidden}
       ORDER BY created_at DESC,row_id DESC LIMIT 1`).get(chat.id)
-    const prefs = db.prepare('SELECT last_read_seq,pinned FROM user_chats WHERE user_id=? AND chat_id=?').get(user, chat.id)
+    const prefs = db.prepare('SELECT last_read_seq,pinned,manual_unread FROM user_chats WHERE user_id=? AND chat_id=?').get(user, chat.id)
     const seenSeq = Number(prefs?.last_read_seq ?? 0)
+    const manualUnread = Boolean(prefs?.manual_unread)
     const counts = messageCounts(db, chat.id, seenSeq)
     const metrics = sortMetrics ?? getSortMetric(chat.id, user)
     const usage = db.prepare(`SELECT used,context_limit AS "limit",updated_at AS updatedAt FROM chat_usage WHERE chat_id=?`)
@@ -377,7 +378,7 @@ export async function createServer(config: Config, driver?: Driver) {
         ...(bridgeEnabled && external?.queuedItems && { queuedItems: external.queuedItems }),
         ...(bridgeEnabled && external?.queuePaused !== undefined && { queuePaused: external.queuePaused }),
         ...((delegates > 0 || external?.delegates !== undefined) && { delegates }), ...(delegateItems && { delegateItems }) },
-      routerLocked: Boolean(chat.router_locked), pinned_at: chat.pinned_at, seenSeq, unread: counts.unread_count > 0, ...counts,
+      routerLocked: Boolean(chat.router_locked), pinned_at: chat.pinned_at, seenSeq, unread: counts.unread_count > 0 || manualUnread, manual_unread: manualUnread, ...counts,
       ...metrics,
       lastTurnIssue: lastTurnIssue(db, chat.id),
       sleeping: processState === 'asleep', processState, driver: profile?.driver ?? 'agy', approvals: queue.approvals(chat.id),
@@ -698,6 +699,16 @@ export async function createServer(config: Config, driver?: Driver) {
     hub.notify()
     return summary(chat, auth(request).account)
   })
+  app.post('/api/chats/:id/unread', async request => {
+    const { chat, user } = requireChat(request)
+    const unread = flag(body(request).unread)
+    transaction(db, () => {
+      setManualUnread(db, user, chat.id, unread)
+      hub.append(chat.id, 'chat', {}, user)
+    })
+    hub.notify()
+    return summary(chat, auth(request).account)
+  })
   app.get('/api/chats/:id/questions', async request => {
     const { chat } = requireChat(request)
     const { direction, from } = request.query as { direction?: string; from?: string }
@@ -762,12 +773,20 @@ export async function createServer(config: Config, driver?: Driver) {
     const { chat, user } = requireChat(request)
     const data = body(request)
     const quoteId = data.quote && typeof data.quote === 'object' ? (data.quote as { messageId?: unknown }).messageId : data.quoteId
+    const sender = attribution(request, data)
     const receipt = queue.enqueue(chat.id, user, { text: string(data.text ?? '', 100_000, true),
       clientMessageId: string(data.clientMessageId, 200), attachments: attachments(data.attachments),
-      attribution: attribution(request, data),
+      attribution: sender,
       quote: quoteId ? quoteFor(db, chat.id, string(quoteId, 200)) : null,
       urgent: data.urgent === undefined ? false : flag(data.urgent),
       draftRevision: data.draftRevision === undefined ? undefined : integer(data.draftRevision) })
+    if (sender.senderKind === 'human') {
+      const changed = db.prepare('UPDATE user_chats SET manual_unread=0 WHERE user_id=? AND chat_id=? AND manual_unread=1').run(user, chat.id).changes
+      if (changed > 0) {
+        hub.append(chat.id, 'chat', {}, user)
+        hub.notify()
+      }
+    }
     return reply.code(202).send(receipt.bridged ? { ...receipt, message: messageById(db, receipt.messageId) } : receipt)
   })
   app.post('/api/chats/:id/stop', async request => {

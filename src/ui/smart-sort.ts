@@ -8,6 +8,7 @@ export type SmartSortChatLike = {
   question_count: number
   unread_count?: number
   unread?: boolean
+  manual_unread?: boolean
   approvals: readonly unknown[]
   liveStatus?: { delegates?: number } | null
   oldestQuestionAt?: number | null
@@ -39,8 +40,8 @@ export function isNeedReplyChat(chat: Pick<SmartSortChatLike, 'question_count' |
   return chat.question_count > 0 || chat.approvals.length > 0
 }
 
-export function isUnreadChat(chat: Pick<SmartSortChatLike, 'unread_count' | 'unread'>): boolean {
-  return (chat.unread_count ?? 0) > 0 || Boolean(chat.unread)
+export function isUnreadChat(chat: Pick<SmartSortChatLike, 'unread_count' | 'unread' | 'manual_unread'>): boolean {
+  return (chat.unread_count ?? 0) > 0 || Boolean(chat.unread) || Boolean(chat.manual_unread)
 }
 
 export function isWorkingChat<T extends Pick<SmartSortChatLike, 'liveStatus'>>(
