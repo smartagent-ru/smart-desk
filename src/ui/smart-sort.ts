@@ -109,25 +109,17 @@ export function compareWorking(a: SmartSortChatLike, b: SmartSortChatLike): numb
 
 /**
  * Tier 4 (Остальные спокойные чаты):
- * - humanScore > HUMAN_SCORE_THRESHOLD: по убыванию humanScore (недавно активные с человеком)
- * - humanScore <= HUMAN_SCORE_THRESHOLD: по алфавиту (ru, A-Z/А-Я)
+ * - чаты, куда человек писал (lastHumanAt > 0): по времени последнего сообщения человека (свежее выше)
+ * - чаты без сообщений человека: по алфавиту (ru, A-Z/А-Я)
  */
 export function compareCalm(a: SmartSortChatLike, b: SmartSortChatLike): number {
-  const scoreA = a.humanScore ?? 0
-  const scoreB = b.humanScore ?? 0
-  const activeA = scoreA > HUMAN_SCORE_THRESHOLD
-  const activeB = scoreB > HUMAN_SCORE_THRESHOLD
+  const lastHumanA = a.lastHumanAt ?? 0
+  const lastHumanB = b.lastHumanAt ?? 0
+  const hasHumanA = lastHumanA > 0
+  const hasHumanB = lastHumanB > 0
 
-  if (activeA !== activeB) return activeA ? -1 : 1
-
-  if (activeA && activeB) {
-    if (scoreA !== scoreB) return scoreB - scoreA
-    const lastHumanA = a.lastHumanAt ?? 0
-    const lastHumanB = b.lastHumanAt ?? 0
-    if (lastHumanA !== lastHumanB) return lastHumanB - lastHumanA
-    if (b.updatedAt !== a.updatedAt) return b.updatedAt - a.updatedAt
-    return compareTitleRuAsc(a, b)
-  }
+  if (hasHumanA !== hasHumanB) return hasHumanA ? -1 : 1
+  if (hasHumanA && hasHumanB && lastHumanA !== lastHumanB) return lastHumanB - lastHumanA
 
   return compareTitleRuAsc(a, b)
 }

@@ -95,12 +95,22 @@ test('smart sort alphabetical calm tier sorts Russian and Latin titles cleanly',
   const chats = [
     chat('c1', 'Яблоко', { humanScore: 0 }),
     chat('c2', 'Арбуз', { humanScore: 0 }),
-    chat('c3', 'Банан', { humanScore: HUMAN_SCORE_THRESHOLD }), // <= threshold -> alphabetical
+    chat('c3', 'Банан', { humanScore: HUMAN_SCORE_THRESHOLD }), // no lastHumanAt -> alphabetical
     chat('c4', 'Zebra', { humanScore: 0 }),
     chat('c5', 'Alpha', { humanScore: 0 })
   ]
   const result = selectSmartSortChats(chats, isRunning)
   assert.deepEqual(result.entries.map(c => c.title), ['Арбуз', 'Банан', 'Яблоко', 'Alpha', 'Zebra'])
+})
+
+test('smart sort calm tier puts most recent human message on top regardless of historical score', () => {
+  const chats = [
+    chat('frequent-old', 'Частый вчерашний', { humanScore: 90, lastHumanAt: 1000 }),
+    chat('fresh-rare', '🔍 Граберы', { humanScore: 2, lastHumanAt: 5000 }),
+    chat('never-written', 'Автобот', { humanScore: 0, lastHumanAt: null })
+  ]
+  const result = selectSmartSortChats(chats, isRunning)
+  assert.deepEqual(result.entries.map(c => c.id), ['fresh-rare', 'frequent-old', 'never-written'])
 })
 
 test('SQLite allChatSortMetrics computes oldestQuestionAt, lastTurnByHuman, lastHumanAt, and decaying humanScore', () => {
@@ -182,7 +192,8 @@ test('SQLite allChatSortMetrics computes oldestQuestionAt, lastTurnByHuman, last
     )
     assert.deepEqual(sortedNow.entries.map(c => c.id), [cRareBoost.id, cDecayed.id, cBot.id])
 
-    // 15 days later with no new messages: rare chat decays past 14d window -> 0 <= 0.05 -> falls to alphabetical
+    // 15 days later with no new messages: rare chat humanScore decays to 0,
+    // while lastHumanAt still keeps it above a bot chat where the user never wrote
     const future = now + 15 * DAY
     const rareDecayed = chatSortMetrics(db, cRareBoost.id, future)
     assert.equal(rareDecayed.humanScore, 0)
@@ -195,7 +206,7 @@ test('SQLite allChatSortMetrics computes oldestQuestionAt, lastTurnByHuman, last
       ],
       isRunning
     )
-    assert.deepEqual(sortedLater.entries.map(c => c.id), [cBot.id, cRareBoost.id])
+    assert.deepEqual(sortedLater.entries.map(c => c.id), [cRareBoost.id, cBot.id])
 
     // Human reply clears oldestQuestionAt and flips lastTurnByHuman to true
     insert.run('h-reply-now', cQuestions.id, 'user', 'Ответил сейчас', now + 1000, 'human', 'CEO', 0)
@@ -276,15 +287,6 @@ test('Frecency: regular chat across 5 distinct days in a week beats a single-day
     const mSpike = metrics.get(cSpike.id)!
 
     assert.ok(mHabit.humanScore > mSpike.humanScore, `expected habit (${mHabit.humanScore}) > spike (${mSpike.humanScore})`)
-
-    const sorted = selectSmartSortChats(
-      [
-        chat(cSpike.id, cSpike.title, mSpike),
-        chat(cHabit.id, cHabit.title, mHabit)
-      ],
-      isRunning
-    )
-    assert.deepEqual(sorted.entries.map(c => c.id), [cHabit.id, cSpike.id])
   } finally {
     db.close()
   }
@@ -330,16 +332,6 @@ test('Frecency: markRead boosts opened chat per user with 5-minute click_score c
 
     const atSecond = chatSortMetrics(db, cOpened.id, afterCooldownAt, 'ceo')
     assert.ok(atSecond.humanScore > 1.6, `expected boost > 1.6 after 2nd valid click, got ${atSecond.humanScore}`)
-
-    // Opened quiet chat is gently lifted above untouched alphabetically earlier chat
-    const sorted = selectSmartSortChats(
-      [
-        chat(cQuiet.id, cQuiet.title, chatSortMetrics(db, cQuiet.id, afterCooldownAt, 'ceo')),
-        chat(cOpened.id, cOpened.title, atSecond)
-      ],
-      isRunning
-    )
-    assert.deepEqual(sorted.entries.map(c => c.id), [cOpened.id, cQuiet.id])
 
     // Seen boost decays with 6h half-life; click_score decays with 3d half-life
     const later = afterCooldownAt + 24 * HOUR
