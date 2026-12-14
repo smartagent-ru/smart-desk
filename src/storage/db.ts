@@ -196,7 +196,15 @@ const migrations: (string | ((db: DatabaseSync) => void))[] = [`
   ALTER TABLE messages DROP COLUMN needs_answer;
   ALTER TABLE messages ADD COLUMN needs_answer INTEGER GENERATED ALWAYS AS (${needsAnswerSql}) VIRTUAL;
   CREATE INDEX messages_questions ON messages(chat_id, created_at, row_id) WHERE needs_answer=1;
-`]
+`, db => {
+  const columns = db.prepare('PRAGMA table_info(user_chats)').all()
+  if (!columns.some(column => column.name === 'click_score')) {
+    db.exec('ALTER TABLE user_chats ADD COLUMN click_score REAL NOT NULL DEFAULT 0')
+  }
+  if (!columns.some(column => column.name === 'click_at')) {
+    db.exec('ALTER TABLE user_chats ADD COLUMN click_at INTEGER NOT NULL DEFAULT 0')
+  }
+}]
 
 export function transaction<T>(db: DatabaseSync, run: () => T): T {
   db.exec('BEGIN IMMEDIATE')
