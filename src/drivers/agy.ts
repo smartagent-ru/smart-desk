@@ -5,11 +5,16 @@ import { promisify } from 'node:util'
 import { setTimeout as delay } from 'node:timers/promises'
 import { formatToolActivity } from '../core/activity.js'
 import { isAccountBannedMessage, isQuotaFailureMessage } from '../core/agy-failover.js'
+import { agyProxyEnv } from '../core/agy-proxy.js'
 import { cliEnv, isImageAttachment, promptText } from './transport.js'
 import type { Profile } from '../core/config.js'
 import type { Capabilities, Driver, DriverEvent, DriverSession, NativeSession, SessionSpec as Spec, TurnInput } from './types.js'
 
 const exec = promisify(execFile)
+function agyEnv(profile: Profile): NodeJS.ProcessEnv {
+  const base = cliEnv(profile)
+  return { ...base, ...agyProxyEnv({ home: base.HOME }) }
+}
 export const agyCapabilities: Capabilities = {
   lifecycle: 'process-per-chat', resume: true, images: true, contextUsage: true,
   delegates: true, interruptTurn: true, nativeGoal: false, approvals: false
@@ -18,7 +23,7 @@ export class AgyDriver implements Driver {
   constructor(private readonly binary: string) {}
   async probe(profile: Profile) {
     const { stdout, stderr } = await exec(this.binary, ['--help'], { cwd: profile.cwd,
-      env: cliEnv(profile), timeout: 5000 })
+      env: agyEnv(profile), timeout: 5000 })
     const help = stdout + stderr
     if (!['stream-json', '--input-format', '--conversation'].every(flag => help.includes(flag))) {
       throw new Error('agy is missing the stream-json resume protocol')
@@ -80,7 +85,7 @@ class AgySession implements DriverSession {
       args.push('--effort', this.spec.effort)
     }
     args.push(...this.spec.profile.args)
-    const child = spawn(this.binary, args, { cwd: this.spec.cwd, env: cliEnv(this.spec.profile), detached: globalThis.process.platform !== 'win32' })
+    const child = spawn(this.binary, args, { cwd: this.spec.cwd, env: agyEnv(this.spec.profile), detached: globalThis.process.platform !== 'win32' })
     let notifyClose!: () => void
     const process: Process = { child, closed: new Promise(resolve => { notifyClose = resolve }), cancelled: false }
     this.current = process

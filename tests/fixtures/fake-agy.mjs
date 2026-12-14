@@ -12,6 +12,17 @@ if (args.includes('--help')) {
 if (args[args.indexOf('--output-format') + 1] !== 'stream-json' || args[args.indexOf('--input-format') + 1] !== 'stream-json') {
   process.exit(20)
 }
+if (process.env.FAKE_ENV_LOG) {
+  appendFileSync(process.env.FAKE_ENV_LOG, JSON.stringify({
+    HOME: process.env.HOME ?? null,
+    HTTPS_PROXY: process.env.HTTPS_PROXY ?? null,
+    HTTP_PROXY: process.env.HTTP_PROXY ?? null,
+    ALL_PROXY: process.env.ALL_PROXY ?? null,
+    https_proxy: process.env.https_proxy ?? null,
+    http_proxy: process.env.http_proxy ?? null,
+    all_proxy: process.env.all_proxy ?? null
+  }) + '\n')
+}
 const resumed = args.includes('--conversation')
 const conversationId = resumed ? args[args.indexOf('--conversation') + 1] : 'fixture-conversation'
 const write = frame => console.log(JSON.stringify(frame))
