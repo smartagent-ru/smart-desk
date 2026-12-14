@@ -186,17 +186,92 @@ export type ChatSortMetrics = {
   humanScore: number
 }
 
+export type BaseChatSortMetrics = {
+  oldestQuestionAt: number | null
+  lastTurnByHuman: boolean
+  lastHumanAt: number | null
+  baseHumanScore: number
+}
+
+const HOUR_MS = 3_600_000
 const DAY_MS = 86_400_000
-const HUMAN_SCORE_WINDOW_MS = 30 * DAY_MS
-const HUMAN_SCORE_HALF_LIFE_DAYS = 3
+const UTC_PLUS_3_MS = 3 * HOUR_MS
+const SESSION_WINDOW_MS = 14 * DAY_MS
+const HABIT_WINDOW_MS = 7 * DAY_MS
+const SESSION_HALF_LIFE_DAYS = 1.5
+const RECENCY_BOOST_WEIGHT = 3.0
+const RECENCY_HALF_LIFE_HOURS = 12
+const HABIT_DAY_WEIGHT = 0.6
+const SEEN_BOOST_WEIGHT = 1.2
+const SEEN_HALF_LIFE_HOURS = 6
+const CLICK_BOOST_WEIGHT = 0.4
+const CLICK_SCORE_CAP = 5
+const CLICK_COOLDOWN_MS = 5 * 60_000
+const CLICK_SCORE_HALF_LIFE_DAYS = 3
 
 export function roundHumanScore(value: number): number {
   return Math.round(value * 1000) / 1000
 }
 
-export function humanMessageWeight(createdAt: number, now: number): number {
-  const ageDays = Math.max(0, (now - createdAt) / DAY_MS)
-  return Math.pow(2, -ageDays / HUMAN_SCORE_HALF_LIFE_DAYS)
+export function updateUserChatPreferences(
+  db: Db,
+  user: string,
+  chatId: string,
+  prefs: { seen?: boolean; pinned?: boolean },
+  now = Date.now()
+) {
+  const old = db.prepare(
+    'SELECT pinned,seen_at,last_read_seq,click_score,click_at FROM user_chats WHERE user_id=? AND chat_id=?'
+  ).get(user, chatId) as {
+    pinned: number
+    seen_at: number
+    last_read_seq: number
+    click_score: number
+    click_at: number
+  } | undefined
+
+  const latest = prefs.seen === true
+    ? db.prepare(`SELECT max(row_id) AS seq FROM messages
+      WHERE chat_id=? AND bridge_staging<>${bridgeStage.hidden}`).get(chatId)
+    : undefined
+  const seen = prefs.seen === true ? now : Number(old?.seen_at ?? 0)
+  const seq = prefs.seen === true ? Number(latest?.seq ?? 0) : Number(old?.last_read_seq ?? 0)
+  const pinned = typeof prefs.pinned === 'boolean' ? Number(prefs.pinned) : Number(old?.pinned ?? 0)
+
+  let clickScore = Number(old?.click_score ?? 0)
+  let clickAt = Number(old?.click_at ?? 0)
+  if (prefs.seen === true && (clickAt === 0 || now - clickAt >= CLICK_COOLDOWN_MS)) {
+    const decayed = clickAt > 0
+      ? clickScore * Math.pow(2, -Math.max(0, (now - clickAt) / DAY_MS) / CLICK_SCORE_HALF_LIFE_DAYS)
+      : clickScore
+    clickScore = decayed + 1
+    clickAt = now
+  }
+
+  db.prepare(`INSERT INTO user_chats(user_id,chat_id,seen_at,pinned,last_read_seq,click_score,click_at) VALUES (?,?,?,?,?,?,?)
+    ON CONFLICT(user_id,chat_id) DO UPDATE SET pinned=excluded.pinned,seen_at=excluded.seen_at,
+    last_read_seq=excluded.last_read_seq,click_score=excluded.click_score,click_at=excluded.click_at`)
+    .run(user, chatId, seen, pinned, seq, clickScore, clickAt)
+
+  return { seenAt: seen, pinned: Boolean(pinned), lastReadSeq: seq, clickScore, clickAt }
+}
+
+export function markRead(db: Db, user: string, chatId: string, now = Date.now()) {
+  return updateUserChatPreferences(db, user, chatId, { seen: true }, now)
+}
+
+export function userChatBoost(seenAt: number, clickScore: number, clickAt: number, now: number): number {
+  let boost = 0
+  if (seenAt > 0) {
+    const seenAgeHours = Math.max(0, (now - seenAt) / HOUR_MS)
+    boost += SEEN_BOOST_WEIGHT * Math.pow(2, -seenAgeHours / SEEN_HALF_LIFE_HOURS)
+  }
+  if (clickScore > 0) {
+    const clickAgeDays = clickAt > 0 ? Math.max(0, (now - clickAt) / DAY_MS) : 0
+    const decayedClickScore = clickScore * Math.pow(2, -clickAgeDays / CLICK_SCORE_HALF_LIFE_DAYS)
+    boost += CLICK_BOOST_WEIGHT * Math.min(decayedClickScore, CLICK_SCORE_CAP)
+  }
+  return boost
 }
 
 type SortMetricStmts = {
@@ -204,6 +279,8 @@ type SortMetricStmts = {
   lastHuman: ReturnType<Db['prepare']>
   recentHuman: ReturnType<Db['prepare']>
   questions: ReturnType<Db['prepare']>
+  userChatsByUser: ReturnType<Db['prepare']>
+  userChatSingle: ReturnType<Db['prepare']>
 }
 const sortMetricStmtsCache = new WeakMap<Db, SortMetricStmts>()
 function getSortMetricStmts(db: Db): SortMetricStmts {
@@ -228,6 +305,12 @@ function getSortMetricStmts(db: Db): SortMetricStmts {
       questions: db.prepare(
         `SELECT chat_id, row_id, created_at FROM messages
          WHERE needs_answer=1 AND bridge_staging<>${bridgeStage.hidden}`
+      ),
+      userChatsByUser: db.prepare(
+        'SELECT chat_id, seen_at, click_score, click_at FROM user_chats WHERE user_id=?'
+      ),
+      userChatSingle: db.prepare(
+        'SELECT seen_at, click_score, click_at FROM user_chats WHERE user_id=? AND chat_id=?'
       )
     }
     sortMetricStmtsCache.set(db, stmts)
@@ -235,8 +318,8 @@ function getSortMetricStmts(db: Db): SortMetricStmts {
   return stmts
 }
 
-export function allChatSortMetrics(db: Db, chatIds: readonly string[], now = Date.now()): Map<string, ChatSortMetrics> {
-  const result = new Map<string, ChatSortMetrics>()
+export function allBaseChatSortMetrics(db: Db, chatIds: readonly string[], now = Date.now()): Map<string, BaseChatSortMetrics> {
+  const result = new Map<string, BaseChatSortMetrics>()
   if (chatIds.length === 0) return result
 
   const stmts = getSortMetricStmts(db)
@@ -251,20 +334,48 @@ export function allChatSortMetrics(db: Db, chatIds: readonly string[], now = Dat
       oldestQuestionAt: null,
       lastTurnByHuman,
       lastHumanAt: lastHuman ? Number(lastHuman.created_at) : null,
-      humanScore: 0
+      baseHumanScore: 0
     })
   }
 
-  const cutoff = now - HUMAN_SCORE_WINDOW_MS
+  const cutoff14d = now - SESSION_WINDOW_MS
+  const cutoff7d = now - HABIT_WINDOW_MS
   for (const chatId of chatIds) {
     const entry = result.get(chatId)
-    if (!entry || entry.lastHumanAt === null || entry.lastHumanAt < cutoff) continue
-    let score = 0
-    const rows = stmts.recentHuman.all(chatId, cutoff) as { created_at: number }[]
-    for (const row of rows) {
-      score += humanMessageWeight(Number(row.created_at), now)
+    if (!entry || entry.lastHumanAt === null) continue
+
+    const recencyAgeHours = Math.max(0, (now - entry.lastHumanAt) / HOUR_MS)
+    let score = RECENCY_BOOST_WEIGHT * Math.pow(2, -recencyAgeHours / RECENCY_HALF_LIFE_HOURS)
+
+    if (entry.lastHumanAt >= cutoff14d) {
+      const rows = stmts.recentHuman.all(chatId, cutoff14d) as { created_at: number }[]
+      const buckets = new Map<number, { count: number; maxCreatedAt: number }>()
+      const days7d = new Set<number>()
+
+      for (const row of rows) {
+        const createdAt = Number(row.created_at)
+        const bucketKey = Math.floor(createdAt / HOUR_MS)
+        const bucket = buckets.get(bucketKey)
+        if (bucket) {
+          bucket.count += 1
+          if (createdAt > bucket.maxCreatedAt) bucket.maxCreatedAt = createdAt
+        } else {
+          buckets.set(bucketKey, { count: 1, maxCreatedAt: createdAt })
+        }
+        if (createdAt >= cutoff7d) {
+          days7d.add(Math.floor((createdAt + UTC_PLUS_3_MS) / DAY_MS))
+        }
+      }
+
+      for (const bucket of buckets.values()) {
+        const ageDays = Math.max(0, (now - bucket.maxCreatedAt) / DAY_MS)
+        score += (1 + 0.25 * Math.log(bucket.count)) * Math.pow(2, -ageDays / SESSION_HALF_LIFE_DAYS)
+      }
+
+      score += HABIT_DAY_WEIGHT * days7d.size
     }
-    entry.humanScore = roundHumanScore(score)
+
+    entry.baseHumanScore = score
   }
 
   const questionRows = stmts.questions.all() as { chat_id: string; row_id: number; created_at: number }[]
@@ -282,8 +393,82 @@ export function allChatSortMetrics(db: Db, chatIds: readonly string[], now = Dat
   return result
 }
 
-export function chatSortMetrics(db: Db, chatId: string, now = Date.now()): ChatSortMetrics {
-  return allChatSortMetrics(db, [chatId], now).get(chatId) ?? {
+export function applyUserChatSortBoost(
+  db: Db,
+  baseMetrics: ReadonlyMap<string, BaseChatSortMetrics>,
+  userId: string,
+  now = Date.now()
+): Map<string, ChatSortMetrics> {
+  const result = new Map<string, ChatSortMetrics>()
+  if (baseMetrics.size === 0) return result
+
+  const stmts = getSortMetricStmts(db)
+  const userRows = stmts.userChatsByUser.all(userId) as {
+    chat_id: string
+    seen_at: number
+    click_score: number
+    click_at: number
+  }[]
+  const byChat = new Map<string, { seen_at: number; click_score: number; click_at: number }>()
+  for (const row of userRows) byChat.set(row.chat_id, row)
+
+  for (const [chatId, base] of baseMetrics) {
+    const uc = byChat.get(chatId)
+    const boost = uc ? userChatBoost(Number(uc.seen_at), Number(uc.click_score), Number(uc.click_at), now) : 0
+    result.set(chatId, {
+      oldestQuestionAt: base.oldestQuestionAt,
+      lastTurnByHuman: base.lastTurnByHuman,
+      lastHumanAt: base.lastHumanAt,
+      humanScore: roundHumanScore(base.baseHumanScore + boost)
+    })
+  }
+  return result
+}
+
+export function applySingleUserChatSortBoost(
+  db: Db,
+  chatId: string,
+  base: BaseChatSortMetrics,
+  userId: string,
+  now = Date.now()
+): ChatSortMetrics {
+  const stmts = getSortMetricStmts(db)
+  const uc = stmts.userChatSingle.get(userId, chatId) as {
+    seen_at: number
+    click_score: number
+    click_at: number
+  } | undefined
+  const boost = uc ? userChatBoost(Number(uc.seen_at), Number(uc.click_score), Number(uc.click_at), now) : 0
+  return {
+    oldestQuestionAt: base.oldestQuestionAt,
+    lastTurnByHuman: base.lastTurnByHuman,
+    lastHumanAt: base.lastHumanAt,
+    humanScore: roundHumanScore(base.baseHumanScore + boost)
+  }
+}
+
+export function allChatSortMetrics(
+  db: Db,
+  chatIds: readonly string[],
+  now = Date.now(),
+  userId?: string
+): Map<string, ChatSortMetrics> {
+  const base = allBaseChatSortMetrics(db, chatIds, now)
+  if (userId !== undefined) return applyUserChatSortBoost(db, base, userId, now)
+  const result = new Map<string, ChatSortMetrics>()
+  for (const [chatId, entry] of base) {
+    result.set(chatId, {
+      oldestQuestionAt: entry.oldestQuestionAt,
+      lastTurnByHuman: entry.lastTurnByHuman,
+      lastHumanAt: entry.lastHumanAt,
+      humanScore: roundHumanScore(entry.baseHumanScore)
+    })
+  }
+  return result
+}
+
+export function chatSortMetrics(db: Db, chatId: string, now = Date.now(), userId?: string): ChatSortMetrics {
+  return allChatSortMetrics(db, [chatId], now, userId).get(chatId) ?? {
     oldestQuestionAt: null,
     lastTurnByHuman: false,
     lastHumanAt: null,

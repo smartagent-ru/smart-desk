@@ -9,7 +9,7 @@ import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } 
 import { fileURLToPath } from 'node:url'
 import { bridgeStage, databaseName, openDb, transaction } from '../storage/db.js'
 import { Attachments, maxAttachmentBytes } from '../storage/attachments.js'
-import { allChatSortMetrics, canAccessChat, chatById, chatSortMetrics, createChat, firstMessageAfter, history, lastTurnIssue, messageById, messageCounts, jumpMessage, quoteFor, readDraft, seenSequence, storeDraft, type Chat, type ChatSortMetrics } from '../storage/history.js'
+import { allBaseChatSortMetrics, applySingleUserChatSortBoost, applyUserChatSortBoost, canAccessChat, chatById, chatSortMetrics, createChat, firstMessageAfter, history, lastTurnIssue, messageById, messageCounts, jumpMessage, quoteFor, readDraft, seenSequence, storeDraft, updateUserChatPreferences, type BaseChatSortMetrics, type Chat, type ChatSortMetrics } from '../storage/history.js'
 import { createDrivers, modelCapabilities } from '../drivers/registry.js'
 import type { Driver } from '../drivers/types.js'
 import { HttpError } from '../core/errors.js'
@@ -298,9 +298,8 @@ export async function createServer(config: Config, driver?: Driver) {
   }
   const SORT_METRICS_TTL_MS = 12_000
   const maxMessageRowIdStmt = db.prepare('SELECT COALESCE(MAX(row_id), 0) AS m FROM messages')
-  let sortMetricsCache: { at: number; maxMessageRowId: number; metrics: Map<string, ChatSortMetrics> } | null = null
-  const getSortMetrics = (chatIds: readonly string[]): Map<string, ChatSortMetrics> => {
-    const now = Date.now()
+  let sortMetricsCache: { at: number; maxMessageRowId: number; metrics: Map<string, BaseChatSortMetrics> } | null = null
+  const getBaseSortMetrics = (chatIds: readonly string[], now: number): Map<string, BaseChatSortMetrics> => {
     const maxMessageRowId = Number(maxMessageRowIdStmt.get()?.m ?? 0)
     if (
       sortMetricsCache &&
@@ -310,11 +309,16 @@ export async function createServer(config: Config, driver?: Driver) {
     ) {
       return sortMetricsCache.metrics
     }
-    const metrics = allChatSortMetrics(db, chatIds, now)
+    const metrics = allBaseChatSortMetrics(db, chatIds, now)
     sortMetricsCache = { at: now, maxMessageRowId, metrics }
     return metrics
   }
-  const getSortMetric = (chatId: string): ChatSortMetrics => {
+  const getSortMetrics = (chatIds: readonly string[], userId: string): Map<string, ChatSortMetrics> => {
+    const now = Date.now()
+    const base = getBaseSortMetrics(chatIds, now)
+    return applyUserChatSortBoost(db, base, userId, now)
+  }
+  const getSortMetric = (chatId: string, userId: string): ChatSortMetrics => {
     const now = Date.now()
     const maxMessageRowId = Number(maxMessageRowIdStmt.get()?.m ?? 0)
     if (
@@ -323,9 +327,9 @@ export async function createServer(config: Config, driver?: Driver) {
       sortMetricsCache.maxMessageRowId === maxMessageRowId
     ) {
       const cached = sortMetricsCache.metrics.get(chatId)
-      if (cached) return cached
+      if (cached) return applySingleUserChatSortBoost(db, chatId, cached, userId, now)
     }
-    return chatSortMetrics(db, chatId, now)
+    return chatSortMetrics(db, chatId, now, userId)
   }
   function summary(chat: Chat, account: UserAccount, sortMetrics?: ChatSortMetrics): ChatSummary {
     const user = account.id
@@ -335,7 +339,7 @@ export async function createServer(config: Config, driver?: Driver) {
     const prefs = db.prepare('SELECT last_read_seq,pinned FROM user_chats WHERE user_id=? AND chat_id=?').get(user, chat.id)
     const seenSeq = Number(prefs?.last_read_seq ?? 0)
     const counts = messageCounts(db, chat.id, seenSeq)
-    const metrics = sortMetrics ?? getSortMetric(chat.id)
+    const metrics = sortMetrics ?? getSortMetric(chat.id, user)
     const usage = db.prepare(`SELECT used,context_limit AS "limit",updated_at AS updatedAt FROM chat_usage WHERE chat_id=?`)
       .get(chat.id) as ChatSummary['usage'] | undefined
     const machine = db.prepare('SELECT model FROM session_segments WHERE chat_id=? AND writable=1 ORDER BY id DESC LIMIT 1').get(chat.id)
@@ -488,7 +492,7 @@ export async function createServer(config: Config, driver?: Driver) {
     const { account } = auth(request)
     const visible = (db.prepare('SELECT * FROM chats WHERE deleted_at IS NULL ORDER BY sort_order ASC,updated_at DESC,id').all() as Chat[])
       .filter(chat => canRead(account, chat))
-    const metricsByChat = getSortMetrics(visible.map(chat => chat.id))
+    const metricsByChat = getSortMetrics(visible.map(chat => chat.id), account.id)
     return visible.map(chat => summary(chat, account, metricsByChat.get(chat.id)))
   })
   app.get('/api/chats/:id', async request => {
@@ -685,15 +689,10 @@ export async function createServer(config: Config, driver?: Driver) {
     const data = body(request)
     if (data.pinned !== undefined) writable(request)
     transaction(db, () => {
-      const old = db.prepare('SELECT pinned,seen_at,last_read_seq FROM user_chats WHERE user_id=? AND chat_id=?').get(user, chat.id)
-      const latest = data.seen === true && db.prepare(`SELECT max(row_id) AS seq FROM messages
-        WHERE chat_id=? AND bridge_staging<>${bridgeStage.hidden}`).get(chat.id)
-      const seen = latest ? Date.now() : Number(old?.seen_at ?? 0)
-      const seq = latest ? Number(latest.seq ?? 0) : Number(old?.last_read_seq ?? 0)
-      const pinned = typeof data.pinned === 'boolean' ? Number(data.pinned) : Number(old?.pinned ?? 0)
-      db.prepare(`INSERT INTO user_chats(user_id,chat_id,seen_at,pinned,last_read_seq) VALUES (?,?,?,?,?)
-        ON CONFLICT(user_id,chat_id) DO UPDATE SET pinned=excluded.pinned,seen_at=excluded.seen_at,
-        last_read_seq=excluded.last_read_seq`).run(user, chat.id, seen, pinned, seq)
+      updateUserChatPreferences(db, user, chat.id, {
+        seen: data.seen === true,
+        pinned: typeof data.pinned === 'boolean' ? data.pinned : undefined
+      })
       hub.append(chat.id, 'chat', {}, user)
     })
     hub.notify()
