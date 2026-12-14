@@ -35,6 +35,12 @@ export type Receipt = {
 }
 export type Quote = { messageId: string; text: string }
 export const answerPrefix = '❓ Нужен ваш ответ:'
+export const answerPhrase = '❓ Нужен ваш ответ'
+const questionLinePattern = /(?:^|\n)[ \t]*(?:#{1,3}[ \t]+)?[*_]*❓[*_ \t]*Нужен ваш ответ/
+export function isQuestionMessage(role: 'user' | 'assistant', text: string): boolean {
+  if (role !== 'assistant' || !text) return false
+  return questionLinePattern.test(text.replace(/\r/g, ''))
+}
 export type ToolStep = { kind: 'tool_use' | 'thinking'; label: string }
 export type AttachmentInfo = { id: string; mime: string; size: number; name: string | null }
 export type Folder = { id: string; name: string; sortOrder: number }

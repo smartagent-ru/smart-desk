@@ -686,6 +686,22 @@ textarea:focus-visible,
   line-height: 1.4;
   flex-shrink: 0;
 }
+.chat-group--live .chat-row--need-reply > .chat-item {
+  box-shadow: inset 3px 0 0 var(--status-warn);
+  background: color-mix(in srgb, var(--status-warn-bg) 55%, transparent);
+}
+.chat-group--live .chat-row--need-reply > .chat-item:hover {
+  background: var(--status-warn-bg);
+}
+.chat-group--live .chat-row--need-reply > .chat-item.is-active {
+  background: var(--accent-soft);
+  box-shadow: inset 3px 0 0 var(--status-warn);
+}
+.chat-group--live .chat-row--live-split {
+  margin-top: var(--sp-1);
+  padding-top: var(--sp-1);
+  border-top: 1px dashed var(--border-strong);
+}
 
 .chat-group__list {
   display: grid;

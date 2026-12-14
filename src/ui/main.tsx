@@ -11,7 +11,7 @@ import { autoSeen } from './seen'
 import { applyOlderPage, computeOlderScrollTop, mergeHistoryMessages, shouldAutoLoadOlder, type OlderScrollAnchor } from './history-paging'
 import { TtsPlayer, TtsSettings, useTts } from './tts'
 import { detectNotificationSound, playNotificationSound, unlockNotificationSound } from './notify-sound'
-import { selectLiveSectionChats } from './live-section'
+import { applyIncomingMessageToChats, isNeedReplyChat, matchesRunningFilter, needReplyCountMap, selectLiveSectionChats, shouldAutoExpandLiveSection } from './live-section'
 import './styles.css'
 
 type Theme = 'auto' | 'light' | 'dark'
@@ -146,6 +146,8 @@ function Workspace({ account, signOut, refreshAccount }: {
     try { return JSON.parse(localStorage.getItem(collapsedGroupsKey) ?? '{}') ?? {} }
     catch { return {} }
   })
+  const seenWsMessages = useRef(new Set<string>())
+  const prevNeedReplyCounts = useRef<Map<string, number>>(new Map())
   const draggedChat = useRef<string>()
   const [dropTarget, setDropTarget] = useState<DropTarget>()
   const [sidebarCollapsed, setSidebarCollapsed] = useState(() => localStorage.getItem(sidebarCollapsedKey) === 'true')
@@ -772,6 +774,7 @@ function Workspace({ account, signOut, refreshAccount }: {
       if (follow) scrollBottom()
     } else if (frame.type === 'message') {
       const message = frame.payload as HistoryMessage
+      setChats(all => applyIncomingMessageToChats(all, frame.chatId, message, seenWsMessages.current))
       if (active) {
         if (message.role === 'assistant' && message.text && openedForTts.current &&
           !pageRef.current.messages.some(known => known.id === message.id)) {
@@ -867,6 +870,19 @@ function Workspace({ account, signOut, refreshAccount }: {
       socket?.close()
     }
   }, [])
+
+  useEffect(() => {
+    const shouldExpand = shouldAutoExpandLiveSection(prevNeedReplyCounts.current, chats)
+    prevNeedReplyCounts.current = needReplyCountMap(chats)
+    if (shouldExpand) {
+      setCollapsedGroups(current => {
+        if (!current.live_now) return current
+        const next = { ...current, live_now: false }
+        localStorage.setItem(collapsedGroupsKey, JSON.stringify(next))
+        return next
+      })
+    }
+  }, [chats])
 
   useEffect(() => {
     const unlock = () => { unlockNotificationSound() }
@@ -1167,7 +1183,7 @@ function Workspace({ account, signOut, refreshAccount }: {
   const query = search.toLowerCase()
   const shown = chats.filter(chat => (
     !query || `${chat.title} ${chat.preview}`.toLowerCase().includes(query)
-  ) && (filter === 'all' || (filter === 'running' && (isRunning(chat) || (chat.liveStatus?.delegates ?? 0) > 0)) || (filter === 'unread' && chat.unread) ||
+  ) && (filter === 'all' || (filter === 'running' && matchesRunningFilter(chat, isRunning)) || (filter === 'unread' && chat.unread) ||
     (filter === 'asleep' && chat.sleeping)))
   const liveSection = selectLiveSectionChats(shown, isRunning)
   const groups: {
@@ -1178,6 +1194,7 @@ function Workspace({ account, signOut, refreshAccount }: {
     archive: boolean
     virtual: boolean
     needReplyCount?: number
+    workingCount?: number
   }[] = [
     ...(liveSection.entries.length > 0 ? [{
       key: 'live_now',
@@ -1186,7 +1203,8 @@ function Workspace({ account, signOut, refreshAccount }: {
       entries: liveSection.entries,
       archive: false,
       virtual: true,
-      needReplyCount: liveSection.needReplyCount
+      needReplyCount: liveSection.needReplyCount,
+      workingCount: liveSection.workingCount
     }] : []),
     ...folders.map(folder => ({ key: `folder:${folder.id}`, folder: folder.id, name: folder.name,
       entries: shown.filter(entry => !entry.archived && entry.folder === folder.id), archive: false, virtual: false })),
@@ -1380,10 +1398,12 @@ function Workspace({ account, signOut, refreshAccount }: {
                 {urgentLive && <span class="chat-group__live-badge" title={`Нужен ответ: ${group.needReplyCount}`} aria-label={`Нужен ответ: ${group.needReplyCount}`}>❓ {group.needReplyCount}</span>}
               </button>
               {!collapsed && group.entries.length > 0 && <div class="chat-group__list" role="list">
-                {group.entries.map(entry => {
+                {group.entries.map((entry, entryIndex) => {
                   const modelLabel = shortModelLabel(entry.model ?? entry.actualModel)
                   const draggable = reorderMode && canWrite && entry.owner && !group.archive && !group.virtual
                   const marker = !group.virtual && dropTarget?.row === entry.id ? dropTarget.after ? ' is-drop-after' : ' is-drop-before' : ''
+                  const rowNeedReply = group.virtual && isNeedReplyChat(entry)
+                  const rowLiveSplit = group.virtual && (group.needReplyCount ?? 0) > 0 && (group.workingCount ?? 0) > 0 && entryIndex === group.needReplyCount
                   const active = isRunning(entry)
                   const stalledMin = active ? stalledMinutes(entry, now) : null
                   const action = liveAction(entry)
@@ -1395,7 +1415,7 @@ function Workspace({ account, signOut, refreshAccount }: {
                   const symbol = entry.approvals.length ? '⚠' : entry.liveStatus
                     ? (entry.liveStatus.state === 'stopped' ? '☾' : '○')
                     : entry.sleeping ? '☾' : processLabels[entry.processState] ? '◷' : '○'
-                  return <div key={entry.id} role="listitem" class={`chat-row${marker}`}
+                  return <div key={entry.id} role="listitem" class={`chat-row${marker}${rowNeedReply ? ' chat-row--need-reply' : ''}${rowLiveSplit ? ' chat-row--live-split' : ''}`}
                     onDragOver={draggable ? event => acceptDrag(event, group.folder, entry.id) : undefined}
                     onDrop={draggable ? event => dropChat(event, group.folder, entry.id) : undefined}>
                     {draggable && <span class="chat-row__handle" draggable title="Перетащить чат" aria-hidden="true"

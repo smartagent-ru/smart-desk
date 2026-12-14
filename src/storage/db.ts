@@ -2,7 +2,19 @@ import { DatabaseSync } from 'node:sqlite'
 import { mkdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { classifySender } from './senders.js'
-import { answerPrefix } from '../shared/protocol.js'
+import { answerPhrase, answerPrefix } from '../shared/protocol.js'
+
+const normalizedMessageTextSql =
+  "char(10) || replace(replace(replace(replace(replace(replace(text, char(13), ''), char(9), ' '), '*', ''), '_', ''), '  ', ' '), '  ', ' ')"
+
+const needsAnswerSql = `role='assistant' AND (
+  instr(${normalizedMessageTextSql}, char(10) || '${answerPhrase}') > 0
+  OR instr(${normalizedMessageTextSql}, char(10) || ' ${answerPhrase}') > 0
+  OR instr(${normalizedMessageTextSql}, char(10) || '${answerPhrase.replace('❓ ', '❓')}') > 0
+  OR instr(${normalizedMessageTextSql}, char(10) || '# ${answerPhrase}') > 0
+  OR instr(${normalizedMessageTextSql}, char(10) || '## ${answerPhrase}') > 0
+  OR instr(${normalizedMessageTextSql}, char(10) || '### ${answerPhrase}') > 0
+)`
 
 const migrations: (string | ((db: DatabaseSync) => void))[] = [`
   CREATE TABLE chats (
@@ -179,6 +191,11 @@ const migrations: (string | ((db: DatabaseSync) => void))[] = [`
     up_to_row_id INTEGER NOT NULL DEFAULT 0,
     updated_at INTEGER NOT NULL
   );
+`, `
+  DROP INDEX IF EXISTS messages_questions;
+  ALTER TABLE messages DROP COLUMN needs_answer;
+  ALTER TABLE messages ADD COLUMN needs_answer INTEGER GENERATED ALWAYS AS (${needsAnswerSql}) VIRTUAL;
+  CREATE INDEX messages_questions ON messages(chat_id, created_at, row_id) WHERE needs_answer=1;
 `]
 
 export function transaction<T>(db: DatabaseSync, run: () => T): T {
