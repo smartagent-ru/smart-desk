@@ -1,6 +1,17 @@
 import { readFileSync } from 'node:fs'
 
 export const DEFAULT_AGY_PROXIES_PATH = '/etc/model-router/agy-proxies.json'
+export const DEFAULT_AGY_NO_PROXY = [
+  'localhost',
+  '127.0.0.1',
+  '127.0.0.2',
+  '::1',
+  '127.0.0.0/8',
+  'cockpit.aidevtime.com',
+  'lite.cockpit.aidevtime.com',
+  'aidevtime.com',
+  '.aidevtime.com'
+] as const
 export const AGY_PROXY_ENV_KEYS = [
   'HTTPS_PROXY',
   'HTTP_PROXY',
@@ -86,8 +97,33 @@ export function getAgyProxyForAccount(options: AgyProxyLookupOptions = {}): AgyP
   return null
 }
 
+function mergeNoProxy(env: NodeJS.ProcessEnv): string {
+  const seen = new Set<string>()
+  const out: string[] = []
+  const add = (raw: string | undefined) => {
+    for (const part of (raw ?? '').split(',')) {
+      const item = part.trim()
+      if (!item) continue
+      const key = item.toLowerCase()
+      if (seen.has(key)) continue
+      seen.add(key)
+      out.push(item)
+    }
+  }
+  add(env.NO_PROXY)
+  add(env.no_proxy)
+  for (const item of DEFAULT_AGY_NO_PROXY) add(item)
+  return out.join(',')
+}
+
 export function agyProxyEnv(options: AgyProxyLookupOptions = {}): Record<string, string> {
   const info = getAgyProxyForAccount(options)
   if (!info) return {}
-  return Object.fromEntries(AGY_PROXY_ENV_KEYS.map(key => [key, info.url]))
+  const env = options.env ?? process.env
+  const noProxy = mergeNoProxy(env)
+  return {
+    ...Object.fromEntries(AGY_PROXY_ENV_KEYS.map(key => [key, info.url])),
+    NO_PROXY: noProxy,
+    no_proxy: noProxy
+  }
 }

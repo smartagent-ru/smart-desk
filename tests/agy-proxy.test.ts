@@ -118,11 +118,16 @@ test('agyProxyEnv resolves active entries, skips disabled, and tolerates missing
     protocol: 'http'
   })
 
-  const env = agyProxyEnv({ home: '/var/lib/agy-accounts/m095', proxiesPath: proxiesFile })
+  const env = agyProxyEnv({ home: '/var/lib/agy-accounts/m095', proxiesPath: proxiesFile, env: { NO_PROXY: 'internal.local,localhost' } })
   for (const key of AGY_PROXY_ENV_KEYS) {
     assert.equal(env[key], urlActive)
   }
-  assert.equal(Object.keys(env).length, 6)
+  assert.equal(env.NO_PROXY, env.no_proxy)
+  for (const host of ['internal.local', 'localhost', '127.0.0.1', '127.0.0.2', '::1', 'cockpit.aidevtime.com', 'aidevtime.com']) {
+    assert.ok(env.NO_PROXY.split(',').includes(host), `expected ${host} in NO_PROXY: ${env.NO_PROXY}`)
+  }
+  assert.equal(env.NO_PROXY.split(',').filter(x => x === 'localhost').length, 1)
+  assert.equal(Object.keys(env).length, 8)
 
   assert.deepEqual(agyProxyEnv({ home: '/var/lib/agy-accounts/u5336', proxiesPath: proxiesFile }), {})
   assert.deepEqual(agyProxyEnv({ home: '/var/lib/agy-accounts/unknown', proxiesPath: proxiesFile }), {})
