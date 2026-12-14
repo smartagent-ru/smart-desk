@@ -41,7 +41,20 @@ function readQueuedItems(rows: unknown): LiveStatus['queuedItems'] {
 
 export async function readLegacyStatuses([command, ...args]: string[], signal: AbortSignal) {
   const { stdout } = await exec(command, args, { timeout: 4000, signal, shell: false })
-  const snapshot = JSON.parse(stdout)
+  const trimmed = stdout.trim()
+  if (!trimmed) {
+    console.warn(`Legacy status command returned empty stdout (len=${stdout.length})`)
+    throw new Error(`Empty legacy status stdout (len=${stdout.length})`)
+  }
+  let snapshot: unknown
+  try {
+    snapshot = JSON.parse(trimmed)
+  } catch (error) {
+    const preview = trimmed.slice(0, 120).replace(/\s+/g, ' ')
+    const detail = error instanceof Error ? error.message : String(error)
+    console.warn(`Legacy status JSON parse failed (len=${trimmed.length}, preview=${JSON.stringify(preview)}): ${detail}`)
+    throw new Error(`Invalid legacy status JSON (len=${trimmed.length})`)
+  }
   if (!snapshot || typeof snapshot !== 'object' || Array.isArray(snapshot)) throw new Error('Expected legacy status snapshot')
   const statuses = new Map<string, LiveStatus>()
   for (const [id, value] of Object.entries(snapshot)) {

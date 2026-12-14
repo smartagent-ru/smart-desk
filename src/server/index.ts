@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto'
+import { monitorEventLoopDelay } from 'node:perf_hooks'
 import Fastify, { type FastifyReply, type FastifyRequest } from 'fastify'
 import websocket from '@fastify/websocket'
 import { createReadStream } from 'node:fs'
@@ -944,10 +945,22 @@ export async function createServer(config: Config, driver?: Driver) {
     return reply.type(asset.mime).header('Cache-Control', 'public, max-age=31536000, immutable').send(asset.stream)
   })
   app.addHook('preClose', async () => { hub.close() })
+  const loopDelay = monitorEventLoopDelay({ resolution: 20 })
+  loopDelay.enable()
+  const loopDelayTimer = setInterval(() => {
+    const maxMs = loopDelay.max / 1e6
+    const p99Ms = loopDelay.percentile(99) / 1e6
+    loopDelay.reset()
+    if (Number.isFinite(maxMs) && maxMs > 1000) {
+      console.warn(`Event loop stall detected: max=${Math.round(maxMs)}ms p99=${Math.round(p99Ms)}ms wsClients=${hub.clientCount}`)
+    }
+  }, 60_000).unref()
   const statusTimer = config.legacyStatusCommand
     ? setInterval(pollLegacyStatus, Math.max(3000, config.legacyPollIntervalMs)).unref() : undefined
   app.addHook('onClose', async () => {
     scheduler.close()
+    clearInterval(loopDelayTimer)
+    loopDelay.disable()
     clearInterval(statusTimer)
     statusAbort.abort()
     await Promise.all([queue.close(), legacy.close(), quotas.close(), statusPoll])
