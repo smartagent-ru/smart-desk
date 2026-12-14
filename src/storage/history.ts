@@ -179,6 +179,118 @@ export function messageCounts(db: Db, chatId: string, lastReadSeq: number) {
     .get(chatId, lastReadSeq, chatId, chatId) as { unread_count: number; question_count: number }
 }
 
+export type ChatSortMetrics = {
+  oldestQuestionAt: number | null
+  lastTurnByHuman: boolean
+  lastHumanAt: number | null
+  humanScore: number
+}
+
+const DAY_MS = 86_400_000
+const HUMAN_SCORE_WINDOW_MS = 30 * DAY_MS
+const HUMAN_SCORE_HALF_LIFE_DAYS = 3
+
+export function roundHumanScore(value: number): number {
+  return Math.round(value * 1000) / 1000
+}
+
+export function humanMessageWeight(createdAt: number, now: number): number {
+  const ageDays = Math.max(0, (now - createdAt) / DAY_MS)
+  return Math.pow(2, -ageDays / HUMAN_SCORE_HALF_LIFE_DAYS)
+}
+
+type SortMetricStmts = {
+  lastUser: ReturnType<Db['prepare']>
+  lastHuman: ReturnType<Db['prepare']>
+  recentHuman: ReturnType<Db['prepare']>
+  questions: ReturnType<Db['prepare']>
+}
+const sortMetricStmtsCache = new WeakMap<Db, SortMetricStmts>()
+function getSortMetricStmts(db: Db): SortMetricStmts {
+  let stmts = sortMetricStmtsCache.get(db)
+  if (!stmts) {
+    stmts = {
+      lastUser: db.prepare(
+        `SELECT sender_kind FROM messages
+         WHERE chat_id=? AND role='user' AND bridge_staging<>${bridgeStage.hidden}
+         ORDER BY row_id DESC LIMIT 1`
+      ),
+      lastHuman: db.prepare(
+        `SELECT row_id, created_at FROM messages
+         WHERE chat_id=? AND role='user' AND (sender_kind IS NULL OR sender_kind='human') AND bridge_staging<>${bridgeStage.hidden}
+         ORDER BY row_id DESC LIMIT 1`
+      ),
+      recentHuman: db.prepare(
+        `SELECT created_at FROM messages
+         WHERE chat_id=? AND created_at >= ? AND role='user'
+           AND COALESCE(sender_kind, 'human')='human' AND bridge_staging<>${bridgeStage.hidden}`
+      ),
+      questions: db.prepare(
+        `SELECT chat_id, row_id, created_at FROM messages
+         WHERE needs_answer=1 AND bridge_staging<>${bridgeStage.hidden}`
+      )
+    }
+    sortMetricStmtsCache.set(db, stmts)
+  }
+  return stmts
+}
+
+export function allChatSortMetrics(db: Db, chatIds: readonly string[], now = Date.now()): Map<string, ChatSortMetrics> {
+  const result = new Map<string, ChatSortMetrics>()
+  if (chatIds.length === 0) return result
+
+  const stmts = getSortMetricStmts(db)
+  const lastHumanRowId = new Map<string, number>()
+
+  for (const chatId of chatIds) {
+    const lastUser = stmts.lastUser.get(chatId) as { sender_kind: string | null } | undefined
+    const lastTurnByHuman = lastUser !== undefined && (lastUser.sender_kind === null || lastUser.sender_kind === 'human')
+    const lastHuman = stmts.lastHuman.get(chatId) as { row_id: number; created_at: number } | undefined
+    if (lastHuman) lastHumanRowId.set(chatId, Number(lastHuman.row_id))
+    result.set(chatId, {
+      oldestQuestionAt: null,
+      lastTurnByHuman,
+      lastHumanAt: lastHuman ? Number(lastHuman.created_at) : null,
+      humanScore: 0
+    })
+  }
+
+  const cutoff = now - HUMAN_SCORE_WINDOW_MS
+  for (const chatId of chatIds) {
+    const entry = result.get(chatId)
+    if (!entry || entry.lastHumanAt === null || entry.lastHumanAt < cutoff) continue
+    let score = 0
+    const rows = stmts.recentHuman.all(chatId, cutoff) as { created_at: number }[]
+    for (const row of rows) {
+      score += humanMessageWeight(Number(row.created_at), now)
+    }
+    entry.humanScore = roundHumanScore(score)
+  }
+
+  const questionRows = stmts.questions.all() as { chat_id: string; row_id: number; created_at: number }[]
+  for (const row of questionRows) {
+    const entry = result.get(row.chat_id)
+    if (!entry) continue
+    const minRowId = lastHumanRowId.get(row.chat_id) ?? 0
+    if (Number(row.row_id) <= minRowId) continue
+    const createdAt = Number(row.created_at)
+    if (entry.oldestQuestionAt === null || createdAt < entry.oldestQuestionAt) {
+      entry.oldestQuestionAt = createdAt
+    }
+  }
+
+  return result
+}
+
+export function chatSortMetrics(db: Db, chatId: string, now = Date.now()): ChatSortMetrics {
+  return allChatSortMetrics(db, [chatId], now).get(chatId) ?? {
+    oldestQuestionAt: null,
+    lastTurnByHuman: false,
+    lastHumanAt: null,
+    humanScore: 0
+  }
+}
+
 export function jumpMessage(db: Db, chatId: string, mode: JumpMode, direction: 'up' | 'down', from?: string, before?: number, user?: string) {
   const anchor = from !== undefined
     ? db.prepare(`SELECT created_at,row_id FROM messages WHERE chat_id=? AND bridge_staging<>${bridgeStage.hidden} AND id=?`).get(chatId, from)

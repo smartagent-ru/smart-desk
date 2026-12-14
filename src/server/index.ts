@@ -9,7 +9,7 @@ import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } 
 import { fileURLToPath } from 'node:url'
 import { bridgeStage, databaseName, openDb, transaction } from '../storage/db.js'
 import { Attachments, maxAttachmentBytes } from '../storage/attachments.js'
-import { canAccessChat, chatById, createChat, firstMessageAfter, history, lastTurnIssue, messageById, messageCounts, jumpMessage, quoteFor, readDraft, seenSequence, storeDraft, type Chat } from '../storage/history.js'
+import { allChatSortMetrics, canAccessChat, chatById, chatSortMetrics, createChat, firstMessageAfter, history, lastTurnIssue, messageById, messageCounts, jumpMessage, quoteFor, readDraft, seenSequence, storeDraft, type Chat, type ChatSortMetrics } from '../storage/history.js'
 import { createDrivers, modelCapabilities } from '../drivers/registry.js'
 import type { Driver } from '../drivers/types.js'
 import { HttpError } from '../core/errors.js'
@@ -296,7 +296,38 @@ export async function createServer(config: Config, driver?: Driver) {
       AND m.bridge_staging<>${bridgeStage.hidden} WHERE d.chat_id=? ${runningOnly ? "AND d.status='running'" : ''}
       ORDER BY d.started_at DESC`).all(chatId) as (Delegate & { task: string | null })[]
   }
-  function summary(chat: Chat, account: UserAccount): ChatSummary {
+  const SORT_METRICS_TTL_MS = 12_000
+  const maxMessageRowIdStmt = db.prepare('SELECT COALESCE(MAX(row_id), 0) AS m FROM messages')
+  let sortMetricsCache: { at: number; maxMessageRowId: number; metrics: Map<string, ChatSortMetrics> } | null = null
+  const getSortMetrics = (chatIds: readonly string[]): Map<string, ChatSortMetrics> => {
+    const now = Date.now()
+    const maxMessageRowId = Number(maxMessageRowIdStmt.get()?.m ?? 0)
+    if (
+      sortMetricsCache &&
+      now - sortMetricsCache.at < SORT_METRICS_TTL_MS &&
+      sortMetricsCache.maxMessageRowId === maxMessageRowId &&
+      chatIds.every(id => sortMetricsCache!.metrics.has(id))
+    ) {
+      return sortMetricsCache.metrics
+    }
+    const metrics = allChatSortMetrics(db, chatIds, now)
+    sortMetricsCache = { at: now, maxMessageRowId, metrics }
+    return metrics
+  }
+  const getSortMetric = (chatId: string): ChatSortMetrics => {
+    const now = Date.now()
+    const maxMessageRowId = Number(maxMessageRowIdStmt.get()?.m ?? 0)
+    if (
+      sortMetricsCache &&
+      now - sortMetricsCache.at < SORT_METRICS_TTL_MS &&
+      sortMetricsCache.maxMessageRowId === maxMessageRowId
+    ) {
+      const cached = sortMetricsCache.metrics.get(chatId)
+      if (cached) return cached
+    }
+    return chatSortMetrics(db, chatId, now)
+  }
+  function summary(chat: Chat, account: UserAccount, sortMetrics?: ChatSortMetrics): ChatSummary {
     const user = account.id
     const profile = config.profiles[chat.profile_id]
     const latest = db.prepare(`SELECT text,role,created_at FROM messages WHERE chat_id=? AND bridge_staging<>${bridgeStage.hidden}
@@ -304,6 +335,7 @@ export async function createServer(config: Config, driver?: Driver) {
     const prefs = db.prepare('SELECT last_read_seq,pinned FROM user_chats WHERE user_id=? AND chat_id=?').get(user, chat.id)
     const seenSeq = Number(prefs?.last_read_seq ?? 0)
     const counts = messageCounts(db, chat.id, seenSeq)
+    const metrics = sortMetrics ?? getSortMetric(chat.id)
     const usage = db.prepare(`SELECT used,context_limit AS "limit",updated_at AS updatedAt FROM chat_usage WHERE chat_id=?`)
       .get(chat.id) as ChatSummary['usage'] | undefined
     const machine = db.prepare('SELECT model FROM session_segments WHERE chat_id=? AND writable=1 ORDER BY id DESC LIMIT 1').get(chat.id)
@@ -342,6 +374,7 @@ export async function createServer(config: Config, driver?: Driver) {
         ...(bridgeEnabled && external?.queuePaused !== undefined && { queuePaused: external.queuePaused }),
         ...((delegates > 0 || external?.delegates !== undefined) && { delegates }), ...(delegateItems && { delegateItems }) },
       routerLocked: Boolean(chat.router_locked), pinned_at: chat.pinned_at, seenSeq, unread: counts.unread_count > 0, ...counts,
+      ...metrics,
       lastTurnIssue: lastTurnIssue(db, chat.id),
       sleeping: processState === 'asleep', processState, driver: profile?.driver ?? 'agy', approvals: queue.approvals(chat.id),
       canPauseGoal: chatCapabilities(chat)?.goalPause ?? !chatCapabilities(chat)?.nativeGoal,
@@ -453,8 +486,10 @@ export async function createServer(config: Config, driver?: Driver) {
   })
   app.get('/api/chats', async request => {
     const { account } = auth(request)
-    return (db.prepare('SELECT * FROM chats WHERE deleted_at IS NULL ORDER BY sort_order ASC,updated_at DESC,id').all() as Chat[])
-      .filter(chat => canRead(account, chat)).map(chat => summary(chat, account))
+    const visible = (db.prepare('SELECT * FROM chats WHERE deleted_at IS NULL ORDER BY sort_order ASC,updated_at DESC,id').all() as Chat[])
+      .filter(chat => canRead(account, chat))
+    const metricsByChat = getSortMetrics(visible.map(chat => chat.id))
+    return visible.map(chat => summary(chat, account, metricsByChat.get(chat.id)))
   })
   app.get('/api/chats/:id', async request => {
     const { chat } = requireChat(request)

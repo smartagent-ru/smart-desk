@@ -12,11 +12,13 @@ import { applyOlderPage, computeOlderScrollTop, mergeHistoryMessages, shouldAuto
 import { TtsPlayer, TtsSettings, useTts } from './tts'
 import { detectNotificationSound, playNotificationSound, unlockNotificationSound } from './notify-sound'
 import { applyIncomingMessageToChats, isNeedReplyChat, matchesRunningFilter, needReplyCountMap, selectLiveSectionChats, shouldAutoExpandLiveSection } from './live-section'
+import { selectSmartSortChats } from './smart-sort'
 import './styles.css'
 
 type Theme = 'auto' | 'light' | 'dark'
 type Tab = 'delegates' | 'goal' | 'session'
 type Filter = 'all' | 'running' | 'unread' | 'asleep'
+type ListMode = 'folders' | 'smart'
 type DropTarget = { folder: string | null; row?: string; after?: boolean }
 const sidebarCollapsedKey = 'cockpit.sidebarCollapsed'
 const filterBarHiddenKey = 'cockpit.filterBarHidden'
@@ -115,6 +117,7 @@ function Workspace({ account, signOut, refreshAccount }: {
   const chatStorageKey = `cockpit.chat:${user}`
   const collapsedGroupsKey = `cockpit.collapsedChatGroups:${user}`
   const reorderChatsKey = `cockpit.reorderChats:${user}`
+  const listModeKey = `cockpit.chatListMode:${user}`
   const notifySoundKey = `cockpit.notifySound:${user}`
   const [userManager, setUserManager] = useState(false)
   const [leaving, setLeaving] = useState(false)
@@ -153,6 +156,11 @@ function Workspace({ account, signOut, refreshAccount }: {
   const [sidebarCollapsed, setSidebarCollapsed] = useState(() => localStorage.getItem(sidebarCollapsedKey) === 'true')
   const [filterBarHidden, setFilterBarHidden] = useState(() => localStorage.getItem(filterBarHiddenKey) === 'true')
   const [reorderMode, setReorderMode] = useState(() => localStorage.getItem(reorderChatsKey) === 'true')
+  const [listMode, setListMode] = useState<ListMode>(() => localStorage.getItem(listModeKey) === 'smart' ? 'smart' : 'folders')
+  function updateListMode(next: ListMode) {
+    setListMode(next)
+    localStorage.setItem(listModeKey, next)
+  }
   const [expandedMessages, setExpandedMessages] = useState(() => new Set<string>())
   const [sidebarWidth, setSidebarWidth] = useState(() => {
     const saved = Number(localStorage.getItem('cockpit.sidebarWidth'))
@@ -1186,6 +1194,8 @@ function Workspace({ account, signOut, refreshAccount }: {
   ) && (filter === 'all' || (filter === 'running' && matchesRunningFilter(chat, isRunning)) || (filter === 'unread' && chat.unread) ||
     (filter === 'asleep' && chat.sleeping)))
   const liveSection = selectLiveSectionChats(shown, isRunning)
+  const smartSection = listMode === 'smart' ? selectSmartSortChats(shown, isRunning) : null
+  const archivedEntries = shown.filter(entry => entry.archived)
   const groups: {
     key: string
     folder: string | null
@@ -1194,6 +1204,7 @@ function Workspace({ account, signOut, refreshAccount }: {
     archive: boolean
     virtual: boolean
     needReplyCount?: number
+    unreadCount?: number
     workingCount?: number
   }[] = [
     ...(liveSection.entries.length > 0 ? [{
@@ -1204,12 +1215,13 @@ function Workspace({ account, signOut, refreshAccount }: {
       archive: false,
       virtual: true,
       needReplyCount: liveSection.needReplyCount,
+      unreadCount: liveSection.unreadCount,
       workingCount: liveSection.workingCount
     }] : []),
     ...folders.map(folder => ({ key: `folder:${folder.id}`, folder: folder.id, name: folder.name,
       entries: shown.filter(entry => !entry.archived && entry.folder === folder.id), archive: false, virtual: false })),
     { key: 'unfiled', folder: null, name: 'Без папки', entries: shown.filter(entry => !entry.archived && !entry.folder), archive: false, virtual: false },
-    { key: 'archive', folder: null, name: 'Архив', entries: shown.filter(entry => entry.archived), archive: true, virtual: false }
+    { key: 'archive', folder: null, name: 'Архив', entries: archivedEntries, archive: true, virtual: false }
   ]
   function toggleGroup(key: string, collapsed: boolean) {
     const next = { ...collapsedGroups, [key]: !collapsed }
@@ -1284,6 +1296,70 @@ function Workspace({ account, signOut, refreshAccount }: {
       }
     } catch { /* ignore cleanup errors before reloading */ }
     location.reload()
+  }
+
+  function renderChatRow(entry: ChatSummary, options: {
+    folder: string | null
+    draggable: boolean
+    marker?: string
+    rowNeedReply?: boolean
+    rowLiveSplit?: boolean
+  }) {
+    const { folder, draggable, marker = '', rowNeedReply = false, rowLiveSplit = false } = options
+    const modelLabel = shortModelLabel(entry.model ?? entry.actualModel)
+    const active = isRunning(entry)
+    const stalledMin = active ? stalledMinutes(entry, now) : null
+    const action = liveAction(entry)
+    const count = entry.liveStatus?.delegates ?? 0
+    const delegate = count > 0 ? entry.liveStatus?.delegateItems?.find(run => run.status === 'running') : undefined
+    const delegateAction = delegate && `⚙ ${delegate.summary?.trim() || delegate.title}`
+    const status = (entry.approvals.length ? '⚠ Ожидает разрешения' : entry.liveStatus?.label ?? statusLabel(entry))
+      + (entry.activeGoal ? ' · Цель активна' : '')
+    const symbol = entry.approvals.length ? '⚠' : entry.liveStatus
+      ? (entry.liveStatus.state === 'stopped' ? '☾' : '○')
+      : entry.sleeping ? '☾' : processLabels[entry.processState] ? '◷' : '○'
+    return <div key={entry.id} role="listitem" class={`chat-row${marker}${rowNeedReply ? ' chat-row--need-reply' : ''}${rowLiveSplit ? ' chat-row--live-split' : ''}`}
+      onDragOver={draggable ? event => acceptDrag(event, folder, entry.id) : undefined}
+      onDrop={draggable ? event => dropChat(event, folder, entry.id) : undefined}>
+      {draggable && <span class="chat-row__handle" draggable title="Перетащить чат" aria-hidden="true"
+        onDragStart={event => {
+          if (!event.dataTransfer) return
+          draggedChat.current = entry.id
+          event.dataTransfer.effectAllowed = 'move'
+          event.dataTransfer.setData('text/plain', entry.id)
+          event.dataTransfer.setDragImage(event.currentTarget.parentElement!, 12, 16)
+        }} onDragEnd={endDrag}>⋮⋮</span>}
+      <button class={`chat-item${entry.id === id ? ' is-active' : ''}`} onClick={() => select(entry.id)}
+          aria-current={entry.id === id ? 'page' : undefined}>
+        <span class="chat-item__top">
+          {active && <MiniProgress activity={{ ...(entry.progress ?? entry.liveStatus), action }} />}
+          {stalledMin !== null && <span class="stalled-badge" title={`Без новых шагов ${stalledMin} мин · ${action}`} aria-label={`Ждёт ${stalledMin} мин`}>⚠ {stalledMin}м</span>}
+          <DelegateBadge count={count} />
+          {entry.unread_count > 0 && <span class="unread-badge" aria-label={`Непрочитанных: ${entry.unread_count}`}>{entry.unread_count}</span>}
+          {entry.question_count > 0 && <span class="question-badge" aria-label={`Нужен ваш ответ: ${entry.question_count}`}>❓ {entry.question_count}</span>}
+          {!active && entry.lastTurnIssue && <span class="issue-badge"
+            title={entry.lastTurnIssue === 'uncertain' ? 'Спорная доставка — проверьте чат' : entry.lastTurnIssue === 'failed' ? 'Ошибка последнего хода' : 'Последний ход прерван'}
+            aria-label={entry.lastTurnIssue === 'uncertain' ? 'Спорная доставка' : entry.lastTurnIssue === 'failed' ? 'Ошибка хода' : 'Ход прерван'}>⚠</span>}
+          <span class="chat-item__title" title={entry.title}>{entry.title}</span>
+        </span>
+        <span class="chat-item__bottom">
+          {!active && !count && <span class="chat-item__status" role="img" aria-label={status} title={status}>{symbol}</span>}
+          <span class={`chat-item__preview${active ? ' chat-item__preview--running' : delegateAction ? ' chat-item__preview--delegate' : ''}`}
+            title={active ? action : delegateAction}>
+            {active ? action : delegateAction || entry.preview || 'История пока пуста'}
+          </span>
+          {modelLabel && <span class="chat-item__model" title={modelLabel}>{modelLabel}</span>}
+          <time class="chat-item__time" dateTime={new Date(entry.updatedAt).toISOString()}>{chatTime(entry.updatedAt)}</time>
+        </span>
+      </button>
+      <button type="button"
+        class={`chat-row__copy${copiedChatId === entry.id ? ' is-copied' : ''}`}
+        aria-label={`Копировать ссылку на чат ${entry.title}`}
+        title="Копировать ссылку на чат"
+        onClick={event => { event.stopPropagation(); copyChatLink(entry.id) }}>
+        <Icon name={copiedChatId === entry.id ? 'check' : 'link'} size={13} />
+      </button>
+    </div>
   }
 
   return <>
@@ -1374,19 +1450,58 @@ function Workspace({ account, signOut, refreshAccount }: {
             </AnchoredPopover>}
           </div>
         </div>
-        {!filterBarHidden && <div class="sidebar__controls">
-          <div class="filter-pills" role="tablist" aria-label="Фильтр чатов">
+        <div class="sidebar__controls">
+          <div class="list-mode-switch" role="group" aria-label="Режим списка чатов">
+            <button type="button" class={`list-mode-switch__btn${listMode === 'folders' ? ' is-active' : ''}`}
+              aria-pressed={listMode === 'folders'}
+              onClick={() => updateListMode('folders')}>Папки</button>
+            <button type="button" class={`list-mode-switch__btn${listMode === 'smart' ? ' is-active' : ''}`}
+              aria-pressed={listMode === 'smart'}
+              onClick={() => updateListMode('smart')}>Умная</button>
+          </div>
+          {!filterBarHidden && <div class="filter-pills" role="tablist" aria-label="Фильтр чатов">
             {filters.map(([value, name]) => <button key={value} role="tab" aria-selected={value === filter}
               class={`filter-pill${value === filter ? ' is-active' : ''}`} onClick={() => setFilter(value)}>{name}</button>)}
-          </div>
-        </div>}
+          </div>}
+        </div>
         <div class="chat-list" onDragLeave={event => {
           if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setDropTarget(undefined)
         }}>
-          {groups.filter(group => (!group.archive && !group.virtual) || group.entries.length).map(group => {
+          {listMode === 'smart' && smartSection ? <>
+            {smartSection.groups.length > 0 && <div class="smart-chat-list" role="list" aria-label="Умная сортировка чатов">
+              {smartSection.groups.map(tierGroup => <Fragment key={tierGroup.tier}>
+                <div class={`smart-tier-divider smart-tier-divider--${tierGroup.tier}`} role="presentation">
+                  <span class="smart-tier-divider__label">{tierGroup.label}</span>
+                  <span class="smart-tier-divider__count">{tierGroup.entries.length}</span>
+                </div>
+                {tierGroup.entries.map(entry => renderChatRow(entry, {
+                  folder: null,
+                  draggable: false,
+                  rowNeedReply: tierGroup.tier === 'need_reply'
+                }))}
+              </Fragment>)}
+            </div>}
+            {archivedEntries.length > 0 && (() => {
+              const collapsed = collapsedGroups.archive ?? true
+              return <section class="chat-group" key="archive" aria-label="Архив">
+                <button class="chat-group__heading" aria-expanded={!collapsed}
+                  onClick={() => toggleGroup('archive', collapsed)}>
+                  <span aria-hidden="true">{collapsed ? '▸' : '▾'}</span>
+                  <span class="chat-group__name">Архив</span><span class="chat-group__count">· {archivedEntries.length}</span>
+                </button>
+                {!collapsed && <div class="chat-group__list" role="list">
+                  {archivedEntries.map(entry => renderChatRow(entry, { folder: null, draggable: false }))}
+                </div>}
+              </section>
+            })()}
+          </> : groups.filter(group => (!group.archive && !group.virtual) || group.entries.length).map(group => {
             const collapsed = group.key === 'unfiled' && folders.length === 0 ? false : (collapsedGroups[group.key] ?? group.archive)
             const headingTarget = !group.archive && !group.virtual && dropTarget?.folder === group.folder && !dropTarget.row
             const urgentLive = group.virtual && (group.needReplyCount ?? 0) > 0
+            const unreadLive = group.virtual && (group.unreadCount ?? 0) > 0
+            const needCount = group.needReplyCount ?? 0
+            const unreadCount = group.unreadCount ?? 0
+            const workingCount = group.workingCount ?? 0
             return <section class={`chat-group${group.virtual ? ' chat-group--live' : ''}${urgentLive ? ' is-urgent' : ''}`} key={group.key} aria-label={group.name}>
               <button class={`chat-group__heading${headingTarget ? ' is-drop-target' : ''}`} aria-expanded={!collapsed}
                 onClick={() => toggleGroup(group.key, collapsed)}
@@ -1395,68 +1510,23 @@ function Workspace({ account, signOut, refreshAccount }: {
                 <span aria-hidden="true">{collapsed ? '▸' : '▾'}</span>
                 {group.virtual && <span class="chat-group__live-dot" aria-hidden="true" />}
                 <span class="chat-group__name">{group.name}</span><span class="chat-group__count">· {group.entries.length}</span>
-                {urgentLive && <span class="chat-group__live-badge" title={`Нужен ответ: ${group.needReplyCount}`} aria-label={`Нужен ответ: ${group.needReplyCount}`}>❓ {group.needReplyCount}</span>}
+                {urgentLive && <span class="chat-group__live-badge" title={`Нужен ответ: ${needCount}`} aria-label={`Нужен ответ: ${needCount}`}>❓ {needCount}</span>}
+                {unreadLive && <span class="chat-group__unread-badge" title={`Непрочитанных чатов: ${unreadCount}`} aria-label={`Непрочитанных чатов: ${unreadCount}`}>{unreadCount}</span>}
               </button>
               {!collapsed && group.entries.length > 0 && <div class="chat-group__list" role="list">
                 {group.entries.map((entry, entryIndex) => {
-                  const modelLabel = shortModelLabel(entry.model ?? entry.actualModel)
                   const draggable = reorderMode && canWrite && entry.owner && !group.archive && !group.virtual
                   const marker = !group.virtual && dropTarget?.row === entry.id ? dropTarget.after ? ' is-drop-after' : ' is-drop-before' : ''
                   const rowNeedReply = group.virtual && isNeedReplyChat(entry)
-                  const rowLiveSplit = group.virtual && (group.needReplyCount ?? 0) > 0 && (group.workingCount ?? 0) > 0 && entryIndex === group.needReplyCount
-                  const active = isRunning(entry)
-                  const stalledMin = active ? stalledMinutes(entry, now) : null
-                  const action = liveAction(entry)
-                  const count = entry.liveStatus?.delegates ?? 0
-                  const delegate = count > 0 ? entry.liveStatus?.delegateItems?.find(run => run.status === 'running') : undefined
-                  const delegateAction = delegate && `⚙ ${delegate.summary?.trim() || delegate.title}`
-                  const status = (entry.approvals.length ? '⚠ Ожидает разрешения' : entry.liveStatus?.label ?? statusLabel(entry))
-                    + (entry.activeGoal ? ' · Цель активна' : '')
-                  const symbol = entry.approvals.length ? '⚠' : entry.liveStatus
-                    ? (entry.liveStatus.state === 'stopped' ? '☾' : '○')
-                    : entry.sleeping ? '☾' : processLabels[entry.processState] ? '◷' : '○'
-                  return <div key={entry.id} role="listitem" class={`chat-row${marker}${rowNeedReply ? ' chat-row--need-reply' : ''}${rowLiveSplit ? ' chat-row--live-split' : ''}`}
-                    onDragOver={draggable ? event => acceptDrag(event, group.folder, entry.id) : undefined}
-                    onDrop={draggable ? event => dropChat(event, group.folder, entry.id) : undefined}>
-                    {draggable && <span class="chat-row__handle" draggable title="Перетащить чат" aria-hidden="true"
-                      onDragStart={event => {
-                        if (!event.dataTransfer) return
-                        draggedChat.current = entry.id
-                        event.dataTransfer.effectAllowed = 'move'
-                        event.dataTransfer.setData('text/plain', entry.id)
-                        event.dataTransfer.setDragImage(event.currentTarget.parentElement!, 12, 16)
-                      }} onDragEnd={endDrag}>⋮⋮</span>}
-                    <button class={`chat-item${entry.id === id ? ' is-active' : ''}`} onClick={() => select(entry.id)}
-                        aria-current={entry.id === id ? 'page' : undefined}>
-                      <span class="chat-item__top">
-                        {active && <MiniProgress activity={{ ...(entry.progress ?? entry.liveStatus), action }} />}
-                        {stalledMin !== null && <span class="stalled-badge" title={`Без новых шагов ${stalledMin} мин · ${action}`} aria-label={`Ждёт ${stalledMin} мин`}>⚠ {stalledMin}м</span>}
-                        <DelegateBadge count={count} />
-                        {entry.unread_count > 0 && <span class="unread-badge" aria-label={`Непрочитанных: ${entry.unread_count}`}>{entry.unread_count}</span>}
-                        {entry.question_count > 0 && <span class="question-badge" aria-label={`Нужен ваш ответ: ${entry.question_count}`}>❓ {entry.question_count}</span>}
-                        {!active && entry.lastTurnIssue && <span class="issue-badge"
-                          title={entry.lastTurnIssue === 'uncertain' ? 'Спорная доставка — проверьте чат' : entry.lastTurnIssue === 'failed' ? 'Ошибка последнего хода' : 'Последний ход прерван'}
-                          aria-label={entry.lastTurnIssue === 'uncertain' ? 'Спорная доставка' : entry.lastTurnIssue === 'failed' ? 'Ошибка хода' : 'Ход прерван'}>⚠</span>}
-                        <span class="chat-item__title" title={entry.title}>{entry.title}</span>
-                      </span>
-                      <span class="chat-item__bottom">
-                        {!active && !count && <span class="chat-item__status" role="img" aria-label={status} title={status}>{symbol}</span>}
-                        <span class={`chat-item__preview${active ? ' chat-item__preview--running' : delegateAction ? ' chat-item__preview--delegate' : ''}`}
-                          title={active ? action : delegateAction}>
-                          {active ? action : delegateAction || entry.preview || 'История пока пуста'}
-                        </span>
-                        {modelLabel && <span class="chat-item__model" title={modelLabel}>{modelLabel}</span>}
-                        <time class="chat-item__time" dateTime={new Date(entry.updatedAt).toISOString()}>{chatTime(entry.updatedAt)}</time>
-                      </span>
-                    </button>
-                    <button type="button"
-                      class={`chat-row__copy${copiedChatId === entry.id ? ' is-copied' : ''}`}
-                      aria-label={`Копировать ссылку на чат ${entry.title}`}
-                      title="Копировать ссылку на чат"
-                      onClick={event => { event.stopPropagation(); copyChatLink(entry.id) }}>
-                      <Icon name={copiedChatId === entry.id ? 'check' : 'link'} size={13} />
-                    </button>
-                  </div>
+                  const splitBeforeUnread = group.virtual && needCount > 0 && unreadCount > 0 && entryIndex === needCount
+                  const splitBeforeWorking = group.virtual && (needCount + unreadCount) > 0 && workingCount > 0 && entryIndex === needCount + unreadCount
+                  return renderChatRow(entry, {
+                    folder: group.folder,
+                    draggable,
+                    marker,
+                    rowNeedReply,
+                    rowLiveSplit: splitBeforeUnread || splitBeforeWorking
+                  })
                 })}
               </div>}
             </section>
@@ -1500,7 +1570,71 @@ function Workspace({ account, signOut, refreshAccount }: {
               const stalledMin = stalledMinutes(chat, now)
               const alive = probe?.state === 'active'
               const stalled = stalledMin !== null && !alive
-              return <>
+              function renderChatRow(entry: ChatSummary, options: {
+    folder: string | null
+    draggable: boolean
+    marker?: string
+    rowNeedReply?: boolean
+    rowLiveSplit?: boolean
+  }) {
+    const { folder, draggable, marker = '', rowNeedReply = false, rowLiveSplit = false } = options
+    const modelLabel = shortModelLabel(entry.model ?? entry.actualModel)
+    const active = isRunning(entry)
+    const stalledMin = active ? stalledMinutes(entry, now) : null
+    const action = liveAction(entry)
+    const count = entry.liveStatus?.delegates ?? 0
+    const delegate = count > 0 ? entry.liveStatus?.delegateItems?.find(run => run.status === 'running') : undefined
+    const delegateAction = delegate && `⚙ ${delegate.summary?.trim() || delegate.title}`
+    const status = (entry.approvals.length ? '⚠ Ожидает разрешения' : entry.liveStatus?.label ?? statusLabel(entry))
+      + (entry.activeGoal ? ' · Цель активна' : '')
+    const symbol = entry.approvals.length ? '⚠' : entry.liveStatus
+      ? (entry.liveStatus.state === 'stopped' ? '☾' : '○')
+      : entry.sleeping ? '☾' : processLabels[entry.processState] ? '◷' : '○'
+    return <div key={entry.id} role="listitem" class={`chat-row${marker}${rowNeedReply ? ' chat-row--need-reply' : ''}${rowLiveSplit ? ' chat-row--live-split' : ''}`}
+      onDragOver={draggable ? event => acceptDrag(event, folder, entry.id) : undefined}
+      onDrop={draggable ? event => dropChat(event, folder, entry.id) : undefined}>
+      {draggable && <span class="chat-row__handle" draggable title="Перетащить чат" aria-hidden="true"
+        onDragStart={event => {
+          if (!event.dataTransfer) return
+          draggedChat.current = entry.id
+          event.dataTransfer.effectAllowed = 'move'
+          event.dataTransfer.setData('text/plain', entry.id)
+          event.dataTransfer.setDragImage(event.currentTarget.parentElement!, 12, 16)
+        }} onDragEnd={endDrag}>⋮⋮</span>}
+      <button class={`chat-item${entry.id === id ? ' is-active' : ''}`} onClick={() => select(entry.id)}
+          aria-current={entry.id === id ? 'page' : undefined}>
+        <span class="chat-item__top">
+          {active && <MiniProgress activity={{ ...(entry.progress ?? entry.liveStatus), action }} />}
+          {stalledMin !== null && <span class="stalled-badge" title={`Без новых шагов ${stalledMin} мин · ${action}`} aria-label={`Ждёт ${stalledMin} мин`}>⚠ {stalledMin}м</span>}
+          <DelegateBadge count={count} />
+          {entry.unread_count > 0 && <span class="unread-badge" aria-label={`Непрочитанных: ${entry.unread_count}`}>{entry.unread_count}</span>}
+          {entry.question_count > 0 && <span class="question-badge" aria-label={`Нужен ваш ответ: ${entry.question_count}`}>❓ {entry.question_count}</span>}
+          {!active && entry.lastTurnIssue && <span class="issue-badge"
+            title={entry.lastTurnIssue === 'uncertain' ? 'Спорная доставка — проверьте чат' : entry.lastTurnIssue === 'failed' ? 'Ошибка последнего хода' : 'Последний ход прерван'}
+            aria-label={entry.lastTurnIssue === 'uncertain' ? 'Спорная доставка' : entry.lastTurnIssue === 'failed' ? 'Ошибка хода' : 'Ход прерван'}>⚠</span>}
+          <span class="chat-item__title" title={entry.title}>{entry.title}</span>
+        </span>
+        <span class="chat-item__bottom">
+          {!active && !count && <span class="chat-item__status" role="img" aria-label={status} title={status}>{symbol}</span>}
+          <span class={`chat-item__preview${active ? ' chat-item__preview--running' : delegateAction ? ' chat-item__preview--delegate' : ''}`}
+            title={active ? action : delegateAction}>
+            {active ? action : delegateAction || entry.preview || 'История пока пуста'}
+          </span>
+          {modelLabel && <span class="chat-item__model" title={modelLabel}>{modelLabel}</span>}
+          <time class="chat-item__time" dateTime={new Date(entry.updatedAt).toISOString()}>{chatTime(entry.updatedAt)}</time>
+        </span>
+      </button>
+      <button type="button"
+        class={`chat-row__copy${copiedChatId === entry.id ? ' is-copied' : ''}`}
+        aria-label={`Копировать ссылку на чат ${entry.title}`}
+        title="Копировать ссылку на чат"
+        onClick={event => { event.stopPropagation(); copyChatLink(entry.id) }}>
+        <Icon name={copiedChatId === entry.id ? 'check' : 'link'} size={13} />
+      </button>
+    </div>
+  }
+
+  return <>
                 <span class={`live-badge${stalled ? ' live-badge--stalled' : ''}`}
                   title={stalled
                     ? `Без новых шагов ${stalledMin} мин · ${liveAction(chat)}`

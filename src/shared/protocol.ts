@@ -100,6 +100,10 @@ export type ChatSummary = {
   activeGoal: boolean; unread: boolean; pinned: boolean; sleeping: boolean; processState: ProcessState; driver: string; approvals: Approval[]
   seenSeq?: number
   folder: string | null; sortOrder: number; pinned_at: number | null; archived: boolean; unread_count: number; question_count: number;
+  oldestQuestionAt?: number | null
+  lastTurnByHuman?: boolean
+  lastHumanAt?: number | null
+  humanScore?: number
   lastTurnIssue?: 'interrupted' | 'failed' | 'uncertain' | null
   owner: boolean; canManage: boolean;
   canPauseGoal: boolean; images: boolean

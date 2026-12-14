@@ -1,17 +1,22 @@
 import { isQuestionMessage } from '../shared/protocol.js'
+import {
+  compareNeedReply,
+  compareUnread,
+  compareWorking,
+  isNeedReplyChat,
+  isUnreadChat,
+  isWorkingChat,
+  type SmartSortChatLike
+} from './smart-sort.js'
 
-export type LiveSectionChatLike = {
-  id: string
-  archived: boolean
-  updatedAt: number
-  question_count: number
-  approvals: readonly unknown[]
-  liveStatus?: { delegates?: number } | null
-}
+export { isNeedReplyChat, isUnreadChat, isWorkingChat }
+
+export type LiveSectionChatLike = SmartSortChatLike
 
 export type LiveSectionSelection<T extends LiveSectionChatLike> = {
   entries: T[]
   needReplyCount: number
+  unreadCount: number
   workingCount: number
 }
 
@@ -23,15 +28,11 @@ export type IncomingMessageLike = {
   senderKind?: string
 }
 
-export function isNeedReplyChat(chat: Pick<LiveSectionChatLike, 'question_count' | 'approvals'>): boolean {
-  return chat.question_count > 0 || chat.approvals.length > 0
-}
-
 export function matchesRunningFilter<T extends LiveSectionChatLike>(
   chat: T,
   isRunning: (chat: T) => boolean
 ): boolean {
-  return isNeedReplyChat(chat) || isRunning(chat) || (chat.liveStatus?.delegates ?? 0) > 0
+  return isNeedReplyChat(chat) || isWorkingChat(chat, isRunning)
 }
 
 export function applyIncomingMessageToChats<T extends LiveSectionChatLike & { preview?: string }>(
@@ -50,8 +51,9 @@ export function applyIncomingMessageToChats<T extends LiveSectionChatLike & { pr
   }
 
   const isQuestion = isQuestionMessage(message.role, message.text)
-  const isHumanReply = message.role === 'user' && (message.senderKind ?? 'human') === 'human'
-  if (!isQuestion && !isHumanReply) return chats as T[]
+  const isUserMessage = message.role === 'user'
+  const isHumanReply = isUserMessage && (message.senderKind ?? 'human') === 'human'
+  if (!isQuestion && !isUserMessage) return chats as T[]
 
   let changed = false
   const next = chats.map(entry => {
@@ -59,16 +61,31 @@ export function applyIncomingMessageToChats<T extends LiveSectionChatLike & { pr
     changed = true
     const updatedAt = Math.max(entry.updatedAt, message.createdAt)
     if (isQuestion) {
+      const oldestQuestionAt = entry.oldestQuestionAt != null
+        ? Math.min(entry.oldestQuestionAt, message.createdAt)
+        : message.createdAt
       return {
         ...entry,
         question_count: entry.question_count + 1,
+        oldestQuestionAt,
         updatedAt,
         ...(entry.preview !== undefined ? { preview: message.text.slice(0, 240) } : {})
       }
     }
+    if (isHumanReply) {
+      return {
+        ...entry,
+        question_count: 0,
+        oldestQuestionAt: null,
+        lastTurnByHuman: true,
+        lastHumanAt: Math.max(entry.lastHumanAt ?? 0, message.createdAt),
+        humanScore: Math.round(((entry.humanScore ?? 0) + 1) * 1000) / 1000,
+        updatedAt
+      }
+    }
     return {
       ...entry,
-      question_count: 0,
+      lastTurnByHuman: false,
       updatedAt
     }
   })
@@ -97,45 +114,40 @@ export function shouldAutoExpandLiveSection(
   return false
 }
 
-function compareByUpdatedDesc(a: LiveSectionChatLike, b: LiveSectionChatLike): number {
-  if (b.updatedAt !== a.updatedAt) return b.updatedAt - a.updatedAt
-  if (a.id < b.id) return -1
-  if (a.id > b.id) return 1
-  return 0
-}
-
 export function selectLiveSectionChats<T extends LiveSectionChatLike>(
   chats: readonly T[],
   isRunning: (chat: T) => boolean
 ): LiveSectionSelection<T> {
-  const needReplyIdle: T[] = []
-  const needReplyRunning: T[] = []
+  const needReply: T[] = []
+  const unread: T[] = []
   const working: T[] = []
 
   for (const chat of chats) {
     if (chat.archived) continue
 
-    const running = isRunning(chat)
-    const needsReply = isNeedReplyChat(chat)
-
-    if (needsReply) {
-      if (running) needReplyRunning.push(chat)
-      else needReplyIdle.push(chat)
+    if (isNeedReplyChat(chat)) {
+      needReply.push(chat)
       continue
     }
 
-    if (running || (chat.liveStatus?.delegates ?? 0) > 0) {
+    if (isUnreadChat(chat)) {
+      unread.push(chat)
+      continue
+    }
+
+    if (isWorkingChat(chat, isRunning)) {
       working.push(chat)
     }
   }
 
-  needReplyIdle.sort(compareByUpdatedDesc)
-  needReplyRunning.sort(compareByUpdatedDesc)
-  working.sort(compareByUpdatedDesc)
+  needReply.sort(compareNeedReply)
+  unread.sort(compareUnread)
+  working.sort(compareWorking)
 
   return {
-    entries: [...needReplyIdle, ...needReplyRunning, ...working],
-    needReplyCount: needReplyIdle.length + needReplyRunning.length,
+    entries: [...needReply, ...unread, ...working],
+    needReplyCount: needReply.length,
+    unreadCount: unread.length,
     workingCount: working.length
   }
 }
