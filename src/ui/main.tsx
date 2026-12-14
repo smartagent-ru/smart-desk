@@ -132,6 +132,23 @@ function Workspace({ account, signOut, refreshAccount }: {
   const [sessionDivider, setSessionDivider] = useState<{ chatId: string; afterSeq: number; count: number }>()
   const unreadLanding = useRef<{ scrollTop?: number }>()
   const [holdingUnread, setHoldingUnread] = useState(false)
+  const [heldManualUnread, setHeldManualUnread] = useState<string | null>(null)
+  const heldManualUnreadRef = useRef<string | null>(null)
+  function setHeldManual(chatId: string | null) {
+    heldManualUnreadRef.current = chatId
+    setHeldManualUnread(chatId)
+  }
+  const [chatContextMenu, setChatContextMenu] = useState<{ chatId: string; x: number; y: number } | null>(null)
+  const [contextMenuPos, setContextMenuPos] = useState<{ left: number; top: number } | null>(null)
+  const chatContextMenuRef = useRef<HTMLDivElement>(null)
+  const longPress = useRef<{ timer: number; chatId: string; pointerId: number; x: number; y: number } | null>(null)
+  const suppressClickRef = useRef<{ chatId: string; until: number } | null>(null)
+  function clearLongPress() {
+    if (longPress.current) {
+      window.clearTimeout(longPress.current.timer)
+      longPress.current = null
+    }
+  }
   const openingHistory = useRef(false)
   const openedForTts = useRef(false)
   const historyCache = useRef(new Map<string, HistoryPage>())
@@ -532,6 +549,7 @@ function Workspace({ account, signOut, refreshAccount }: {
       if (canWrite) void book.save(selected.current).catch(report)
     }
     if (selected.current !== chatId) {
+      setHeldManual(null)
       openingHistory.current = Boolean(chatId)
       openedForTts.current = false
       tts.stop()
@@ -542,6 +560,7 @@ function Workspace({ account, signOut, refreshAccount }: {
     setImage(null)
     setContext(false)
     setChatMenu(null)
+    setChatContextMenu(null)
     setScheduleMenu(null)
     if (chatId) sessionStorage.setItem(chatStorageKey, chatId)
     else sessionStorage.removeItem(chatStorageKey)
@@ -587,16 +606,35 @@ function Workspace({ account, signOut, refreshAccount }: {
     if (markingSeen.current.has(chatId)) return
     markingSeen.current.add(chatId)
     try {
-      const { unread, unread_count, seenSeq } = await api.prefs(chatId, { seen: true })
+      const { unread, unread_count, manual_unread, seenSeq } = await api.prefs(chatId, { seen: true })
       const keepBottom = selected.current === chatId && atHistoryEnd()
       listRequest.current++
-      patchChat(chatId, { unread, unread_count, seenSeq })
+      patchChat(chatId, { unread, unread_count, manual_unread, seenSeq })
+      if (heldManualUnreadRef.current === chatId) setHeldManual(null)
       if (keepBottom) scrollBottom()
       scheduleList()
     } finally { markingSeen.current.delete(chatId) }
   }
 
+  async function toggleChatUnread(entry: ChatSummary) {
+    const nextUnread = !entry.unread
+    setChatContextMenu(null)
+    if (nextUnread && selected.current === entry.id) setHeldManual(entry.id)
+    else if (!nextUnread && heldManualUnreadRef.current === entry.id) setHeldManual(null)
+    try {
+      const updated = await api.setUnread(entry.id, nextUnread)
+      listRequest.current++
+      patchChat(entry.id, updated)
+      scheduleList()
+    } catch (error) {
+      if (nextUnread && heldManualUnreadRef.current === entry.id) setHeldManual(null)
+      report(error)
+    }
+  }
+
   const unreadCount = chat?.unread_count ?? 0
+  const manualUnread = Boolean(chat?.manual_unread)
+  const holdManual = heldManualUnread === id
   const questionCount = chat?.question_count ?? 0
   useEffect(() => {
     if (questionCount || jumpMode !== 'questions') return
@@ -606,11 +644,50 @@ function Workspace({ account, signOut, refreshAccount }: {
   }, [questionCount, jumpMode])
 
   useEffect(() => {
-    if (!id || loading || offline || holdingUnread || !atBottom ||
-      (!unreadCount && !page.messages.some(entry => entry.seq > currentSeenSeq))) return
-    return autoSeen(document, () => selected.current === id && !openingHistory.current && !unreadLanding.current && atHistoryEnd(),
+    if (!id || loading || offline || holdingUnread || holdManual || !atBottom ||
+      (!unreadCount && !manualUnread && !page.messages.some(entry => entry.seq > currentSeenSeq))) return
+    return autoSeen(document, () => selected.current === id && !openingHistory.current && !unreadLanding.current &&
+      heldManualUnreadRef.current !== id && atHistoryEnd(),
       () => { void markSeen(id).catch(report) })
-  }, [id, unreadCount, currentSeenSeq, loading, offline, page, atBottom, holdingUnread])
+  }, [id, unreadCount, manualUnread, holdManual, currentSeenSeq, loading, offline, page, atBottom, holdingUnread])
+
+  useEffect(() => () => clearLongPress(), [])
+
+  useLayoutEffect(() => {
+    if (!chatContextMenu) { setContextMenuPos(null); return }
+    const el = chatContextMenuRef.current
+    if (!el) return
+    const rect = el.getBoundingClientRect()
+    const left = Math.max(8, Math.min(chatContextMenu.x, window.innerWidth - rect.width - 8))
+    const top = Math.max(8, Math.min(chatContextMenu.y, window.innerHeight - rect.height - 8))
+    setContextMenuPos({ left, top })
+  }, [chatContextMenu])
+
+  useEffect(() => {
+    if (!chatContextMenu) return
+    const close = () => setChatContextMenu(null)
+    const onPointerDown = (event: PointerEvent) => {
+      if (chatContextMenuRef.current?.contains(event.target as Node | null)) return
+      close()
+    }
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        event.preventDefault()
+        close()
+      }
+    }
+    const onScroll = () => close()
+    window.addEventListener('pointerdown', onPointerDown, true)
+    window.addEventListener('keydown', onKeyDown, true)
+    window.addEventListener('scroll', onScroll, true)
+    window.addEventListener('resize', close)
+    return () => {
+      window.removeEventListener('pointerdown', onPointerDown, true)
+      window.removeEventListener('keydown', onKeyDown, true)
+      window.removeEventListener('scroll', onScroll, true)
+      window.removeEventListener('resize', close)
+    }
+  }, [chatContextMenu])
 
   useEffect(() => {
     document.documentElement.dataset.theme = theme
@@ -643,6 +720,7 @@ function Workspace({ account, signOut, refreshAccount }: {
     historyRequest.current = controller
     const hasMessageLink = linkedChat() === id && location.hash.startsWith('#msg-')
     const afterSeq = chat?.seenSeq ?? 0
+    const hadManualUnread = Boolean(chat?.manual_unread)
     const openUnread = !hasMessageLink && unreadCount > 0 && afterSeq > 0
     const cached = openUnread ? undefined : historyCache.current.get(id)
     usePage(cached ?? emptyPage)
@@ -676,7 +754,8 @@ function Workspace({ account, signOut, refreshAccount }: {
       }
       await loadLatest(id, controller.signal, false, () => {
         if (!controller.signal.aborted && !hasMessageLink && document.visibilityState === 'visible' &&
-          atHistoryEnd() && pageRef.current.messages.some(entry => entry.seq > (pageRef.current.seenSeq ?? 0))) {
+          heldManualUnreadRef.current !== id && atHistoryEnd() &&
+          (hadManualUnread || pageRef.current.messages.some(entry => entry.seq > (pageRef.current.seenSeq ?? 0)))) {
           void markSeen(id).catch(report)
         }
       })
@@ -1113,6 +1192,14 @@ function Workspace({ account, signOut, refreshAccount }: {
       })
       sessionStorage.removeItem(slot)
       if (!mounted.current) return
+      if (heldManualUnreadRef.current === chatId) setHeldManual(null)
+      setChats(all => {
+        const next = all.map(entry => entry.id === chatId && entry.manual_unread
+          ? { ...entry, manual_unread: false, unread: entry.unread_count > 0 }
+          : entry)
+        prevChatsRef.current = next
+        return next
+      })
       void book.sent(chatId, value).catch(report)
       if (selected.current === chatId) {
         setUrgent(false)
@@ -1329,13 +1416,52 @@ function Workspace({ account, signOut, refreshAccount }: {
           event.dataTransfer.setData('text/plain', entry.id)
           event.dataTransfer.setDragImage(event.currentTarget.parentElement!, 12, 16)
         }} onDragEnd={endDrag}>⋮⋮</span>}
-      <button class={`chat-item${entry.id === id ? ' is-active' : ''}`} onClick={() => select(entry.id)}
+      <button class={`chat-item${entry.id === id ? ' is-active' : ''}`}
+          onContextMenu={event => {
+            event.preventDefault()
+            clearLongPress()
+            setChatContextMenu({ chatId: entry.id, x: event.clientX, y: event.clientY })
+          }}
+          onPointerDown={event => {
+            if (event.pointerType === 'mouse' || !event.isPrimary) return
+            clearLongPress()
+            const { pointerId, clientX: x, clientY: y } = event
+            const timer = window.setTimeout(() => {
+              longPress.current = null
+              suppressClickRef.current = { chatId: entry.id, until: Date.now() + 800 }
+              setChatContextMenu({ chatId: entry.id, x, y })
+            }, 500)
+            longPress.current = { timer, chatId: entry.id, pointerId, x, y }
+          }}
+          onPointerMove={event => {
+            const activePress = longPress.current
+            if (!activePress || activePress.pointerId !== event.pointerId) return
+            if (Math.hypot(event.clientX - activePress.x, event.clientY - activePress.y) > 10) clearLongPress()
+          }}
+          onPointerUp={event => {
+            if (longPress.current?.pointerId === event.pointerId) clearLongPress()
+          }}
+          onPointerCancel={event => {
+            if (longPress.current?.pointerId === event.pointerId) clearLongPress()
+          }}
+          onClick={event => {
+            const suppressed = suppressClickRef.current
+            if (suppressed && suppressed.chatId === entry.id && Date.now() < suppressed.until) {
+              suppressClickRef.current = null
+              event.preventDefault()
+              event.stopPropagation()
+              return
+            }
+            select(entry.id)
+          }}
           aria-current={entry.id === id ? 'page' : undefined}>
         <span class="chat-item__top">
           {active && <MiniProgress activity={{ ...(entry.progress ?? entry.liveStatus), action }} />}
           {stalledMin !== null && <span class="stalled-badge" title={`Без новых шагов ${stalledMin} мин · ${action}`} aria-label={`Ждёт ${stalledMin} мин`}>⚠ {stalledMin}м</span>}
           <DelegateBadge count={count} />
-          {entry.unread_count > 0 && <span class="unread-badge" aria-label={`Непрочитанных: ${entry.unread_count}`}>{entry.unread_count}</span>}
+          {entry.unread_count > 0
+            ? <span class="unread-badge" aria-label={`Непрочитанных: ${entry.unread_count}`}>{entry.unread_count}</span>
+            : entry.manual_unread && <span class="unread-dot" aria-label="Помечено непрочитанным" title="Помечено непрочитанным" />}
           {entry.question_count > 0 && <span class="question-badge" aria-label={`Нужен ваш ответ: ${entry.question_count}`}>❓ {entry.question_count}</span>}
           {!active && entry.lastTurnIssue && <span class="issue-badge"
             title={entry.lastTurnIssue === 'uncertain' ? 'Спорная доставка — проверьте чат' : entry.lastTurnIssue === 'failed' ? 'Ошибка последнего хода' : 'Последний ход прерван'}
@@ -1601,13 +1727,52 @@ function Workspace({ account, signOut, refreshAccount }: {
           event.dataTransfer.setData('text/plain', entry.id)
           event.dataTransfer.setDragImage(event.currentTarget.parentElement!, 12, 16)
         }} onDragEnd={endDrag}>⋮⋮</span>}
-      <button class={`chat-item${entry.id === id ? ' is-active' : ''}`} onClick={() => select(entry.id)}
+      <button class={`chat-item${entry.id === id ? ' is-active' : ''}`}
+          onContextMenu={event => {
+            event.preventDefault()
+            clearLongPress()
+            setChatContextMenu({ chatId: entry.id, x: event.clientX, y: event.clientY })
+          }}
+          onPointerDown={event => {
+            if (event.pointerType === 'mouse' || !event.isPrimary) return
+            clearLongPress()
+            const { pointerId, clientX: x, clientY: y } = event
+            const timer = window.setTimeout(() => {
+              longPress.current = null
+              suppressClickRef.current = { chatId: entry.id, until: Date.now() + 800 }
+              setChatContextMenu({ chatId: entry.id, x, y })
+            }, 500)
+            longPress.current = { timer, chatId: entry.id, pointerId, x, y }
+          }}
+          onPointerMove={event => {
+            const activePress = longPress.current
+            if (!activePress || activePress.pointerId !== event.pointerId) return
+            if (Math.hypot(event.clientX - activePress.x, event.clientY - activePress.y) > 10) clearLongPress()
+          }}
+          onPointerUp={event => {
+            if (longPress.current?.pointerId === event.pointerId) clearLongPress()
+          }}
+          onPointerCancel={event => {
+            if (longPress.current?.pointerId === event.pointerId) clearLongPress()
+          }}
+          onClick={event => {
+            const suppressed = suppressClickRef.current
+            if (suppressed && suppressed.chatId === entry.id && Date.now() < suppressed.until) {
+              suppressClickRef.current = null
+              event.preventDefault()
+              event.stopPropagation()
+              return
+            }
+            select(entry.id)
+          }}
           aria-current={entry.id === id ? 'page' : undefined}>
         <span class="chat-item__top">
           {active && <MiniProgress activity={{ ...(entry.progress ?? entry.liveStatus), action }} />}
           {stalledMin !== null && <span class="stalled-badge" title={`Без новых шагов ${stalledMin} мин · ${action}`} aria-label={`Ждёт ${stalledMin} мин`}>⚠ {stalledMin}м</span>}
           <DelegateBadge count={count} />
-          {entry.unread_count > 0 && <span class="unread-badge" aria-label={`Непрочитанных: ${entry.unread_count}`}>{entry.unread_count}</span>}
+          {entry.unread_count > 0
+            ? <span class="unread-badge" aria-label={`Непрочитанных: ${entry.unread_count}`}>{entry.unread_count}</span>
+            : entry.manual_unread && <span class="unread-dot" aria-label="Помечено непрочитанным" title="Помечено непрочитанным" />}
           {entry.question_count > 0 && <span class="question-badge" aria-label={`Нужен ваш ответ: ${entry.question_count}`}>❓ {entry.question_count}</span>}
           {!active && entry.lastTurnIssue && <span class="issue-badge"
             title={entry.lastTurnIssue === 'uncertain' ? 'Спорная доставка — проверьте чат' : entry.lastTurnIssue === 'failed' ? 'Ошибка последнего хода' : 'Последний ход прерван'}
@@ -2068,6 +2233,27 @@ function Workspace({ account, signOut, refreshAccount }: {
         <button class="icon-btn lightbox__close" aria-label="Закрыть просмотр" title="Закрыть" onClick={() => setImage(null)}><Icon name="close" /></button></div>
       <div class="lightbox__stage"><img src={imageUrl(image)} alt="Увеличенное изображение" /></div>
     </div>}
+    {chatContextMenu && (() => {
+      const target = chats.find(entry => entry.id === chatContextMenu.chatId)
+      if (!target) return null
+      const pos = contextMenuPos ?? { left: chatContextMenu.x, top: chatContextMenu.y }
+      return createPortal(
+        <div ref={chatContextMenuRef} class="chat-context-menu" role="menu" aria-label={`Действия с чатом ${target.title}`}
+          style={{ left: `${pos.left}px`, top: `${pos.top}px`, visibility: contextMenuPos ? 'visible' : 'hidden' }}
+          onContextMenu={event => event.preventDefault()}>
+          <button type="button" role="menuitem" class="chat-context-menu__item"
+            onClick={() => { void toggleChatUnread(target) }}>
+            <span class="chat-context-menu__icon" aria-hidden="true">
+              {target.unread
+                ? <Icon name="check" size={16} />
+                : <span class="chat-context-menu__dot" />}
+            </span>
+            <span>{target.unread ? 'Пометить прочитанным' : 'Пометить непрочитанным'}</span>
+          </button>
+        </div>,
+        document.body
+      )
+    })()}
     {notice && <div class="toast" role="status">{notice}</div>}
   </>
 }

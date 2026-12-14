@@ -83,6 +83,25 @@ export function seenSequence(db: Db, user: string, chatId: string) {
   return Number(db.prepare('SELECT last_read_seq FROM user_chats WHERE user_id=? AND chat_id=?').get(user, chatId)?.last_read_seq ?? 0)
 }
 
+export function markRead(db: Db, user: string, chatId: string) {
+  const latest = db.prepare(`SELECT max(row_id) AS seq FROM messages
+    WHERE chat_id=? AND bridge_staging<>${bridgeStage.hidden}`).get(chatId)
+  const seen = Date.now()
+  const seq = Number(latest?.seq ?? 0)
+  db.prepare(`INSERT INTO user_chats(user_id,chat_id,seen_at,last_read_seq,manual_unread) VALUES (?,?,?,?,0)
+    ON CONFLICT(user_id,chat_id) DO UPDATE SET seen_at=excluded.seen_at,
+    last_read_seq=excluded.last_read_seq,manual_unread=0`).run(user, chatId, seen, seq)
+}
+
+export function setManualUnread(db: Db, user: string, chatId: string, unread: boolean) {
+  if (unread) {
+    db.prepare(`INSERT INTO user_chats(user_id,chat_id,manual_unread) VALUES (?,?,1)
+      ON CONFLICT(user_id,chat_id) DO UPDATE SET manual_unread=1`).run(user, chatId)
+  } else {
+    markRead(db, user, chatId)
+  }
+}
+
 const humanUnreadCondition = `m.chat_id=? AND m.bridge_staging<>${bridgeStage.hidden} AND m.role='assistant' AND trim(m.text)!='' AND m.row_id>? AND (
   m.needs_answer=1 OR COALESCE((
     SELECT u.sender_kind FROM messages u

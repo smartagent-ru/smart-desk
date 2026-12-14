@@ -891,6 +891,8 @@ textarea:focus-visible,
   background: var(--bg-surface);
   transition: background 0.14s ease, border-color 0.14s ease;
   position: relative;
+  -webkit-touch-callout: none;
+  user-select: none;
 }
 
 .chat-item:hover {
@@ -3114,6 +3116,64 @@ textarea:focus-visible,
   white-space: nowrap;
 }
 .unread-badge { background: var(--accent); color: var(--accent-on); }
+.unread-dot {
+  display: inline-block;
+  width: 9px;
+  height: 9px;
+  border-radius: var(--r-pill);
+  background: var(--accent);
+  flex: 0 0 auto;
+}
+.chat-context-menu {
+  position: fixed;
+  z-index: 95;
+  min-width: 224px;
+  max-width: calc(100vw - 16px);
+  padding: var(--sp-1);
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+  border-radius: var(--r-lg);
+  box-shadow: var(--shadow-md);
+  display: grid;
+  gap: 2px;
+}
+.chat-context-menu__item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  min-height: 44px;
+  padding: 8px 12px;
+  border-radius: var(--r-md);
+  color: var(--text-primary);
+  font-size: 14px;
+  font-weight: 500;
+  text-align: left;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+.chat-context-menu__item:hover {
+  background: var(--bg-subtle);
+}
+.chat-context-menu__item:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.chat-context-menu__icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  color: var(--accent);
+  flex: 0 0 auto;
+}
+.chat-context-menu__dot {
+  display: inline-block;
+  width: 10px;
+  height: 10px;
+  border-radius: var(--r-pill);
+  background: var(--accent);
+}
 .question-badge { background: var(--status-warn-bg); color: var(--status-warn); }
 .issue-badge { background: var(--status-err-bg); color: var(--status-err); }
 .question-toggle[aria-pressed="true"] { background: var(--accent-soft); color: var(--accent); }
