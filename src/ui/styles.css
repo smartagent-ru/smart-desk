@@ -2660,8 +2660,10 @@ textarea:focus-visible,
 
 .model-dialog__groups {
   min-height: 0;
+  overflow-x: hidden;
   overflow-y: auto;
   overscroll-behavior: contain;
+  grid-template-columns: minmax(0, 1fr);
   padding: var(--sp-3) var(--sp-4) max(var(--sp-4), env(safe-area-inset-bottom));
   background: var(--bg-sidebar);
   display: flex;
@@ -3087,7 +3089,7 @@ textarea:focus-visible,
 }
 .approval-card pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 12rem; overflow: auto; }
 .approval-actions { display: flex; flex-wrap: wrap; gap: var(--sp-2); }
-.driver-group { display: grid; min-width: 0; gap: var(--sp-3); }
+.driver-group { display: grid; grid-template-columns: minmax(0, 1fr); min-width: 0; gap: var(--sp-3); }
 .driver-group h3 { margin: 0; }
 .carry-context { display: flex; gap: var(--sp-2); min-height: 44px; align-items: center; font-size: 13px; }
 
@@ -3562,7 +3564,11 @@ textarea:focus-visible,
   --warn: var(--status-warn);
   --danger: var(--status-err);
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  width: 100%;
+  max-width: 100%;
   min-width: 0;
+  overflow: hidden;
   gap: 6px;
   padding: 8px 10px;
   border: 1px solid var(--border);
@@ -3574,20 +3580,23 @@ textarea:focus-visible,
   display: flex;
   align-items: center;
   gap: var(--sp-2);
+  min-width: 0;
 }
-.account-panel__header { justify-content: space-between; }
-.account-panel__identity { display: flex; align-items: baseline; gap: 6px; min-width: 0; }
+.account-panel__header { justify-content: space-between; overflow: hidden; }
+.account-panel__identity { display: flex; align-items: baseline; gap: 6px; flex: 1 1 auto; min-width: 0; overflow: hidden; }
 .account-panel__identity > *, .account-panel__plan {
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.account-panel__identity strong { font-size: 12.5px; font-weight: 600; }
-.account-panel__identity span { color: var(--text-muted); font-size: 11px; }
+.account-panel__identity strong { font-size: 12.5px; font-weight: 600; flex: 0 0 auto; }
+.account-panel__identity span { color: var(--text-muted); font-size: 11px; flex: 1 1 auto; }
 .account-panel__meta {
-  max-width: 62%;
+  flex: 0 1 auto;
+  max-width: 56%;
   min-width: 0;
+  overflow: hidden;
   gap: var(--sp-1);
 }
 .account-panel__badge {
