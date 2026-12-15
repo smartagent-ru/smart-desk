@@ -4,7 +4,7 @@ import { createInterface } from 'node:readline'
 import { promisify } from 'node:util'
 import { setTimeout as delay } from 'node:timers/promises'
 import { formatToolActivity } from '../core/activity.js'
-import { isAccountBannedMessage, isQuotaFailureMessage } from '../core/agy-failover.js'
+import { isAgyFailoverError } from '../core/agy-failover.js'
 import { agyProxyEnv } from '../core/agy-proxy.js'
 import { cliEnv, isImageAttachment, promptText } from './transport.js'
 import type { Profile } from '../core/config.js'
@@ -109,12 +109,14 @@ class AgySession implements DriverSession {
       this.current = undefined
       if (this.closed) return
       const turn = this.turn
-      const missing = Boolean(this.nativeId) && !turn?.accepted && !turn?.work && isMissingSessionMessage(turn?.stderr ?? tail)
-      this.emit({ type: 'exit', code, recoverable: !missing && (process.cancelled || code !== 0) })
+      const stderrText = turn?.stderr || tail
+      const missing = Boolean(this.nativeId) && !turn?.accepted && !turn?.work && isMissingSessionMessage(stderrText)
+      const failoverError = isAgyFailoverError(stderrText)
+      this.emit({ type: 'exit', code, recoverable: !missing && !failoverError && (process.cancelled || code !== 0) })
       if (!turn) return
       if (turn.stopped) this.finish('interrupted', turn.text, !turn.written)
-      else if (!turn.written && !isQuotaFailureMessage(turn.stderr) && !missing) this.recover(turn)
-      else this.finish('failed', turn.text, false)
+      else if (!turn.written && !failoverError && !missing) this.recover(turn)
+      else this.finish('failed', turn.text, !turn.accepted && !turn.work, stderrText)
     })
     return process
   }
@@ -293,8 +295,8 @@ class AgySession implements DriverSession {
     const detail = [diagnostic, turn.stderr, text].join(' ')
     const missingSession = outcome === 'failed' && Boolean(this.nativeId) && !turn.accepted && !turn.work &&
       isMissingSessionMessage(detail)
-    // Бан аккаунта (403 ToS) — тоже повод сменить аккаунт: ход на нём не пройдёт никогда.
-    const quotaExhausted = outcome === 'failed' && !missingSession && (isQuotaFailureMessage(detail) || isAccountBannedMessage(detail))
+    // Квота, запрос верификации или бан (403 ToS) — повод сменить аккаунт и повторить ход.
+    const quotaExhausted = outcome === 'failed' && !missingSession && isAgyFailoverError(detail)
     const failureKind = missingSession ? 'missing_session' as const : undefined
     this.emit({ type: 'turnEnd', outcome, text, safeToRetry: safeToRetry || missingSession, quotaExhausted, failureKind, toolSteps: turn.toolSteps })
     this.turn = undefined

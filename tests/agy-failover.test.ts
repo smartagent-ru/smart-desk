@@ -3,8 +3,8 @@ import { readFile, unlink, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { test, type TestContext } from 'node:test'
 import {
-  AgyFailover, agySnapshotAccount, evaluateAgyAccountQuota, isAccountBannedMessage, isQuotaFailureMessage,
-  isSnapshotAccountBlocked,
+  AgyFailover, agySnapshotAccount, evaluateAgyAccountQuota, isAccountBannedMessage, isAccountVerificationMessage,
+  isAgyFailoverError, isQuotaFailureMessage, isSnapshotAccountBlocked,
   selectAlternativeAgyProfile, selectInitialAgyProfile, shouldProactivelySwitchAccount
 } from '../src/core/agy-failover.js'
 import { loadConfig, type Profile } from '../src/core/config.js'
@@ -44,15 +44,34 @@ test('weekly and five-hour thresholds use raw percentages and strict comparisons
   assert.equal(agySnapshotAccount([{ ...snapshotAccounts[1], home: undefined, nick: 'Google / 635' }], profiles[1])?.provider, 'Google')
 })
 
-test('a Terms-of-Service ban is a switch trigger, not only a quota event', () => {
+test('a Terms-of-Service ban and verification errors are failover triggers, not only quota events', () => {
   // 13.12.2026: n061 и pp06 получили 403 «violation of Terms of Service». Ход на них не
   // пройдёт никогда, а признак quota не срабатывал — чаты бились в мёртвый аккаунт.
   const ban = 'AGY_ERROR: {"error_code":403,"short_error":"PERMISSION_DENIED (code 403): '
     + 'This service has been disabled in this account for violation of Terms of Service."}'
   assert.equal(isAccountBannedMessage(ban), true)
   assert.equal(isQuotaFailureMessage(ban), false, 'бан не должен притворяться исчерпанием квоты')
+  assert.equal(isAgyFailoverError(ban), true)
   assert.equal(isAccountBannedMessage('RESOURCE_EXHAUSTED: quota'), false)
   assert.equal(isAccountBannedMessage('обычный ответ модели'), false)
+  for (const error of [
+    'HTTP 403 Forbidden',
+    'PERMISSION_DENIED: access revoked',
+    'Account has been suspended',
+    'User does not have a valid license'
+  ]) {
+    assert.equal(isAccountBannedMessage(error), true, error)
+    assert.equal(isAgyFailoverError(error), true, error)
+  }
+  for (const error of [
+    'Verify your account to continue',
+    'Account verification is required',
+    'Eligibility check failed for this account',
+    'User is not eligible for Antigravity'
+  ]) {
+    assert.equal(isAccountVerificationMessage(error), true, error)
+    assert.equal(isAgyFailoverError(error), true, error)
+  }
   // Статус из реестра доходит до снимка: забаненный аккаунт не выбирается.
   const banned = { ...account('pp06', 1.9, 100), status: 'заблокирован (403 ToS 13.12, апелляция)' }
   assert.equal(isSnapshotAccountBlocked(banned, gemini), true)
@@ -84,36 +103,93 @@ test('Claude and Gemini use separate windows', () => {
   assert.equal(shouldProactivelySwitchAccount(combined, claude, limits), true)
 })
 
-test('alternatives prefer personal accounts and break close quotas by load and profile ID', () => {
+test('alternatives prefer live shared > 5%, skip low/disabled shared, fall back to personal and honor excludedProfileIds', () => {
+  // In base snapshotAccounts, m062 (1.6%) and pp06 (1.9%) are <= 5% shared threshold, so personal agy_185 (20.5%) wins.
   const best = selectAlternativeAgyProfile({ ...selection, currentProfileId: 'default' })
   assert.equal(best?.profileId, 'agy_185')
   assert.equal(best?.effectiveRemaining, 20.5)
   assert.equal(best?.personal, true)
-  const reserves = [account('635', 20.1, 92), account('185', 20.5, 92), account('m062', 95, 92), account('pp06', 98, 92)]
-  const options = { ...selection, currentProfileId: 'default', snapshotAccounts: reserves }
-  assert.equal(selectAlternativeAgyProfile({ ...options, chatLoadByProfile: new Map([['agy_185', 1]]) })?.profileId, 'agy_635')
-  assert.equal(selectAlternativeAgyProfile(options)?.profileId, 'agy_185')
-  assert.equal(selectAlternativeAgyProfile({ ...options, snapshotAccounts: reserves.slice(2) })?.personal, false)
+
+  // Live shared with weekly > 5% (12%) beats personal with 95%.
+  const sharedVsPersonal = [
+    account('635', 90, 95),
+    account('185', 95, 95),
+    account('m062', 12, 80),
+    account('pp06', 5, 90) // weekly <= 5% -> skipped
+  ]
+  const sharedChoice = selectAlternativeAgyProfile({ ...selection, currentProfileId: 'default', snapshotAccounts: sharedVsPersonal })
+  assert.equal(sharedChoice?.profileId, 'agy_m062')
+  assert.equal(sharedChoice?.personal, false)
+
+  // Shared marked via snapshot plan (покупной / продавец) is also recognized as shared.
+  const snapshotPlanAccounts = [
+    account('185', 95, 95),
+    { ...account('635', 10, 80), plan: 'Покупной Ultra' }
+  ]
+  assert.equal(selectAlternativeAgyProfile({
+    ...selection, currentProfileId: 'default', directPool: [], snapshotAccounts: snapshotPlanAccounts
+  })?.profileId, 'agy_635')
+
+  // Disabled/banned shared > 5% is skipped -> picks next live shared > 5%, or personal with max remaining.
+  const skippedShared = [
+    account('635', 20.1, 92),
+    account('185', 20.5, 92),
+    { ...account('m062', 60, 90), selectable: false },
+    { ...account('pp06', 80, 90), status: 'заблокирован' }
+  ]
+  const personalFallback = { ...selection, currentProfileId: 'default', snapshotAccounts: skippedShared }
+  assert.equal(selectAlternativeAgyProfile(personalFallback)?.profileId, 'agy_185')
+  assert.equal(selectAlternativeAgyProfile({ ...personalFallback, chatLoadByProfile: new Map([['agy_185', 1]]) })?.profileId, 'agy_635')
+
+  // Within shared tier, balance by lowest chatLoadByProfile, then higher effectiveRemaining.
+  const twoShared = [account('185', 95, 95), account('m062', 30, 90), account('pp06', 40, 90)]
+  assert.equal(selectAlternativeAgyProfile({ ...selection, currentProfileId: 'default', snapshotAccounts: twoShared })?.profileId, 'agy_pp06')
+  assert.equal(selectAlternativeAgyProfile({
+    ...selection, currentProfileId: 'default', snapshotAccounts: twoShared,
+    chatLoadByProfile: new Map([['agy_pp06', 2], ['agy_m062', 1]])
+  })?.profileId, 'agy_m062')
+
+  // excludedProfileIds skips previously failed profiles in reactive failover.
+  assert.equal(selectAlternativeAgyProfile({
+    ...selection, currentProfileId: 'agy_m062', snapshotAccounts: twoShared,
+    excludedProfileIds: new Set(['agy_m062', 'agy_pp06'])
+  })?.profileId, 'agy_185')
+  assert.equal(selectAlternativeAgyProfile({
+    ...selection, currentProfileId: 'agy_185', snapshotAccounts: twoShared,
+    excludedProfileIds: new Set(['agy_m062', 'agy_pp06', 'agy_185'])
+  }), null)
 })
 
-test('initial distribution uses load first within the preferred reserve and falls back without quota data', () => {
+test('initial distribution prefers live shared > 5%, balances load, and falls back to personal or default', () => {
   const options = { ...selection, fallbackProfileId: 'default',
     snapshotAccounts: [account('345', 50, 92), ...snapshotAccounts.slice(1)] }
   const load = new Map([['default', 36]])
+  // m062 and pp06 have <= 5% weekly, so personal tier is used.
   assert.equal(selectInitialAgyProfile({ ...options, chatLoadByProfile: load }), 'agy_185')
   load.set('agy_185', 1)
   assert.equal(selectInitialAgyProfile({ ...options, chatLoadByProfile: load }), 'agy_635')
   assert.equal(selectInitialAgyProfile({ ...options, snapshotAccounts: [] }), 'default')
-  assert.equal(selectInitialAgyProfile({ ...options, snapshotAccounts: [account('185', 7, 92), account('pp06', 90, 92)] }), 'agy_185')
+  // Live shared > 5% beats personal with 95%.
+  assert.equal(selectInitialAgyProfile({
+    ...options,
+    snapshotAccounts: [account('185', 95, 95), account('pp06', 12, 92)]
+  }), 'agy_pp06')
+  // Shared <= 5% is skipped -> personal is picked.
+  assert.equal(selectInitialAgyProfile({
+    ...options,
+    snapshotAccounts: [account('185', 7, 92), account('pp06', 5, 92)]
+  }), 'agy_185')
 })
 
 test('recognizes quota diagnostics and ignores unrelated failures', () => {
-  for (const error of ['quota exceeded', 'QUOTA_EXCEEDED', 'Rate-limit', 'rate_limit_exceeded', 'HTTP 429',
-    'RESOURCE_EXHAUSTED', 'credits exhausted', 'at capacity', 'Too many requests']) {
+  for (const error of ['no-quota', 'quota exceeded', 'QUOTA_EXCEEDED', 'Rate-limit', 'rate_limit_exceeded',
+    'weekly limit reached', 'HTTP 429', 'RESOURCE_EXHAUSTED', 'credits exhausted', 'at capacity', 'Too many requests']) {
     assert.equal(isQuotaFailureMessage(error), true, error)
+    assert.equal(isAgyFailoverError(error), true, error)
   }
   for (const error of ['Network disconnected', 'Invalid working directory', 'request 4290', 'ENOENT', 'Permission denied']) {
     assert.equal(isQuotaFailureMessage(error), false, error)
+    assert.equal(isAgyFailoverError(error), false, error)
   }
 })
 
@@ -125,9 +201,10 @@ test('environment and file switches disable reads even with a cached snapshot', 
   const pool = join(directory, 'direct.json')
   await Promise.all([writeFile(file, JSON.stringify({ accounts: snapshotAccounts })), writeFile(pool, JSON.stringify(directPool))])
   const env = { AGY_FAILOVER_OFF_FILE: off, AGY_DIRECT_ACCOUNTS_PATH: pool,
-    AGY_FAILOVER_DISABLED: '0', AGY_FAILOVER_MIN_WEEKLY_PCT: '2.5', AGY_FAILOVER_MIN_5H_PCT: 'bad' }
+    AGY_FAILOVER_DISABLED: '0', AGY_FAILOVER_MIN_WEEKLY_PCT: '2.5', AGY_FAILOVER_MIN_5H_PCT: 'bad',
+    AGY_FAILOVER_SHARED_MIN_WEEKLY_PCT: '7.5' }
   const failover = new AgyFailover({ quotaSources: [{ file, cwd: directory }] }, env)
-  assert.deepEqual(failover.limits, { minWeeklyPct: 2.5, min5hPct: 5 })
+  assert.deepEqual(failover.limits, { minWeeklyPct: 2.5, min5hPct: 5, sharedMinWeeklyPct: 7.5 })
   assert.deepEqual(await failover.snapshot(), { snapshotAccounts, directPool })
   await writeFile(off, '')
   assert.equal(failover.isEnabled(), false)
@@ -295,4 +372,191 @@ test('POST /api/chats spreads default requests using current loads and honors ex
   assert.deepEqual(responses.map(response => response.json().profileId).sort(), ['agy_185', 'agy_185', 'agy_185', 'default'])
   assert.equal((await create('agy_185')).json().profileId, 'agy_185')
   assert.equal((await create('agy_635')).statusCode, 404)
+})
+
+async function multiProfileFixture(t: TestContext, options: {
+  failProfiles: Record<string, { mode: 'startup-stderr' | 'result'; message: string }>
+}) {
+  const { directory, clean } = await scratch()
+  t.after(clean)
+  const snapshotFile = join(directory, 'snapshot.json')
+  const directPoolFile = join(directory, 'direct.json')
+  const log = join(directory, 'turns.ndjson')
+  const binary = join(directory, 'agy.mjs')
+  const configPath = join(directory, 'test.toml')
+
+  const accounts = [
+    account('m062', 35, 90),
+    account('pp06', 25, 90),
+    account('185', 85, 95)
+  ]
+  const pool = [
+    { home: '/fixture/m062', plan: 'SHARED plan' },
+    { name: 'pp06', priority: true },
+    { name: '185' }
+  ]
+  await writeFile(snapshotFile, JSON.stringify({ accounts }))
+  await writeFile(directPoolFile, JSON.stringify(pool))
+  await writeFile(binary, `#!${process.execPath}
+import { appendFileSync, writeSync } from 'node:fs'
+import { createInterface } from 'node:readline'
+const profile = process.env.TEST_PROFILE
+const failMap = ${JSON.stringify(options.failProfiles)}
+const failure = failMap[profile]
+if (failure?.mode === 'startup-stderr') {
+  appendFileSync(${JSON.stringify(log)}, JSON.stringify({ phase: 'startup-fail', profile }) + '\\n')
+  writeSync(2, failure.message + '\\n')
+  process.exit(1)
+}
+const emit = frame => console.log(JSON.stringify(frame))
+emit({ event: 'init', conversation_id: 'native-' + profile })
+for await (const line of createInterface({ input: process.stdin })) {
+  const text = JSON.parse(line).message.content
+  appendFileSync(${JSON.stringify(log)}, JSON.stringify({ phase: 'turn', profile, text }) + '\\n')
+  emit({ event: 'step_update', step_update: { step_type: 'user_input', state: 'DONE', step_index: 1 } })
+  if (failure?.mode === 'result' && !text.includes('warm-up')) {
+    emit({ event: 'result', result: { status: 'ERROR', error: failure.message } })
+  } else {
+    emit({ event: 'result', result: { status: 'SUCCESS', response: 'ok from ' + profile } })
+  }
+}
+`, { mode: 0o700 })
+
+  await writeFile(configPath, `
+[quotas]
+file = ${JSON.stringify(snapshotFile)}
+format = "accounts-snapshot"
+
+[profiles.agy_m062]
+driver = "agy"
+model = "${gemini}"
+env = { HOME = "/fixture/m062", TEST_PROFILE = "agy_m062" }
+
+[profiles.agy_pp06]
+driver = "agy"
+model = "${gemini}"
+env = { HOME = "/fixture/pp06", TEST_PROFILE = "agy_pp06" }
+
+[profiles.agy_185]
+driver = "agy"
+model = "${gemini}"
+env = { HOME = "/fixture/185", TEST_PROFILE = "agy_185" }
+
+[profiles.codex]
+driver = "codex"
+model = "gpt-5.4"
+env = { HOME = "/fixture/cx", TEST_PROFILE = "codex" }
+`)
+
+  const config = loadConfig({
+    COCKPIT_CONFIG: configPath,
+    COCKPIT_DATA_DIR: directory,
+    COCKPIT_AUTH_MODE: 'proxy',
+    COCKPIT_AGY_BIN: binary
+  })
+  const db = openDb(':memory:')
+  const hub = new Hub(db)
+  const driver = new AgyDriver(binary)
+  const failover = new AgyFailover(config, {
+    AGY_FAILOVER_DISABLED: '0',
+    AGY_FAILOVER_OFF_FILE: join(directory, 'off'),
+    AGY_DIRECT_ACCOUNTS_PATH: directPoolFile
+  })
+  const queue = new Queue(db, hub, new Attachments(db, directory),
+    { agy: driver, codex: driver, claude: driver, 'openai-compat': driver }, config, undefined, undefined, failover)
+  t.after(async () => { await queue.close(); hub.close(); db.close() })
+
+  const events = async () => (await readFile(log, 'utf8').catch(() => '')).trim().split('\n').filter(Boolean)
+    .map(line => JSON.parse(line) as { phase: string; profile: string; text?: string })
+  const finish = (ticket: string) =>
+    until(() => db.prepare('SELECT attempt,outcome,status FROM queue_items WHERE ticket=? AND finished_at IS NOT NULL').get(ticket))
+
+  return { db, queue, events, finish }
+}
+
+test('reactive failover switches across shared and personal on startup Verify/403 and carries context', async t => {
+  const { db, queue, events, finish } = await multiProfileFixture(t, {
+    failProfiles: {
+      agy_m062: { mode: 'startup-stderr', message: 'Verify your account: Eligibility check failed' },
+      agy_pp06: { mode: 'startup-stderr', message: 'PERMISSION_DENIED (code 403): violation of Terms of Service' }
+    }
+  })
+  const chat = createChat(db, { owner: 'alice', title: 'Shared Failover', profileId: 'agy_m062' })
+  // Seed prior conversation history so carry_text transfer is verified.
+  const seg0 = Number(db.prepare(`INSERT INTO session_segments(chat_id,profile_id,driver,selected_model,created_at,writable)
+    VALUES (?,?,?,?,?,1)`).run(chat.id, 'agy_m062', 'agy', gemini, Date.now() - 2000).lastInsertRowid)
+  db.prepare(`INSERT INTO messages(id,chat_id,segment_id,author,role,text,created_at,sender_kind,sender_label)
+    VALUES ('m-prev-u',?,?,'alice','user','remember secret key omega-77',?,'human','Alice')`).run(chat.id, seg0, Date.now() - 1500)
+  db.prepare(`INSERT INTO messages(id,chat_id,segment_id,role,text,created_at,sender_kind,sender_label)
+    VALUES ('m-prev-a',?,?,'assistant','Stored omega-77.',?,'agent','Агент')`).run(chat.id, seg0, Date.now() - 1000)
+
+  const receipt = queue.enqueue(chat.id, chat.owner, {
+    text: 'what is the secret key?',
+    clientMessageId: 'verify-403-carry',
+    attachments: [],
+    quote: null
+  })
+  const done = await finish(receipt.ticket)
+  assert.equal(done.outcome, 'completed')
+  assert.equal(done.attempt, 3)
+  assert.equal(chatById(db, chat.id)?.profile_id, 'agy_185')
+
+  const trace = await events()
+  assert.deepEqual(trace.map(e => [e.phase, e.profile]), [
+    ['startup-fail', 'agy_m062'],
+    ['startup-fail', 'agy_pp06'],
+    ['turn', 'agy_185']
+  ])
+  assert.match(trace[2].text ?? '', /omega-77/)
+  assert.match(trace[2].text ?? '', /what is the secret key\?/)
+
+  const segments = db.prepare('SELECT profile_id,writable,carry_text FROM session_segments WHERE chat_id=? ORDER BY id').all(chat.id)
+  assert.deepEqual(segments.map(s => [s.profile_id, s.writable]), [
+    ['agy_m062', 0],
+    ['agy_pp06', 0],
+    ['agy_185', 1]
+  ])
+  assert.match(String(segments[2].carry_text), /omega-77/)
+})
+
+test('reactive failover stops cleanly without infinite loop when all candidates fail', async t => {
+  const { db, queue, events, finish } = await multiProfileFixture(t, {
+    failProfiles: {
+      agy_m062: { mode: 'result', message: 'RESOURCE_EXHAUSTED: weekly limit reached' },
+      agy_pp06: { mode: 'startup-stderr', message: 'Account verification is required' },
+      agy_185: { mode: 'startup-stderr', message: 'HTTP 403 PERMISSION_DENIED' }
+    }
+  })
+  const chat = createChat(db, { owner: 'alice', title: 'All Fail', profileId: 'agy_m062' })
+  const receipt = queue.enqueue(chat.id, chat.owner, {
+    text: 'try all candidates',
+    clientMessageId: 'all-candidates-fail',
+    attachments: [],
+    quote: null
+  })
+  const done = await finish(receipt.ticket)
+  assert.equal(done.outcome, 'failed')
+  assert.equal(done.attempt, 3)
+  const trace = await events()
+  assert.deepEqual(trace.map(e => e.profile), ['agy_m062', 'agy_pp06', 'agy_185'])
+})
+
+test('non-agy profiles are not touched by automatic failover', async t => {
+  const { db, queue, events, finish } = await multiProfileFixture(t, {
+    failProfiles: {
+      codex: { mode: 'result', message: 'HTTP 429 quota exceeded' }
+    }
+  })
+  const chat = createChat(db, { owner: 'alice', title: 'Codex Chat', profileId: 'codex' })
+  const receipt = queue.enqueue(chat.id, chat.owner, {
+    text: 'run on codex',
+    clientMessageId: 'codex-no-failover',
+    attachments: [],
+    quote: null
+  })
+  const done = await finish(receipt.ticket)
+  assert.equal(done.outcome, 'failed')
+  assert.equal(done.attempt, 1)
+  assert.equal(chatById(db, chat.id)?.profile_id, 'codex')
+  assert.deepEqual((await events()).map(e => e.profile), ['codex'])
 })

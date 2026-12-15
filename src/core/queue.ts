@@ -10,8 +10,8 @@ import { allowed, type Config, type DriverName } from './config.js'
 import { userById } from '../storage/users.js'
 import { classifySender } from '../storage/senders.js'
 import { buildCarryText, refreshChatSummary, storeChatSummary } from '../storage/context.js'
-import { AgyFailover, agyChatLoad, agySnapshotAccount, evaluateAgyAccountQuota, isAccountBannedMessage,
-  isQuotaFailureMessage, selectAlternativeAgyProfile } from './agy-failover.js'
+import { AgyFailover, agyChatLoad, agySnapshotAccount, evaluateAgyAccountQuota, isAgyFailoverError,
+  selectAlternativeAgyProfile } from './agy-failover.js'
 import { Sleep } from './sleep.js'
 import { HttpError } from './errors.js'
 import type { Hub } from './hub.js'
@@ -37,6 +37,8 @@ type ChatWorker = { running?: Promise<void>; session?: DriverSession; active?: A
   sleep: Sleep; closing?: Promise<void>; opening?: Promise<DriverSession>; stream?: Promise<void>
   control?: Promise<unknown>; restarting?: Promise<void>; controls: number; segment?: Segment; background: boolean; dependent: Set<string>
   approvals: Map<string, Approval>; delegates: Map<string, string>; delta: string; flush?: NodeJS.Timeout }
+
+const maxAgyFailoverAttempts = 5
 
 export class Queue {
   private readonly workers = new Map<string, ChatWorker>()
@@ -654,17 +656,21 @@ export class Queue {
           end = retried.end
         }
       }
-      if (row.attempt === 1 && active.segment.driver === 'agy' && end.outcome === 'failed' && !active.toolStarted &&
+      const triedProfiles = new Set<string>()
+      let failoverAttempts = 0
+      while (failoverAttempts < maxAgyFailoverAttempts && active.segment.driver === 'agy' && end.outcome === 'failed' &&
+        !active.stopped && !this.stopping && !active.toolStarted &&
         (end.toolSteps === undefined || end.toolSteps === 0) && (end.safeToRetry || end.toolSteps === 0) &&
-        (end.quotaExhausted ?? (isQuotaFailureMessage(end.text) || isAccountBannedMessage(end.text)))) {
-        const retry = await this.switchChatProfileForFailover(chatId, worker, row.ticket, row.message_id)
-        if (retry && !active.stopped && !this.stopping) {
-          this.takeDelta(worker)
-          this.hub.append(chatId, 'progress', null)
-          const retried = await this.runItem(chatId, worker, retry, isCompact)
-          active = retried.active
-          end = retried.end
-        }
+        (end.quotaExhausted ?? isAgyFailoverError(end.text))) {
+        triedProfiles.add(active.segment.profile_id)
+        const retry = await this.switchChatProfileForFailover(chatId, worker, row.ticket, row.message_id, triedProfiles)
+        if (!retry || active.stopped || this.stopping) break
+        failoverAttempts++
+        this.takeDelta(worker)
+        this.hub.append(chatId, 'progress', null)
+        const retried = await this.runItem(chatId, worker, retry, isCompact)
+        active = retried.active
+        end = retried.end
       }
       const { segment } = active
       if (end.outcome === 'completed') this.consecutiveWatchdogStops.delete(chatId)
@@ -749,12 +755,13 @@ export class Queue {
           context: context ?? undefined, goal: segment.driver !== 'codex' && goal?.status === 'active' ? goal.text : undefined })
       }
     } catch (error) {
-      const missingSession = segment.driver === 'agy' && Boolean(segment.native_id) && error instanceof Error &&
-        isMissingSessionMessage(error.message)
-      const quotaExhausted = segment.driver === 'agy' && !missingSession && error instanceof Error &&
-        isQuotaFailureMessage(error.message)
+      const errorMessage = error instanceof Error ? error.message : String(error ?? '')
+      const missingSession = segment.driver === 'agy' && Boolean(segment.native_id) &&
+        isMissingSessionMessage(errorMessage)
+      const quotaExhausted = segment.driver === 'agy' && !missingSession &&
+        isAgyFailoverError(errorMessage)
       done({ outcome: 'failed', text: '', safeToRetry: !sent || missingSession, quotaExhausted,
-        failureKind: missingSession ? 'missing_session' : undefined })
+        failureKind: missingSession ? 'missing_session' : undefined, toolSteps: 0 })
       await this.closeSession(chatId, worker)
     }
     return { active, end: await completed }
@@ -796,7 +803,8 @@ export class Queue {
     return chat
   }
 
-  private async switchChatProfileForFailover(chatId: string, worker: ChatWorker, retryTicket?: string, excludeMessageId?: string) {
+  private async switchChatProfileForFailover(chatId: string, worker: ChatWorker, retryTicket?: string,
+    excludeMessageId?: string, excludedProfileIds?: ReadonlySet<string>) {
     const chat = this.canSwitchAgyProfile(chatId, worker)
     if (!chat) return
     const snapshot = await this.agyFailover.snapshot()
@@ -811,7 +819,7 @@ export class Queue {
     const username = userById(this.db, latest.owner)?.username ?? latest.owner
     const profiles = Object.values(this.config.profiles).filter(profile => !profile.users || profile.users.includes(username))
     const next = selectAlternativeAgyProfile({ ...snapshot, currentProfileId: currentProfile.id,
-      model: latest.selected_model, profiles, chatLoadByProfile: agyChatLoad(this.db), limits })
+      model: latest.selected_model, profiles, chatLoadByProfile: agyChatLoad(this.db), limits, excludedProfileIds })
     if (!next) return
     await this.closeSession(chatId, worker)
     const result = transaction(this.db, () => {

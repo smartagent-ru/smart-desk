@@ -4,7 +4,7 @@ import type { Db } from '../storage/db.js'
 import type { Config, Profile } from './config.js'
 import { matchProfileAccount, snapshotProviderAccounts, sourceData } from './quotas.js'
 
-export type AgyLimits = { minWeeklyPct: number; min5hPct: number }
+export type AgyLimits = { minWeeklyPct: number; min5hPct: number; sharedMinWeeklyPct?: number }
 type AgyAccount = Record<string, unknown> & {
   quota_cache?: Record<string, { remaining_pct?: unknown } | null> | null
 }
@@ -15,9 +15,11 @@ type Selection = {
   directPool?: unknown[]
   chatLoadByProfile: ReadonlyMap<string, number>
   limits: AgyLimits
+  excludedProfileIds?: ReadonlySet<string>
 }
 
 const finitePct = (value: unknown) => typeof value === 'number' && Number.isFinite(value) ? value : null
+const sharedPlanPattern = /shared|покупн|продавец/i
 
 export function evaluateAgyAccountQuota(entry: AgyAccount | undefined, model: string | null | undefined, limits: AgyLimits) {
   const family = /^claude/i.test(model ?? '') ? '3p' : 'gemini'
@@ -32,7 +34,7 @@ export function evaluateAgyAccountQuota(entry: AgyAccount | undefined, model: st
   return { weeklyPct, h5Pct, effectiveRemaining, blocked, shouldSwitch }
 }
 
-const defaultLimits = { minWeeklyPct: 1.5, min5hPct: 5 }
+const defaultLimits = { minWeeklyPct: 1.5, min5hPct: 5, sharedMinWeeklyPct: 5 }
 
 export function isSnapshotAccountBlocked(entry: AgyAccount | undefined, model?: string | null) {
   return evaluateAgyAccountQuota(entry, model, defaultLimits).blocked
@@ -46,12 +48,19 @@ export function agySnapshotAccount(accounts: unknown[], profile: Profile): AgyAc
   return matchProfileAccount(snapshotProviderAccounts(accounts, 'agy'), profile)
 }
 
+function isSharedAccount(account: AgyAccount | undefined, direct: Record<string, unknown> | undefined) {
+  return direct?.priority === true ||
+    (typeof direct?.plan === 'string' && sharedPlanPattern.test(direct.plan)) ||
+    (typeof account?.plan === 'string' && sharedPlanPattern.test(account.plan))
+}
+
 function healthyProfiles(options: Selection) {
   const snapshot = snapshotProviderAccounts(options.snapshotAccounts, 'agy')
   const directPool = options.directPool?.filter((entry): entry is Record<string, unknown> =>
     entry !== null && typeof entry === 'object' && !Array.isArray(entry)) ?? []
+  const sharedMinWeeklyPct = options.limits.sharedMinWeeklyPct ?? defaultLimits.sharedMinWeeklyPct
   return options.profiles.flatMap(profile => {
-    if (profile.driver !== 'agy') return []
+    if (profile.driver !== 'agy' || options.excludedProfileIds?.has(profile.id)) return []
     const account = matchProfileAccount(snapshot, profile)
     const { weeklyPct, h5Pct, effectiveRemaining, shouldSwitch } =
       evaluateAgyAccountQuota(account, options.model ?? profile.model, options.limits)
@@ -59,8 +68,9 @@ function healthyProfiles(options: Selection) {
     const login = typeof account?.login === 'string' ? account.login.trim().toLowerCase() : ''
     const direct = matchProfileAccount(directPool, profile) ??
       (login ? directPool.find(entry => typeof entry.login === 'string' && entry.login.trim().toLowerCase() === login) : undefined)
-    const personal = direct?.priority !== true && !(typeof direct?.plan === 'string' && /shared/i.test(direct.plan))
-    return [{ profileId: profile.id, weeklyPct, h5Pct, effectiveRemaining, personal }]
+    const shared = isSharedAccount(account, direct)
+    if (shared && (weeklyPct === null || weeklyPct <= sharedMinWeeklyPct)) return []
+    return [{ profileId: profile.id, weeklyPct, h5Pct, effectiveRemaining, personal: !shared }]
   })
 }
 
@@ -74,18 +84,25 @@ function compareLoad(options: Selection, a: { profileId: string }, b: { profileI
 }
 
 export function selectAlternativeAgyProfile(options: Selection & { currentProfileId: string }) {
-  const candidates = prefer(healthyProfiles(options).filter(entry => entry.profileId !== options.currentProfileId),
-    entry => entry.personal)
-  if (!candidates.length) return null
-  const bestRemaining = Math.max(...candidates.map(entry => entry.effectiveRemaining))
+  const pool = healthyProfiles(options).filter(entry => entry.profileId !== options.currentProfileId)
+  if (!pool.length) return null
+  const shared = pool.filter(entry => !entry.personal)
+  if (shared.length) {
+    const [best] = shared.sort((a, b) => compareLoad(options, a, b) ||
+      b.effectiveRemaining - a.effectiveRemaining || a.profileId.localeCompare(b.profileId))
+    return { ...best, reason: 'available shared quota' }
+  }
+  const bestRemaining = Math.max(...pool.map(entry => entry.effectiveRemaining))
   // Compare against the highest quota so ties are independent of input order.
-  const [best] = candidates.filter(entry => bestRemaining - entry.effectiveRemaining <= 0.5)
+  const [best] = pool.filter(entry => bestRemaining - entry.effectiveRemaining <= 0.5)
     .sort((a, b) => compareLoad(options, a, b) || a.profileId.localeCompare(b.profileId))
   return { ...best, reason: 'available quota' }
 }
 
 export function selectInitialAgyProfile(options: Selection & { fallbackProfileId: string }) {
-  const candidates = prefer(prefer(healthyProfiles(options), entry => entry.personal), entry => entry.effectiveRemaining >= 10)
+  const pool = healthyProfiles(options)
+  const shared = pool.filter(entry => !entry.personal)
+  const candidates = shared.length ? shared : prefer(pool, entry => entry.effectiveRemaining >= 10)
   const [best] = candidates.sort((a, b) => compareLoad(options, a, b) ||
     b.effectiveRemaining - a.effectiveRemaining || a.profileId.localeCompare(b.profileId))
   return best?.profileId ?? options.fallbackProfileId
@@ -98,8 +115,13 @@ export function agyChatLoad(db: Db) {
 }
 
 export function isQuotaFailureMessage(text: string) {
-  return /\b(?:quota|rate[ -]*limit(?:ed|ing|s)?|429|exhausted|capacity|too many requests)\b/i
+  return /\b(?:no[ -]*quota|quota|rate[ -]*limit(?:ed|ing|s)?|weekly[ -]*limit|429|exhausted|capacity|too many requests)\b/i
     .test(text.replaceAll('_', ' '))
+}
+
+export function isAccountVerificationMessage(text: string) {
+  return /(?:verify your account|account verification (?:is )?required|eligibility check failed|\bnot eligible\b)/i
+    .test(text)
 }
 
 /**
@@ -109,8 +131,12 @@ export function isQuotaFailureMessage(text: string) {
  * Смена аккаунта здесь — реакция на отказ входа, а не обход запрета.
  */
 export function isAccountBannedMessage(text: string) {
-  return /(?:violation of Terms of Service|PERMISSION_DENIED \(code 403\)|service has been disabled in this account)/i
+  return /(?:terms of service|\bpermission_denied\b|\b403\b|\bsuspended\b|\bdisabled\b|valid license)/i
     .test(text)
+}
+
+export function isAgyFailoverError(text: string) {
+  return isQuotaFailureMessage(text) || isAccountVerificationMessage(text) || isAccountBannedMessage(text)
 }
 
 type Snapshot = { snapshotAccounts: unknown[]; directPool?: unknown[] }
@@ -126,8 +152,11 @@ export class AgyFailover {
       const value = Number(raw?.trim() || NaN)
       return Number.isFinite(value) && value >= 0 ? value : fallback
     }
-    this.limits = { minWeeklyPct: limit(env.AGY_FAILOVER_MIN_WEEKLY_PCT, defaultLimits.minWeeklyPct),
-      min5hPct: limit(env.AGY_FAILOVER_MIN_5H_PCT, defaultLimits.min5hPct) }
+    this.limits = {
+      minWeeklyPct: limit(env.AGY_FAILOVER_MIN_WEEKLY_PCT, defaultLimits.minWeeklyPct),
+      min5hPct: limit(env.AGY_FAILOVER_MIN_5H_PCT, defaultLimits.min5hPct),
+      sharedMinWeeklyPct: limit(env.AGY_FAILOVER_SHARED_MIN_WEEKLY_PCT, defaultLimits.sharedMinWeeklyPct)
+    }
   }
 
   isEnabled() {
