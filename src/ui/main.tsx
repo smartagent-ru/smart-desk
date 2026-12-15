@@ -13,6 +13,7 @@ import { TtsPlayer, TtsSettings, useTts } from './tts'
 import { detectNotificationSound, playNotificationSound, unlockNotificationSound } from './notify-sound'
 import { applyIncomingMessageToChats, isNeedReplyChat, matchesRunningFilter, needReplyCountMap, selectLiveSectionChats, shouldAutoExpandLiveSection } from './live-section'
 import { selectSmartSortChats } from './smart-sort'
+import { loadModelMenuPrefs, modelSortOptions, prepareModelMenuProfiles, saveModelMenuPrefs, type ModelMenuPrefs } from './model-menu'
 import './styles.css'
 
 type Theme = 'auto' | 'light' | 'dark'
@@ -215,6 +216,15 @@ function Workspace({ account, signOut, refreshAccount }: {
   const [carryContext, setCarryContext] = useState(true)
   const [dialog, setDialog] = useState<'new' | 'model' | null>(null)
   const [modelDriver, setModelDriver] = useState('all')
+  const [modelMenuPrefs, setModelMenuPrefs] = useState<ModelMenuPrefs>(() => loadModelMenuPrefs())
+  const updateModelMenuPrefs = (patch: Partial<ModelMenuPrefs>) => {
+    setModelMenuPrefs(current => {
+      const next = { ...current, ...patch }
+      saveModelMenuPrefs(next)
+      return next
+    })
+    if (modelList.current) modelList.current.scrollTop = 0
+  }
   const [context, setContext] = useState(false)
   const [image, setImage] = useState<string | null>(null)
   const [theme, setTheme] = useState<Theme>(() =>
@@ -2145,6 +2155,26 @@ function Workspace({ account, signOut, refreshAccount }: {
               if (modelList.current) modelList.current.scrollTop = 0
             }}>{label}</button>)}
       </div> : undefined}>
+        {dialog === 'model' && <div class="model-dialog__controls" role="region" aria-label="Сортировка и фильтры аккаунтов">
+          <div class="model-dialog__sort segmented" role="group" aria-label="Сортировка аккаунтов">
+            {modelSortOptions.map(([mode, label]) => <button key={mode} type="button"
+              class={`segmented__btn${modelMenuPrefs.sort === mode ? ' is-active' : ''}`}
+              aria-pressed={modelMenuPrefs.sort === mode}
+              onClick={() => updateModelMenuPrefs({ sort: mode })}>{label}</button>)}
+          </div>
+          <div class="model-dialog__ownership" role="group" aria-label="Фильтр аккаунтов">
+            <label class="model-dialog__check">
+              <input type="checkbox" checked={modelMenuPrefs.showPersonal}
+                onChange={event => updateModelMenuPrefs({ showPersonal: event.currentTarget.checked })} />
+              <span>Личные</span>
+            </label>
+            <label class="model-dialog__check">
+              <input type="checkbox" checked={modelMenuPrefs.showPurchased}
+                onChange={event => updateModelMenuPrefs({ showPurchased: event.currentTarget.checked })} />
+              <span>Покупные</span>
+            </label>
+          </div>
+        </div>}
         <div class="model-dialog__groups" ref={modelList}>
           {dialog === 'new' ? <form class="stage1-form" onSubmit={event => {
             event.preventDefault()
@@ -2164,26 +2194,46 @@ function Workspace({ account, signOut, refreshAccount }: {
               {profiles.map(profile => <option key={profile.id} value={profile.id}>{profile.label}</option>)}
             </select>
             <button class="btn-primary" disabled={!title.trim()}>Создать</button>
-          </form> : <>
-            {modelDriver !== 'all' && !availableDrivers.some(([driver]) => driver === modelDriver) &&
-              <p class="quota-empty">Нет профилей у этого провайдера</p>}
-            {availableDrivers.filter(([driver]) => modelDriver === 'all' || driver === modelDriver).map(([driver, label]) => {
-              const accounts = profiles.filter(profile => profile.driver === driver)
-              return <section key={driver} class="driver-group">
+          </form> : (() => {
+            const groups = availableDrivers
+              .filter(([driver]) => modelDriver === 'all' || driver === modelDriver)
+              .map(([driver, label]) => ({
+                driver,
+                label,
+                accounts: prepareModelMenuProfiles(profiles.filter(profile => profile.driver === driver), modelMenuPrefs)
+              }))
+              .filter(group => group.accounts.length > 0)
+            return <>
+              {modelDriver !== 'all' && !availableDrivers.some(([driver]) => driver === modelDriver) &&
+                <p class="quota-empty">Нет профилей у этого провайдера</p>}
+              {(modelDriver === 'all' || availableDrivers.some(([driver]) => driver === modelDriver)) && groups.length === 0 &&
+                <p class="quota-empty">Нет подходящих аккаунтов по выбранным фильтрам</p>}
+              {groups.map(({ driver, label, accounts }) => <section key={driver} class="driver-group">
                 {modelDriver === 'all' && <h3 class="field-label">{label}</h3>}
-                {accounts.map(profile => <div key={profile.id} class="account-panel">
+                {accounts.map(profile => <div key={profile.id} class={`account-panel${profile.driver === 'agy' ? ' account-panel--agy' : ''}`}>
                   <div class="account-panel__header">
                     <div class="account-panel__identity">
                       <strong title={profile.label}>{profile.label}</strong>
                       {profile.account?.login && <span title={profile.account.login}>{profile.account.login}</span>}
                     </div>
                     <div class="account-panel__meta">
-                      {profile.account?.plan && <span class="account-panel__plan">{profile.account.plan}</span>}
+                      {profile.driver === 'agy' && profile.account?.ownership && (
+                        <span class={`account-panel__badge account-panel__badge--${profile.account.ownership}`}>
+                          {profile.account.ownership === 'purchased' ? 'Покупной' : 'Личный'}
+                        </span>
+                      )}
+                      {profile.account?.expiresLabel && (
+                        <span class="account-panel__badge account-panel__badge--expiry"
+                          title={profile.account.expiresAt ?? profile.account.expiresLabel}>
+                          {profile.account.expiresLabel}
+                        </span>
+                      )}
+                      {profile.account?.plan && <span class="account-panel__plan" title={profile.account.plan}>{profile.account.plan}</span>}
                       {profile.account?.status && <span class={`account-panel__status${/^(active|активен|ok)$/i.test(profile.account.status) ? ' is-active' : ''}`}
                         title={profile.account.status} aria-label={profile.account.status} role="img" />}
                     </div>
                   </div>
-                  <AccountQuotas account={profile.account} />
+                  <AccountQuotas account={profile.account} driver={profile.driver} />
                   <div class="account-panel__models">{profile.models.map(model => {
                     const chosen = profile.id === chat?.profileId && model.id === chat.model
                     return <button key={model.id ?? ''} class={`account-card${chosen ? ' is-selected' : ''}`}
@@ -2197,9 +2247,9 @@ function Workspace({ account, signOut, refreshAccount }: {
                     </button>
                   })}</div>
                 </div>)}
-              </section>
-            })}
-          </>}
+              </section>)}
+            </>
+          })()}
         </div>
         {dialog === 'model' && chat && <label class="model-dialog__autofailover">
           <input type="checkbox" checked={!chat.routerLocked} disabled={!canWrite || !chat.canManage}

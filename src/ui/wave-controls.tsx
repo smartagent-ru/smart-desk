@@ -3,6 +3,7 @@ import type { ComponentChildren } from 'preact'
 import type { Account, BulkResult, ChatSummary, Folder, QueueView, ScheduledMessage } from '../shared/protocol'
 import { api, type Profile } from './api'
 import { Icon } from './components'
+import { selectCardQuotas, windowRemainingPercent } from './model-menu'
 
 export function Modal({ title, close, children, header, full = false, sheet = false, className = '' }: {
   title: string; close: () => void; children: ComponentChildren; header?: ComponentChildren;
@@ -279,14 +280,16 @@ export function BulkModels({ chats, profiles, close, done, report }: {
   </Modal>
 }
 
-export function AccountQuotas({ account }: { account: Account | null }) {
-  if (!account?.quota?.length) return <p class="quota-empty">Нет данных о лимитах</p>
-  const updated = account.quotaAt ? new Date(account.quotaAt).toLocaleString('ru', {
+export function AccountQuotas({ account, driver = '' }: { account: Account | null; driver?: string }) {
+  const windows = selectCardQuotas(driver, account?.quota)
+  if (!windows.length) return <p class="quota-empty">Нет данных о лимитах</p>
+  const updated = account?.quotaAt ? new Date(account.quotaAt).toLocaleString('ru', {
     dateStyle: 'short', timeStyle: 'short'
   }) : undefined
-  return <div class="quota-grid" title={updated ? `Замер ${updated}` : undefined}>
-    {account.quota.map(({ label, windowMinutes, remainingPercent, usedPercent, resetsAt }) => {
-      const remaining = Math.max(0, Math.min(100, remainingPercent ?? Math.round(100 - usedPercent)))
+  return <div class={`quota-grid${driver === 'agy' ? ' quota-grid--agy' : ''}`} title={updated ? `Замер ${updated}` : undefined}>
+    {windows.map(window => {
+      const { label, windowMinutes, resetsAt } = window
+      const remaining = windowRemainingPercent(window)
       const name = label ?? (windowMinutes === 300 ? '5ч' : windowMinutes === 10_080 ? 'Неделя' : 'Квота')
       const shortName = name === 'Неделя' ? 'Нед' : name
       const reset = resetsAt && new Date(resetsAt)

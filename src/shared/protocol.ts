@@ -90,7 +90,11 @@ export type LiveStatus = { state: 'running' | 'idle' | 'stopped'; label: string;
   queuedItems?: { id: string; text: string; createdAt?: number }[]; queuePaused?: boolean }
 export type Approval = { requestId: string; action: string }
 export type QuotaWindow = { label?: string; usedPercent: number; remainingPercent?: number; windowMinutes?: number; resetsAt?: string }
-export type Account = { type: string; login?: string; plan?: string; status?: string; updatedAt: number; quotaAt?: number; quota?: QuotaWindow[] }
+export type AccountOwnership = 'personal' | 'purchased'
+export type Account = {
+  type: string; login?: string; plan?: string; status?: string; updatedAt: number; quotaAt?: number; quota?: QuotaWindow[]
+  ownership?: AccountOwnership; expiresAt?: string; expiresLabel?: string
+}
 export type ChatSummary = {
   liveStatus?: LiveStatus
   routerLocked: boolean

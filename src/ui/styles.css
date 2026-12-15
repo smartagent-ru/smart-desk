@@ -3585,7 +3585,32 @@ textarea:focus-visible,
 }
 .account-panel__identity strong { font-size: 12.5px; font-weight: 600; }
 .account-panel__identity span { color: var(--text-muted); font-size: 11px; }
-.account-panel__meta { max-width: 44%; }
+.account-panel__meta {
+  max-width: 62%;
+  min-width: 0;
+  gap: var(--sp-1);
+}
+.account-panel__badge {
+  flex: none;
+  padding: 1px 6px;
+  border-radius: var(--r-pill);
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1.4;
+  white-space: nowrap;
+}
+.account-panel__badge--personal {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.account-panel__badge--purchased {
+  background: var(--status-warn-bg);
+  color: var(--status-warn);
+}
+.account-panel__badge--expiry {
+  background: var(--bg-subtle);
+  color: var(--text-secondary);
+}
 .account-panel__plan {
   padding: 1px 5px;
   border-radius: var(--r-md);
@@ -3608,6 +3633,7 @@ textarea:focus-visible,
   gap: var(--sp-1);
 }
 .quota-grid { grid-template-columns: repeat(auto-fit, minmax(110px, 1fr)); }
+.quota-grid--agy { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .account-panel__models { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 .quota-window {
   min-width: 0;
@@ -3662,6 +3688,50 @@ textarea:focus-visible,
 }
 .model-dialog__filters button:hover,
 .model-dialog__filters .is-active { background: var(--accent-soft); }
+.model-dialog__controls {
+  display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px var(--sp-2);
+  padding: 5px 12px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-sidebar);
+}
+.model-dialog__sort {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px;
+  padding-block: 0;
+  min-width: 0;
+}
+.model-picker .model-dialog__controls .segmented__btn {
+  height: 24px;
+  min-height: 24px;
+  padding: 0 7px;
+  font-size: 11px;
+}
+.model-dialog__ownership {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  flex: none;
+}
+.model-dialog__check {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  cursor: pointer;
+  user-select: none;
+}
+.model-dialog__check input {
+  margin: 0;
+  accent-color: var(--accent);
+}
 .model-dialog__autofailover {
   display: flex;
   flex: none;
@@ -3709,7 +3779,16 @@ textarea:focus-visible,
 @media (max-width: 719px) {
   .wave-dialog.model-picker { max-width: 100%; }
   .model-picker .model-dialog__footer .segmented__btn { padding-inline: 5px; }
+  .model-dialog__controls { padding: 6px 10px; gap: 6px; }
+  .model-picker .model-dialog__controls .segmented__btn {
+    height: 28px;
+    min-height: 28px;
+    padding: 0 7px;
+    font-size: 11.5px;
+  }
+  .model-dialog__check { min-height: 28px; font-size: 12px; }
   .quota-grid { grid-template-columns: none; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); }
+  .quota-grid--agy { grid-template-columns: repeat(2, minmax(0, 1fr)); grid-auto-flow: row; }
   .quota-window__line { display: grid; grid-template-columns: minmax(0, 1fr); gap: 0; }
   .account-panel__models { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
