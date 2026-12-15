@@ -92,16 +92,9 @@ export function setManualUnread(db: Db, user: string, chatId: string, unread: bo
   }
 }
 
-const humanUnreadCondition = `m.chat_id=? AND m.bridge_staging<>${bridgeStage.hidden} AND m.role='assistant' AND trim(m.text)!='' AND m.row_id>? AND (
-  m.needs_answer=1 OR COALESCE((
-    SELECT u.sender_kind FROM messages u
-    WHERE u.chat_id=m.chat_id AND u.bridge_staging<>${bridgeStage.hidden} AND u.role='user' AND u.row_id<m.row_id
-    ORDER BY u.row_id DESC LIMIT 1
-  ), 'human')='human'
-)`
-
 export function firstMessageAfter(db: Db, chatId: string, seq: number) {
-  const unread = db.prepare(`SELECT m.id FROM messages m WHERE ${humanUnreadCondition} ORDER BY m.row_id LIMIT 1`).get(chatId, seq)
+  syncDirtyHumanUnread(db, chatId)
+  const unread = db.prepare('SELECT id FROM messages WHERE chat_id=? AND human_unread=1 AND row_id>? ORDER BY row_id LIMIT 1').get(chatId, seq)
   if (unread) return String(unread.id)
   const row = db.prepare(`SELECT id FROM messages WHERE chat_id=? AND bridge_staging<>${bridgeStage.hidden}
     AND row_id>? ORDER BY row_id LIMIT 1`).get(chatId, seq)
@@ -177,15 +170,98 @@ export function lastTurnIssue(db: Db, chatId: string): 'interrupted' | 'failed' 
   return null
 }
 
-export function messageCounts(db: Db, chatId: string, lastReadSeq: number) {
-  return db.prepare(`SELECT
-    (SELECT count(*) FROM messages m WHERE ${humanUnreadCondition}) AS unread_count,
-    (SELECT count(*) FROM messages WHERE chat_id=? AND bridge_staging<>${bridgeStage.hidden} AND needs_answer=1
-      AND row_id > COALESCE((
-        SELECT MAX(h.row_id) FROM messages h WHERE h.chat_id=?
-          AND h.role='user' AND COALESCE(h.sender_kind, 'human')='human'
-      ), 0)) AS question_count`)
-    .get(chatId, lastReadSeq, chatId, chatId) as { unread_count: number; question_count: number }
+type MessageCountsResult = { unread_count: number; question_count: number }
+type MessageCountsCache = {
+  versionStmt: ReturnType<Db['prepare']>
+  dirtyStmt: ReturnType<Db['prepare']>
+  syncStmt: ReturnType<Db['prepare']>
+  clearDirtyStmt: ReturnType<Db['prepare']>
+  countsStmt: ReturnType<Db['prepare']>
+  version: number
+  entries: Map<string, MessageCountsResult>
+}
+const MESSAGE_COUNTS_CACHE_LIMIT = 1000
+const messageCountsCache = new WeakMap<Db, MessageCountsCache>()
+
+function getMessageCountsCache(db: Db): MessageCountsCache {
+  let cache = messageCountsCache.get(db)
+  if (!cache) {
+    cache = {
+      versionStmt: db.prepare('SELECT version FROM message_counts_version WHERE id=1'),
+      dirtyStmt: db.prepare('SELECT min_row_id FROM message_counts_dirty WHERE chat_id=?'),
+      syncStmt: db.prepare(`
+        WITH init AS (
+          SELECT COALESCE((
+            SELECT CASE WHEN sender_kind IS NULL OR sender_kind='human' THEN 1 ELSE 0 END
+            FROM messages
+            WHERE chat_id=?1 AND bridge_staging<>${bridgeStage.hidden} AND role='user' AND row_id<?2
+            ORDER BY row_id DESC LIMIT 1
+          ), 1) AS initial_human
+        ),
+        scanned AS (
+          SELECT
+            row_id,
+            role,
+            MAX(CASE WHEN role='user' THEN row_id * 2 + (CASE WHEN sender_kind IS NULL OR sender_kind='human' THEN 1 ELSE 0 END) END)
+              OVER (ORDER BY row_id) AS last_user_tag
+          FROM messages
+          WHERE chat_id=?1 AND bridge_staging<>${bridgeStage.hidden} AND (role='user' OR trim(text)!='') AND row_id>=?2
+        ),
+        eligible AS MATERIALIZED (
+          SELECT s.row_id FROM scanned s, init
+          WHERE s.role='assistant' AND (
+            (COALESCE(s.last_user_tag, init.initial_human) & 1) = 1
+            OR s.row_id IN (
+              SELECT row_id FROM messages
+              WHERE chat_id=?1 AND needs_answer=1 AND bridge_staging<>${bridgeStage.hidden} AND row_id>=?2
+            )
+          )
+        )
+        UPDATE messages
+        SET human_unread = CASE WHEN row_id IN (SELECT row_id FROM eligible) THEN 1 ELSE 0 END
+        WHERE chat_id=?1 AND row_id>=?2
+          AND human_unread <> CASE WHEN row_id IN (SELECT row_id FROM eligible) THEN 1 ELSE 0 END
+      `),
+      clearDirtyStmt: db.prepare('DELETE FROM message_counts_dirty WHERE chat_id=?'),
+      countsStmt: db.prepare(`SELECT
+        (SELECT count(*) FROM messages WHERE chat_id=?1 AND human_unread=1 AND row_id>?2) AS unread_count,
+        (SELECT count(*) FROM messages WHERE chat_id=?1 AND bridge_staging<>${bridgeStage.hidden} AND needs_answer=1
+          AND row_id > COALESCE((
+            SELECT MAX(h.row_id) FROM messages h WHERE h.chat_id=?1
+              AND h.role='user' AND COALESCE(h.sender_kind, 'human')='human'
+          ), 0)) AS question_count`),
+      version: -1,
+      entries: new Map()
+    }
+    messageCountsCache.set(db, cache)
+  }
+  return cache
+}
+
+function syncDirtyHumanUnread(db: Db, chatId: string) {
+  const cache = getMessageCountsCache(db)
+  const dirty = cache.dirtyStmt.get(chatId) as { min_row_id: number } | undefined
+  if (!dirty) return
+  cache.syncStmt.run(chatId, Number(dirty.min_row_id))
+  cache.clearDirtyStmt.run(chatId)
+}
+
+export function messageCounts(db: Db, chatId: string, lastReadSeq: number): MessageCountsResult {
+  const cache = getMessageCountsCache(db)
+  const version = Number(cache.versionStmt.get()?.version ?? 0)
+  if (version !== cache.version) {
+    cache.entries.clear()
+    cache.version = version
+  }
+  const key = `${chatId}\0${lastReadSeq}`
+  const cached = cache.entries.get(key)
+  if (cached) return { unread_count: cached.unread_count, question_count: cached.question_count }
+  syncDirtyHumanUnread(db, chatId)
+  const row = cache.countsStmt.get(chatId, lastReadSeq) as { unread_count: number; question_count: number }
+  const result = { unread_count: Number(row.unread_count), question_count: Number(row.question_count) }
+  if (cache.entries.size >= MESSAGE_COUNTS_CACHE_LIMIT) cache.entries.clear()
+  cache.entries.set(key, result)
+  return { unread_count: result.unread_count, question_count: result.question_count }
 }
 
 export type ChatSortMetrics = {

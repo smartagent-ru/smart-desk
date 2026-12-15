@@ -207,6 +207,64 @@ const migrations: (string | ((db: DatabaseSync) => void))[] = [`
   if (!columns.some(column => column.name === 'manual_unread')) {
     db.exec('ALTER TABLE user_chats ADD COLUMN manual_unread INTEGER NOT NULL DEFAULT 0')
   }
+}, db => {
+  const columns = db.prepare('PRAGMA table_info(messages)').all()
+  if (!columns.some(column => column.name === 'human_unread')) {
+    db.exec('ALTER TABLE messages ADD COLUMN human_unread INTEGER NOT NULL DEFAULT 0')
+  }
+  db.exec(`
+    DROP TRIGGER IF EXISTS messages_human_unread_ai;
+    DROP TRIGGER IF EXISTS messages_human_unread_au;
+    DROP TRIGGER IF EXISTS messages_human_unread_ad;
+    CREATE TABLE IF NOT EXISTS message_counts_version (
+      id INTEGER PRIMARY KEY CHECK(id=1),
+      version INTEGER NOT NULL DEFAULT 0
+    );
+    INSERT OR IGNORE INTO message_counts_version(id, version) VALUES (1, 0);
+    CREATE TABLE IF NOT EXISTS message_counts_dirty (
+      chat_id TEXT PRIMARY KEY,
+      min_row_id INTEGER NOT NULL
+    );
+    UPDATE messages SET human_unread=0 WHERE human_unread<>0;
+    WITH scanned AS (
+      SELECT
+        row_id,
+        chat_id,
+        role,
+        MAX(CASE WHEN role='user' THEN row_id * 2 + (CASE WHEN sender_kind IS NULL OR sender_kind='human' THEN 1 ELSE 0 END) END)
+          OVER (PARTITION BY chat_id ORDER BY row_id) AS last_user_tag
+      FROM messages
+      WHERE bridge_staging<>1 AND (role='user' OR trim(text)!='')
+    )
+    UPDATE messages SET human_unread=1
+    WHERE row_id IN (
+      SELECT row_id FROM scanned
+      WHERE role='assistant' AND (
+        (COALESCE(last_user_tag, 1) & 1) = 1
+        OR row_id IN (SELECT row_id FROM messages WHERE needs_answer=1 AND bridge_staging<>1)
+      )
+    );
+    DELETE FROM message_counts_dirty;
+    CREATE INDEX IF NOT EXISTS messages_human_unread ON messages(chat_id, row_id) WHERE human_unread=1;
+    CREATE TRIGGER messages_human_unread_ai AFTER INSERT ON messages BEGIN
+      INSERT INTO message_counts_dirty(chat_id, min_row_id) VALUES (NEW.chat_id, NEW.row_id)
+        ON CONFLICT(chat_id) DO UPDATE SET min_row_id=MIN(min_row_id, excluded.min_row_id);
+      UPDATE message_counts_version SET version = version + 1 WHERE id = 1;
+    END;
+    CREATE TRIGGER messages_human_unread_au AFTER UPDATE ON messages
+    WHEN OLD.human_unread = NEW.human_unread BEGIN
+      INSERT INTO message_counts_dirty(chat_id, min_row_id) VALUES (NEW.chat_id, NEW.row_id)
+        ON CONFLICT(chat_id) DO UPDATE SET min_row_id=MIN(min_row_id, excluded.min_row_id);
+      INSERT INTO message_counts_dirty(chat_id, min_row_id) SELECT OLD.chat_id, OLD.row_id WHERE OLD.chat_id<>NEW.chat_id
+        ON CONFLICT(chat_id) DO UPDATE SET min_row_id=MIN(min_row_id, excluded.min_row_id);
+      UPDATE message_counts_version SET version = version + 1 WHERE id = 1;
+    END;
+    CREATE TRIGGER messages_human_unread_ad AFTER DELETE ON messages BEGIN
+      INSERT INTO message_counts_dirty(chat_id, min_row_id) VALUES (OLD.chat_id, OLD.row_id)
+        ON CONFLICT(chat_id) DO UPDATE SET min_row_id=MIN(min_row_id, excluded.min_row_id);
+      UPDATE message_counts_version SET version = version + 1 WHERE id = 1;
+    END;
+  `)
 }]
 
 export function transaction<T>(db: DatabaseSync, run: () => T): T {
