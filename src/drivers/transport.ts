@@ -1,15 +1,22 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import { EventEmitter, on } from 'node:events'
+import { existsSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
 import { extname } from 'node:path'
 import { createInterface } from 'node:readline'
 import type { Profile } from '../core/config.js'
 import type { DriverEvent, TurnInput } from './types.js'
 
+export const DEFAULT_GH_CONFIG_DIR = '/root/.config/gh'
+
 export function cliEnv(profile: Profile): NodeJS.ProcessEnv {
   const keys = ['PATH', 'HOME', 'USER', 'LANG', 'LC_ALL', 'TMPDIR', 'XDG_CONFIG_HOME',
-    'XDG_DATA_HOME', 'XDG_CACHE_HOME', 'XDG_STATE_HOME']
-  return { ...Object.fromEntries(keys.map(key => [key, process.env[key]])), ...profile.env }
+    'XDG_DATA_HOME', 'XDG_CACHE_HOME', 'XDG_STATE_HOME', 'GH_CONFIG_DIR']
+  const env: NodeJS.ProcessEnv = { ...Object.fromEntries(keys.map(key => [key, process.env[key]])), ...profile.env }
+  if (!profile.env.GH_CONFIG_DIR && !process.env.GH_CONFIG_DIR && existsSync(DEFAULT_GH_CONFIG_DIR)) {
+    env.GH_CONFIG_DIR = DEFAULT_GH_CONFIG_DIR
+  }
+  return env
 }
 
 export function isImageAttachment(file: TurnInput['attachments'][number]) {

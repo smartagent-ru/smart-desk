@@ -96,7 +96,13 @@ export class CodexDriver implements Driver {
       if (typeof data.thread?.id !== 'string' || (resume && data.thread.id !== resume.id)) throw new Error('Invalid Codex thread')
       const session = new CodexSession(current, spec, data.thread.id, release, this.supported.get(spec.profile.id) ?? codexCapabilities)
       session.ready(data)
-      if (session.supportsGoal) await session.goal({ type: 'get' }).catch(() => {})
+      if (session.supportsGoal) {
+        if (!resume && spec.goal) {
+          await session.goal({ type: 'set', goal: spec.goal }).catch(() => {})
+        } else {
+          await session.goal({ type: 'get' }).catch(() => {})
+        }
+      }
       return session
     } catch (error) {
       await release()

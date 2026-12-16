@@ -21,6 +21,7 @@ export interface SessionSpec {
   generation: number
   segmentId?: number
   freshProcess?: boolean
+  goal?: Goal | null
 }
 export interface NativeSession { id: string; profileId: string }
 export interface TurnInput {

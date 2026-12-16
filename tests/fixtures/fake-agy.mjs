@@ -15,12 +15,15 @@ if (args[args.indexOf('--output-format') + 1] !== 'stream-json' || args[args.ind
 if (process.env.FAKE_ENV_LOG) {
   appendFileSync(process.env.FAKE_ENV_LOG, JSON.stringify({
     HOME: process.env.HOME ?? null,
+    GH_CONFIG_DIR: process.env.GH_CONFIG_DIR ?? null,
     HTTPS_PROXY: process.env.HTTPS_PROXY ?? null,
     HTTP_PROXY: process.env.HTTP_PROXY ?? null,
     ALL_PROXY: process.env.ALL_PROXY ?? null,
     https_proxy: process.env.https_proxy ?? null,
     http_proxy: process.env.http_proxy ?? null,
-    all_proxy: process.env.all_proxy ?? null
+    all_proxy: process.env.all_proxy ?? null,
+    NO_PROXY: process.env.NO_PROXY ?? null,
+    no_proxy: process.env.no_proxy ?? null
   }) + '\n')
 }
 const resumed = args.includes('--conversation')

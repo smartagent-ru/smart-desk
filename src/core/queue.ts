@@ -291,8 +291,6 @@ export class Queue {
           const context = carry ? buildCarryText(this.db, id) : ''
           this.db.prepare('UPDATE session_segments SET writable=0 WHERE chat_id=? AND writable=1').run(id)
           this.db.prepare('DELETE FROM chat_usage WHERE chat_id=?').run(id)
-          this.db.prepare('DELETE FROM goals WHERE chat_id=?').run(id)
-          this.hub.append(id, 'goal', null)
           this.createSegment(id, profileId, profile.driver, model ?? profile.model ?? null, context || null)
         }
         this.db.prepare('UPDATE chats SET profile_id=?,effort=?,selected_model=?,router_locked=? WHERE id=?')
@@ -567,7 +565,7 @@ export class Queue {
     worker.sleep.transition('starting')
     const generation = ++worker.generation
     worker.opening = this.drivers[profile.driver].open({ chatId, cwd: chat.cwd ?? profile.cwd, profile, freshProcess: this.freshProcesses.has(chatId), model: chat.selected_model ?? profile.model,
-      effort: chat.effort ?? profile.effort, generation, segmentId: segment.id },
+      effort: chat.effort ?? profile.effort, generation, segmentId: segment.id, goal: segment.native_id ? undefined : this.goalSnapshot(chatId) },
     segment.native_id ? { id: segment.native_id, profileId: profile.id } : undefined).then(session => {
       this.freshProcesses.delete(chatId)
       worker.session = session

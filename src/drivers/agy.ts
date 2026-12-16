@@ -1,5 +1,6 @@
 import { execFile, spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import { EventEmitter, on } from 'node:events'
+import { existsSync } from 'node:fs'
 import { createInterface } from 'node:readline'
 import { promisify } from 'node:util'
 import { setTimeout as delay } from 'node:timers/promises'
@@ -11,6 +12,35 @@ import type { Profile } from '../core/config.js'
 import type { Capabilities, Driver, DriverEvent, DriverSession, NativeSession, SessionSpec as Spec, TurnInput } from './types.js'
 
 const exec = promisify(execFile)
+export const DEFAULT_AGY_ENV_SYNC_PATH = '/usr/local/lib/agy_env_sync.py'
+export const AGY_ENV_SYNC_TTL_MS = 10 * 60 * 1000
+const AGY_ENV_SYNC_TIMEOUT_MS = 3000
+const AGY_ACCOUNTS_PREFIX = '/var/lib/agy-accounts/'
+const agyEnvSyncCache = new Map<string, number>()
+
+export function resetAgyEnvSyncCache() {
+  agyEnvSyncCache.clear()
+}
+
+export async function triggerAgyEnvSync(home?: string, now = Date.now()): Promise<boolean> {
+  const normalized = (home ?? '').trim().replace(/\/+$/, '')
+  if (!normalized.startsWith(AGY_ACCOUNTS_PREFIX) || normalized.length <= AGY_ACCOUNTS_PREFIX.length) return false
+  const configured = process.env.AGY_ENV_SYNC_PATH
+  if (configured === 'off') return false
+  const scriptPath = configured || DEFAULT_AGY_ENV_SYNC_PATH
+  if (!existsSync(scriptPath)) return false
+  const lastRun = agyEnvSyncCache.get(normalized)
+  if (lastRun !== undefined && now - lastRun < AGY_ENV_SYNC_TTL_MS) return false
+  agyEnvSyncCache.set(normalized, now)
+  try {
+    await exec('python3', [scriptPath, '--quiet', normalized], { timeout: AGY_ENV_SYNC_TIMEOUT_MS })
+    return true
+  } catch (error) {
+    console.warn('[agy] agy_env_sync failed:', error instanceof Error ? error.message : String(error))
+    return false
+  }
+}
+
 function agyEnv(profile: Profile): NodeJS.ProcessEnv {
   const base = cliEnv(profile)
   return { ...base, ...agyProxyEnv({ home: base.HOME }) }
@@ -85,7 +115,9 @@ class AgySession implements DriverSession {
       args.push('--effort', this.spec.effort)
     }
     args.push(...this.spec.profile.args)
-    const child = spawn(this.binary, args, { cwd: this.spec.cwd, env: agyEnv(this.spec.profile), detached: globalThis.process.platform !== 'win32' })
+    const env = agyEnv(this.spec.profile)
+    void triggerAgyEnvSync(env.HOME)
+    const child = spawn(this.binary, args, { cwd: this.spec.cwd, env, detached: globalThis.process.platform !== 'win32' })
     let notifyClose!: () => void
     const process: Process = { child, closed: new Promise(resolve => { notifyClose = resolve }), cancelled: false }
     this.current = process
