@@ -1428,6 +1428,31 @@ textarea:focus-visible,
   background: var(--bg-subtle);
 }
 
+.cache-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-3);
+  padding: 6px var(--sp-3);
+  border-radius: var(--r-md);
+  background: var(--status-warn-bg);
+  color: var(--status-warn);
+  border: 1px solid var(--border);
+  font-size: 13px;
+  line-height: 1.35;
+}
+
+.cache-banner__text {
+  min-width: 0;
+}
+
+.cache-banner__btn {
+  min-height: 44px;
+  min-width: 44px;
+  padding: 8px 14px;
+  font-size: 13px;
+}
+
 /* ==========================================================================
    Лента сообщений
    ========================================================================== */
@@ -1909,6 +1934,19 @@ textarea:focus-visible,
   margin: 0;
   font-size: 13.5px;
   color: var(--text-secondary);
+}
+
+.empty-feed__icon--offline {
+  background: var(--status-warn-bg);
+  color: var(--status-warn);
+  font-size: 22px;
+}
+
+.empty-feed__retry {
+  min-height: 44px;
+  min-width: 120px;
+  padding: 10px 20px;
+  font-size: 14px;
 }
 
 .quick-prompts {

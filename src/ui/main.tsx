@@ -14,6 +14,7 @@ import { detectNotificationSound, playNotificationSound, unlockNotificationSound
 import { applyIncomingMessageToChats, isNeedReplyChat, matchesRunningFilter, needReplyCountMap, selectLiveSectionChats, shouldAutoExpandLiveSection } from './live-section'
 import { selectSmartSortChats } from './smart-sort'
 import { loadModelMenuPrefs, modelSortOptions, prepareModelMenuProfiles, saveModelMenuPrefs, type ModelMenuPrefs } from './model-menu'
+import { clearOfflineCache, loadChatList, loadChatPage, resolveFeedState, saveChatList, saveChatPage } from './offline-cache'
 import './styles.css'
 
 type Theme = 'auto' | 'light' | 'dark'
@@ -160,9 +161,22 @@ function Workspace({ account, signOut, refreshAccount }: {
   const olderScrollAnchor = useRef<OlderScrollAnchor & { chatId: string }>()
   const [loading, setLoading] = useState(true)
   const [offline, setOffline] = useState(false)
+  const [historyError, setHistoryError] = useState<string | null>(null)
+  const historyErrorRef = useRef<string | null>(null)
+  function updateHistoryError(next: string | null) {
+    historyErrorRef.current = next
+    setHistoryError(next)
+  }
+  const [historyFromCache, setHistoryFromCache] = useState(false)
+  const historyFromCacheRef = useRef(false)
+  function updateHistoryFromCache(next: boolean) {
+    historyFromCacheRef.current = next
+    setHistoryFromCache(next)
+  }
   const [search, setSearch] = useState('')
   const [filter, setFilter] = useState<Filter>('all')
   const [folders, setFolders] = useState<Folder[]>([])
+  const foldersRef = useRef<Folder[]>([])
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>(() => {
     try { return JSON.parse(localStorage.getItem(collapsedGroupsKey) ?? '{}') ?? {} }
     catch { return {} }
@@ -372,6 +386,14 @@ function Workspace({ account, signOut, refreshAccount }: {
   const delegateCount = chat?.liveStatus?.delegates ?? 0
   const currentSeenSeq = Math.max(chat?.seenSeq ?? 0, page.seenSeq ?? 0)
   const visibleMessages = page.messages.filter(entry => entry.receipt?.status !== 'queued' && entry.receipt?.status !== 'cancelled')
+  const feedState = resolveFeedState({
+    hasChat: Boolean(chat),
+    loading,
+    messageCount: visibleMessages.length,
+    hasDelta: Boolean(delta),
+    historyError,
+    historyFromCache
+  })
   const dividerIndex = sessionDivider?.chatId === id
     ? visibleMessages.findIndex(entry => entry.seq > sessionDivider.afterSeq) : -1
   const activeQueue = queue?.chatId === id ? queue.value : undefined
@@ -485,7 +507,12 @@ function Workspace({ account, signOut, refreshAccount }: {
     if (current.nextCursor) return
     const follow = !unreadLanding.current && nearEnd()
     const messages = merge(current.messages, [message])
-    usePage({ ...current, messages, total: current.total + messages.length - current.messages.length })
+    const next = { ...current, messages, total: current.total + messages.length - current.messages.length }
+    usePage(next)
+    if (selected.current) {
+      historyCache.current.set(selected.current, next)
+      void saveChatPage(user, selected.current, next)
+    }
     if (follow) scrollBottom()
   }
   const listRequest = useRef(0)
@@ -496,6 +523,7 @@ function Workspace({ account, signOut, refreshAccount }: {
     const prev = prevChatsRef.current
     prevChatsRef.current = all
     setChats(all)
+    void saveChatList(user, all, foldersRef.current)
     if (soundEnabledRef.current) {
       const kind = detectNotificationSound(prev, all, selected.current, document.visibilityState === 'visible')
       if (kind) playNotificationSound(kind)
@@ -508,7 +536,10 @@ function Workspace({ account, signOut, refreshAccount }: {
     return all
   }
   async function refreshFolders() {
-    setFolders(await api.folders())
+    const next = await api.folders()
+    foldersRef.current = next
+    setFolders(next)
+    if (prevChatsRef.current.length > 0) void saveChatList(user, prevChatsRef.current, next)
   }
   async function refreshQueue(chatId: string) {
     if (selected.current !== chatId) return
@@ -602,14 +633,49 @@ function Workspace({ account, signOut, refreshAccount }: {
     if (selected.current !== chatId || signal?.aborted) return
     if (preserve && (openingHistory.current || pageRef.current.nextCursor)) return
     const follow = !preserve || (!unreadLanding.current && nearEnd())
+    let nextPage: HistoryPage
     if (preserve && pageRef.current.messages.length) {
       const current = pageRef.current
       const overlaps = latest.messages.some(entry => current.messages.some(known => known.id === entry.id))
       if (overlaps) {
-        usePage({ ...latest, messages: merge(current.messages, latest.messages), cursor: current.cursor })
-      } else usePage(latest)
-    } else usePage(latest)
+        nextPage = { ...latest, messages: merge(current.messages, latest.messages), cursor: current.cursor }
+      } else nextPage = latest
+    } else nextPage = latest
+    usePage(nextPage)
+    updateHistoryError(null)
+    updateHistoryFromCache(false)
+    if (!nextPage.nextCursor) {
+      historyCache.current.set(chatId, nextPage)
+      void saveChatPage(user, chatId, nextPage)
+    }
     if (follow) scrollBottom(reached)
+  }
+
+  async function retryHistory(chatId = selected.current) {
+    if (!chatId) return
+    historyRequest.current?.abort()
+    const controller = new AbortController()
+    historyRequest.current = controller
+    setLoading(true)
+    try {
+      await loadLatest(chatId, controller.signal, false)
+      if (controller.signal.aborted || selected.current !== chatId) return
+      updateHistoryError(null)
+      updateHistoryFromCache(false)
+      openedForTts.current = true
+    } catch (error) {
+      if (error instanceof DOMException && error.name === 'AbortError') return
+      if (selected.current === chatId) {
+        updateHistoryError(error instanceof Error ? error.message : 'offline')
+        if (pageRef.current.messages.length > 0) updateHistoryFromCache(true)
+      }
+      report(error)
+    } finally {
+      if (selected.current === chatId && historyRequest.current === controller) {
+        openingHistory.current = false
+        setLoading(false)
+      }
+    }
   }
 
   async function markSeen(chatId: string) {
@@ -724,18 +790,36 @@ function Workspace({ account, signOut, refreshAccount }: {
     jumpAnchor.current = undefined
     navigationRequest.current++
     historyRequest.current?.abort()
+    updateHistoryError(null)
+    updateHistoryFromCache(false)
     if (!id) { usePage(emptyPage); return }
     const controller = new AbortController()
     let closed = false
+    let networkResolved = false
     historyRequest.current = controller
     const hasMessageLink = linkedChat() === id && location.hash.startsWith('#msg-')
     const afterSeq = chat?.seenSeq ?? 0
     const hadManualUnread = Boolean(chat?.manual_unread)
     const openUnread = !hasMessageLink && unreadCount > 0 && afterSeq > 0
-    const cached = openUnread ? undefined : historyCache.current.get(id)
+    const cached = historyCache.current.get(id)
     usePage(cached ?? emptyPage)
     setLoading(true)
-    if (cached) scrollBottom()
+    if (cached && cached.messages.length > 0) {
+      updateHistoryFromCache(true)
+      scrollBottom()
+    }
+    const idbLoad = cached
+      ? Promise.resolve(null)
+      : loadChatPage(user, id).then(stored => {
+          if (closed || networkResolved || selected.current !== id || !stored) return stored
+          if (stored.page.messages.length > 0) {
+            historyCache.current.set(id, stored.page)
+            usePage(stored.page)
+            updateHistoryFromCache(true)
+            scrollBottom()
+          }
+          return stored
+        })
     async function openHistory() {
       if (openUnread) {
         const landing: { scrollTop?: number } = {}
@@ -744,7 +828,12 @@ function Workspace({ account, signOut, refreshAccount }: {
         setSessionDivider({ chatId: id, afterSeq, count: unreadCount })
         const result = await api.messages(id, { afterSeq: String(afterSeq) }, controller.signal)
         if (controller.signal.aborted || selected.current !== id) return
+        networkResolved = true
         usePage(result)
+        updateHistoryError(null)
+        updateHistoryFromCache(false)
+        if (!result.nextCursor) historyCache.current.set(id, result)
+        void saveChatPage(user, id, result)
         adjustScroll(element => {
           if (controller.signal.aborted || unreadLanding.current !== landing) return
           const anchor = result.anchorId && document.getElementById(`msg-${result.anchorId}`)
@@ -769,14 +858,26 @@ function Workspace({ account, signOut, refreshAccount }: {
           void markSeen(id).catch(report)
         }
       })
+      networkResolved = true
       if (!controller.signal.aborted && hasMessageLink) {
         return jump(decodeURIComponent(location.hash.slice(5)))
       }
     }
     void openHistory().then(() => {
-      if (!closed && selected.current === id) openedForTts.current = true
-    }).catch(error => {
-      if (!closed && selected.current === id) releaseUnreadLanding()
+      if (!closed && selected.current === id) {
+        networkResolved = true
+        updateHistoryError(null)
+        updateHistoryFromCache(false)
+        openedForTts.current = true
+      }
+    }).catch(async error => {
+      if (error instanceof DOMException && error.name === 'AbortError') return
+      await idbLoad
+      if (!closed && selected.current === id) {
+        releaseUnreadLanding()
+        updateHistoryError(error instanceof Error ? error.message : 'offline')
+        if (pageRef.current.messages.length > 0) updateHistoryFromCache(true)
+      }
       report(error)
     }).finally(() => {
       if (!closed && selected.current === id) {
@@ -933,13 +1034,21 @@ function Workspace({ account, signOut, refreshAccount }: {
         since = frame.seq
         if (frame.type === 'snapshot') {
           setDelta('')
+          const needsRecovery = Boolean(historyErrorRef.current || historyFromCacheRef.current)
           void refreshList().then(() => {
-            if (selected.current) return Promise.all([
-              loadLatest(selected.current, undefined, true), refreshQueue(selected.current), refreshScheduled(selected.current),
+            if (!selected.current) return
+            return Promise.all([
+              needsRecovery ? retryHistory(selected.current) : loadLatest(selected.current, undefined, true),
+              refreshQueue(selected.current), refreshScheduled(selected.current),
               refreshDelegates(selected.current)
             ])
           }).catch(report)
-        } else if (!['connected', 'cursor'].includes(frame.type)) event(frame)
+        } else if (frame.type === 'connected') {
+          if (selected.current && (historyErrorRef.current || historyFromCacheRef.current)) {
+            void refreshList().catch(report)
+            void retryHistory(selected.current)
+          }
+        } else if (frame.type !== 'cursor') event(frame)
       }
       socket.onclose = event => {
         if (closed) return
@@ -954,13 +1063,38 @@ function Workspace({ account, signOut, refreshAccount }: {
       socket.onerror = () => socket.close()
     }
     connect()
+    const onOnline = () => {
+      void refreshFolders().catch(report)
+      void refreshList().catch(report)
+      if (selected.current && (historyErrorRef.current || historyFromCacheRef.current)) {
+        void retryHistory(selected.current)
+      }
+    }
+    window.addEventListener('online', onOnline)
     void refreshFolders().catch(report)
-    void refreshList().catch(report).finally(() => { if (!selected.current) setLoading(false) })
+    void refreshList().catch(async error => {
+      report(error)
+      if (!mounted.current || prevChatsRef.current.length > 0) return
+      const cached = await loadChatList(user)
+      if (!mounted.current || prevChatsRef.current.length > 0 || !cached) return
+      prevChatsRef.current = cached.chats
+      setChats(cached.chats)
+      if (cached.folders.length && !foldersRef.current.length) {
+        foldersRef.current = cached.folders
+        setFolders(cached.folders)
+      }
+      if (!cached.chats.some(entry => entry.id === selected.current)) {
+        const match = cached.chats.find(entry => entry.id === initialChat.current)
+        select(match?.id ?? cached.chats.find(entry => !entry.archived)?.id ?? cached.chats[0]?.id ?? '', false)
+      }
+      initialChat.current = null
+    }).finally(() => { if (!selected.current) setLoading(false) })
     void api.profiles().then(items => { setProfiles(items); setNewProfile(items[0]?.id ?? '') }).catch(report)
     return () => {
       closed = true
       mounted.current = false
       book.dispose()
+      window.removeEventListener('online', onOnline)
       window.clearTimeout(reconnect)
       window.clearTimeout(listTimer.current)
       window.clearTimeout(noticeTimer.current)
@@ -1869,6 +2003,13 @@ function Workspace({ account, signOut, refreshAccount }: {
           if (start && innerWidth < 720 && start.x < 36 && end.clientX - start.x > 62 && Math.abs(end.clientY - start.y) < 70) setDrawer(true)
         }}>
           <div class="feed__inner">
+            {feedState === 'cached-offline' && <div class="cache-banner" role="status">
+              <span class="cache-banner__text">◷ Нет связи · показано из кэша</span>
+              <button type="button" class="banner__btn cache-banner__btn" onClick={() => {
+                void refreshList().catch(report)
+                void retryHistory()
+              }}>Обновить</button>
+            </div>}
             {chat && processLabels[chat.processState] && <div class="process-note" role="status">{processLabels[chat.processState]}</div>}
             {chat?.approvals.map(approval => <div key={approval.requestId} class="approval-card" role="group" aria-label="Запрос разрешения">
               <strong>⚠ Требуется разрешение</strong>
@@ -1908,12 +2049,22 @@ function Workspace({ account, signOut, refreshAccount }: {
               }}>
               {paging === 'newer' ? 'Загрузка…' : 'Загрузить следующие'}
             </button>}
-            {!delta && !visibleMessages.length && <div class="empty-feed">
-              <span class="empty-feed__icon"><Icon name="bubble" size={25} /></span>
-              <h2 class="empty-feed__title">{loading ? 'Загрузка…' : chat ? 'Пустая лента чата' : (canWrite ? 'Выберите или создайте чат' : 'Выберите чат')}</h2>
-              {canWrite && !loading && chat && <p class="empty-feed__desc">{chat.images ? 'Напишите задачу или прикрепите изображение.' : 'Напишите задачу.'}</p>}
-              {canWrite && !loading && !chat && <button class="btn-primary" onClick={() => setDialog('new')}>Новый чат</button>}
-            </div>}
+            {!delta && !visibleMessages.length && (feedState === 'empty-offline'
+              ? <div class="empty-feed empty-feed--offline" role="status">
+                  <span class="empty-feed__icon empty-feed__icon--offline" aria-hidden="true">⚠</span>
+                  <h2 class="empty-feed__title">Нет связи с сервером</h2>
+                  <p class="empty-feed__desc">Не удалось загрузить историю чата. Проверьте подключение и попробуйте снова.</p>
+                  <button type="button" class="btn-primary empty-feed__retry" onClick={() => {
+                    void refreshList().catch(report)
+                    void retryHistory()
+                  }}>Повторить</button>
+                </div>
+              : <div class="empty-feed">
+                  <span class="empty-feed__icon"><Icon name="bubble" size={25} /></span>
+                  <h2 class="empty-feed__title">{loading ? 'Загрузка…' : chat ? 'Пустая лента чата' : (canWrite ? 'Выберите или создайте чат' : 'Выберите чат')}</h2>
+                  {canWrite && !loading && chat && <p class="empty-feed__desc">{chat.images ? 'Напишите задачу или прикрепите изображение.' : 'Напишите задачу.'}</p>}
+                  {canWrite && !loading && !chat && <button class="btn-primary" onClick={() => setDialog('new')}>Новый чат</button>}
+                </div>)}
           </div>
         </section>
         {selectionQuote?.chatId === id && createPortal(<button ref={quoteButton} class="selection-quote" type="button"
@@ -2337,6 +2488,7 @@ function App() {
 
   function signedOut(allowProxy: boolean) {
     authRequest.current++
+    void clearOfflineCache()
     sessionStorage.setItem(loginScreenKey, allowProxy ? 'proxy' : 'password')
     setProxyBack(allowProxy)
     setState(null)
@@ -2388,6 +2540,7 @@ function App() {
     void refreshAccount()
   } : undefined} />
   return <Workspace key={`${state.id}:${revision}`} account={state} refreshAccount={refreshAccount} signOut={async () => {
+    await clearOfflineCache(state.id)
     const { proxyAvailable } = await api.logout()
     signedOut(proxyAvailable)
     localStorage.setItem(accountChangeKey, `logout:${proxyAvailable ? 'proxy:' : ''}${crypto.randomUUID()}`)
