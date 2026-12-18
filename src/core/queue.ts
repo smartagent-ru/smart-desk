@@ -21,6 +21,7 @@ export type QueueWatchdogOptions = {
   silentCommandTimeoutMs?: number
   probe?: (target: ProbeTarget) => Promise<ProcessProbe>
   intervalMs?: number
+  autoRetryDelayMs?: number
 }
 
 export type Enqueue = {
@@ -39,6 +40,14 @@ type ChatWorker = { running?: Promise<void>; session?: DriverSession; active?: A
   approvals: Map<string, Approval>; delegates: Map<string, string>; delta: string; flush?: NodeJS.Timeout }
 
 const maxAgyFailoverAttempts = 5
+const defaultAutoRetryDelayMs = 3000
+
+function parseAutoRetryDelayMs(raw: string | undefined): number | undefined {
+  if (raw === undefined || raw.trim() === '') return undefined
+  const value = Number(raw)
+  if (!Number.isFinite(value) || value < 0) return undefined
+  return Math.floor(value)
+}
 
 export class Queue {
   private readonly workers = new Map<string, ChatWorker>()
@@ -48,6 +57,7 @@ export class Queue {
   private readonly freshProcesses = new Set<string>()
   private readonly accounts = new Map<string, Account | null>()
   private readonly silentCommandTimeoutMs: number
+  private readonly autoRetryDelayMs: number
   private readonly probe: (target: ProbeTarget) => Promise<ProcessProbe>
   private readonly consecutiveWatchdogStops = new Map<string, number>()
   private watchdogTimer?: NodeJS.Timeout
@@ -58,6 +68,7 @@ export class Queue {
       afterSend: (sourceId: string, accepted: boolean) => void },
     watchdog?: QueueWatchdogOptions, private readonly agyFailover = new AgyFailover(config)) {
     this.silentCommandTimeoutMs = watchdog?.silentCommandTimeoutMs ?? config.silentCommandTimeoutMs ?? 0
+    this.autoRetryDelayMs = watchdog?.autoRetryDelayMs ?? parseAutoRetryDelayMs(process.env.COCKPIT_AUTO_RETRY_DELAY_MS) ?? defaultAutoRetryDelayMs
     this.probe = watchdog?.probe ?? probeProcessAsync
     if (this.silentCommandTimeoutMs > 0) {
       const intervalMs = watchdog?.intervalMs ?? 60_000
@@ -643,10 +654,12 @@ export class Queue {
       const isCompact = inputMessage?.text.trim() === '/compact'
       await this.switchChatProfileForFailover(chatId, worker, undefined, row.message_id)
       let { active, end } = await this.runItem(chatId, worker, row, isCompact)
+      let missingSessionRetried = false
       if (end.outcome === 'failed' && end.failureKind === 'missing_session' && !active.stopped && !this.stopping &&
         !active.toolStarted && this.get(row.ticket).status !== 'delivered') {
         const retry = await this.rotateMissingSession(chatId, worker, active, row)
         if (retry && !active.stopped && !this.stopping) {
+          missingSessionRetried = true
           this.takeDelta(worker)
           this.hub.append(chatId, 'progress', null)
           const retried = await this.runItem(chatId, worker, retry, isCompact)
@@ -669,6 +682,40 @@ export class Queue {
         const retried = await this.runItem(chatId, worker, retry, isCompact)
         active = retried.active
         end = retried.end
+      }
+      const isAgyFailoverCase = active.segment.driver === 'agy' && Boolean(end.quotaExhausted ?? isAgyFailoverError(end.text))
+      const retrySafe = end.safeToRetry
+        && !active.toolStarted
+        && (end.toolSteps === undefined || end.toolSteps === 0)
+        && !end.text.trim()
+        && !worker.delta.trim()
+      if (end.outcome === 'failed' && !active.stopped && !this.stopping &&
+        retrySafe && !missingSessionRetried && failoverAttempts === 0 && !isAgyFailoverCase &&
+        chatById(this.db, chatId)?.deleted_at === null) {
+        this.takeDelta(worker)
+        active.progress.action = 'Повтор после сбоя…'
+        active.progress.activeToolCount = 0
+        this.hub.append(chatId, 'progress', active.progress)
+        this.hub.notify()
+        await this.closeSession(chatId, worker)
+        if (!active.stopped && !this.stopping && this.autoRetryDelayMs > 0) {
+          await this.waitForRetry(this.autoRetryDelayMs, active.wait.signal)
+        }
+        if (active.stopped || this.stopping || chatById(this.db, chatId)?.deleted_at !== null) {
+          end = { outcome: 'interrupted', text: '', safeToRetry: true }
+        } else {
+          const retry = transaction(this.db, () => {
+            this.db.prepare('UPDATE queue_items SET attempt=attempt+1 WHERE ticket=?').run(row.ticket)
+            const next = this.get(row.ticket)
+            this.publish(next)
+            return next
+          })
+          this.hub.notify()
+          console.info(`[auto-retry] chat=${chatId} ticket=${row.ticket} attempt=${retry.attempt}`)
+          const retried = await this.runItem(chatId, worker, retry, isCompact)
+          active = retried.active
+          end = retried.end
+        }
       }
       const { segment } = active
       if (end.outcome === 'completed') this.consecutiveWatchdogStops.delete(chatId)
@@ -763,6 +810,27 @@ export class Queue {
       await this.closeSession(chatId, worker)
     }
     return { active, end: await completed }
+  }
+
+  private waitForRetry(ms: number, signal: AbortSignal) {
+    if (ms <= 0 || signal.aborted || this.shutdown.signal.aborted) return Promise.resolve()
+    return new Promise<void>(resolve => {
+      const cleanup = () => {
+        signal.removeEventListener('abort', onAbort)
+        this.shutdown.signal.removeEventListener('abort', onAbort)
+      }
+      const onAbort = () => {
+        clearTimeout(timer)
+        cleanup()
+        resolve()
+      }
+      const timer = setTimeout(() => {
+        cleanup()
+        resolve()
+      }, ms)
+      signal.addEventListener('abort', onAbort, { once: true })
+      this.shutdown.signal.addEventListener('abort', onAbort, { once: true })
+    })
   }
 
   private takeDelta(worker: ChatWorker) {
