@@ -15,6 +15,7 @@ import { applyIncomingMessageToChats, isNeedReplyChat, matchesRunningFilter, nee
 import { selectSmartSortChats } from './smart-sort'
 import { loadModelMenuPrefs, modelSortOptions, prepareModelMenuProfiles, saveModelMenuPrefs, type ModelMenuPrefs } from './model-menu'
 import { clearOfflineCache, loadChatList, loadChatPage, resolveFeedState, saveChatList, saveChatPage } from './offline-cache'
+import { createDrawerHistoryController, shouldCloseDrawerOnSwipe, type DrawerHistoryController, type TouchPoint } from './mobile-drawer'
 import './styles.css'
 
 type Theme = 'auto' | 'light' | 'dark'
@@ -226,6 +227,14 @@ function Workspace({ account, signOut, refreshAccount }: {
   const [attachmentInfo, setAttachmentInfo] = useState<Record<string, AttachmentInfo>>({})
   const uploading = useRef(false)
   const [drawer, setDrawer] = useState(false)
+  const drawerRef = useRef(drawer)
+  drawerRef.current = drawer
+  const prevDrawerRef = useRef(false)
+  const drawerTouch = useRef<TouchPoint | null>(null)
+  const drawerHistory = useRef<DrawerHistoryController | null>(null)
+  if (!drawerHistory.current) {
+    drawerHistory.current = createDrawerHistoryController(window.history, () => window.location.href)
+  }
   const [panel, setPanel] = useState<Tab | null>(null)
   const [carryContext, setCarryContext] = useState(true)
   const [dialog, setDialog] = useState<'new' | 'model' | null>(null)
@@ -583,7 +592,7 @@ function Workspace({ account, signOut, refreshAccount }: {
     if (chatId) url.searchParams.set('chat', chatId)
     else url.searchParams.delete('chat')
     if (linkedChat() !== chatId) url.hash = ''
-    if (url.href !== location.href) history.replaceState(null, '', url)
+    if (url.href !== location.href) drawerHistory.current!.replaceUrl(url.href)
     if (rememberPrevious && selected.current !== chatId && selected.current) {
       if (!pageRef.current.nextCursor) historyCache.current.set(selected.current, pageRef.current)
       if (historyCache.current.size > 12) historyCache.current.delete(historyCache.current.keys().next().value!)
@@ -946,6 +955,25 @@ function Workspace({ account, signOut, refreshAccount }: {
     window.addEventListener('keydown', close)
     return () => window.removeEventListener('keydown', close)
   }, [drawer, panel, dialog, image, context])
+  useEffect(() => {
+    const prev = prevDrawerRef.current
+    prevDrawerRef.current = drawer
+    if (!prev && drawer) {
+      drawerHistory.current!.onDrawerOpen(window.innerWidth)
+    } else if (prev && !drawer) {
+      drawerHistory.current!.onDrawerClose()
+    }
+  }, [drawer])
+  useEffect(() => {
+    const onPopState = () => {
+      drawerHistory.current!.onPopState(drawerRef.current, () => {
+        setDrawer(false)
+        chatsTrigger.current?.focus()
+      })
+    }
+    window.addEventListener('popstate', onPopState)
+    return () => window.removeEventListener('popstate', onPopState)
+  }, [])
 
   function event(frame: LiveEvent) {
     const active = frame.chatId === selected.current
@@ -1254,6 +1282,22 @@ function Workspace({ account, signOut, refreshAccount }: {
     panelTrigger.current?.focus()
   }
   function closeDrawer() { setDrawer(false); chatsTrigger.current?.focus() }
+  function onDrawerTouchStart(event: TouchEvent) {
+    const first = event.touches[0]
+    drawerTouch.current = first ? { x: first.clientX, y: first.clientY } : null
+  }
+  function onDrawerTouchEnd(event: TouchEvent) {
+    const start = drawerTouch.current
+    drawerTouch.current = null
+    const end = event.changedTouches[0]
+    if (!start || !end) return
+    if (shouldCloseDrawerOnSwipe(start, { x: end.clientX, y: end.clientY }, innerWidth, drawer)) {
+      closeDrawer()
+    }
+  }
+  function onDrawerTouchCancel() {
+    drawerTouch.current = null
+  }
 
   async function upload(files: File[]) {
     const chatId = selected.current
@@ -1635,8 +1679,10 @@ function Workspace({ account, signOut, refreshAccount }: {
   return <>
     <div class="app-stage"><div class={`app-shell${sidebarCollapsed ? ' is-sidebar-collapsed' : ''}`}
       style={sidebarWidth ? { '--sidebar-resized-w': `${sidebarWidth}px` } : undefined}>
-      {drawer && <button class="backdrop mobile-only" aria-label="Закрыть список чатов" onClick={closeDrawer} />}
-      <aside class={`sidebar${drawer ? ' is-open' : ''}`} id="chat-sidebar" aria-label="Список чатов">
+      {drawer && <button class="backdrop mobile-only" aria-label="Закрыть список чатов" onClick={closeDrawer}
+        onTouchStart={onDrawerTouchStart} onTouchEnd={onDrawerTouchEnd} onTouchCancel={onDrawerTouchCancel} />}
+      <aside class={`sidebar${drawer ? ' is-open' : ''}`} id="chat-sidebar" aria-label="Список чатов"
+        onTouchStart={onDrawerTouchStart} onTouchEnd={onDrawerTouchEnd} onTouchCancel={onDrawerTouchCancel}>
         <div class="sidebar__header">
           <label class="search-field"><span class="search-field__icon"><Icon name="search" size={16} /></span>
             <input type="search" placeholder="Поиск по чатам…" aria-label="Поиск по чатам"
@@ -2070,6 +2116,11 @@ function Workspace({ account, signOut, refreshAccount }: {
         {selectionQuote?.chatId === id && createPortal(<button ref={quoteButton} class="selection-quote" type="button"
           onMouseDown={event => event.preventDefault()} onClick={insertSelectionQuote}>❝ Цитировать</button>, document.body)}
         {chat && <div class="feed-jumps" role="group" aria-label="Навигация и озвучка">
+          <button type="button" class="icon-btn mobile-only feed-chats-btn"
+            aria-label="Открыть список чатов" title="Список чатов"
+            aria-expanded={drawer} onClick={() => setDrawer(true)}>
+            <Icon name="back" />
+          </button>
           <button type="button"
             class={`icon-btn feed-speak-btn${tts.player || tts.listening ? ' is-active' : ''}${tts.listening && !tts.player ? ' is-waiting' : ''}`}
             aria-label={tts.player || tts.listening ? 'Остановить озвучку' : 'Озвучить с текущего места и ждать новых'}

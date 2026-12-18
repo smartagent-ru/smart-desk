@@ -3244,6 +3244,12 @@ textarea:focus-visible,
   box-shadow: var(--shadow-sm);
   color: var(--text-secondary);
 }
+.feed-jumps .feed-chats-btn {
+  width: 44px;
+  min-width: 44px;
+  height: 44px;
+  min-height: 44px;
+}
 .feed-jumps .icon-btn:hover {
   border-color: var(--accent);
   color: var(--accent);

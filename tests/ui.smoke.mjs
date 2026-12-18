@@ -422,7 +422,27 @@ bridge_send_command = ${JSON.stringify([process.execPath, bridgeScript, bridgeTr
           if (message.type() === 'error') consoleErrors.push(message.text() + ' ' + message.location().url.replace(address, ''))
         })
         const sidebar = page.getByRole('complementary', { name: 'Список чатов' })
-        if (width === 390) await page.getByRole('button', { name: 'Открыть список чатов' }).click()
+        const feedChatsBtn = page.locator('.feed-jumps .feed-chats-btn')
+        const feedSpeakBtn = page.locator('.feed-jumps .feed-speak-btn')
+        if (width === 390) {
+          await feedChatsBtn.waitFor({ state: 'visible' })
+          assert.equal(await feedChatsBtn.getAttribute('aria-label'), 'Открыть список чатов')
+          assert.equal(await feedChatsBtn.getAttribute('title'), 'Список чатов')
+          const [chatsBox, speakBox] = await Promise.all([feedChatsBtn.boundingBox(), feedSpeakBtn.boundingBox()])
+          assert.ok(chatsBox && chatsBox.width >= 44 && chatsBox.height >= 44,
+            `expected >=44x44 touch target for .feed-chats-btn, got ${JSON.stringify(chatsBox)}`)
+          assert.ok(speakBox && chatsBox.y + chatsBox.height <= speakBox.y + 1,
+            `expected .feed-chats-btn above .feed-speak-btn, got ${JSON.stringify({ chatsBox, speakBox })}`)
+          await feedChatsBtn.click()
+          await page.locator('.sidebar.is-open').waitFor()
+          assert.equal(await page.evaluate(() => Boolean(history.state?.cockpitDrawer)), true)
+          await page.evaluate(() => history.back())
+          await page.locator('.sidebar.is-open').waitFor({ state: 'detached' })
+          await feedChatsBtn.click()
+          await page.locator('.sidebar.is-open').waitFor()
+        } else {
+          assert.equal(await feedChatsBtn.isVisible(), false)
+        }
         const unfiledChats = sidebar.getByRole('region', { name: 'Без папки', exact: true })
         const releaseGroup = width === 1440
           ? sidebar.getByRole('region', { name: 'Синтетическая папка', exact: true })
@@ -501,7 +521,7 @@ bridge_send_command = ${JSON.stringify([process.execPath, bridgeScript, bridgeTr
             await viewer.getByRole('heading', { name: 'Проверка релиза' }).waitFor()
             await viewer.locator('.msg--user .msg__author').getByText('Оператор теста', { exact: true }).last().waitFor()
             assert.equal(await viewer.getByRole('button', { name: 'Отправить сообщение' }).count(), 0)
-            await viewer.getByRole('button', { name: 'Открыть список чатов' }).click()
+            await viewer.locator('.thumb-chats-btn').click()
             await viewer.getByRole('button', { name: 'Меню', exact: true }).click()
             assert.equal(await viewer.getByRole('button', { name: /Заметки/ }).count(), 0)
             assert.equal(await viewer.getByRole('button', { name: 'Пользователи' }).count(), 0)
@@ -711,7 +731,7 @@ bridge_send_command = ${JSON.stringify([process.execPath, bridgeScript, bridgeTr
           await menu.getByRole('combobox', { name: 'Папка чата' }).selectOption(mobileFolder.id)
           await menu.getByRole('combobox', { name: 'Папка чата' }).waitFor({ state: 'hidden' })
           await menu.getByRole('button', { name: 'Закрыть', exact: true }).tap()
-          await page.getByRole('button', { name: 'Открыть список чатов' }).click()
+          await page.locator('.thumb-chats-btn').click()
           const mobileGroup = page.getByRole('region', { name: 'Папка для телефона' })
           const movedCard = mobileGroup.locator('.chat-item').filter({ hasText: 'Проверка релиза' })
           await movedCard.waitFor()
@@ -935,7 +955,7 @@ bridge_send_command = ${JSON.stringify([process.execPath, bridgeScript, bridgeTr
           await feed.getByRole('link', { name: 'fixture.txt' }).waitFor()
           await feed.locator('article:not(.msg--streaming)').getByText('Документ прочитан: fixture').waitFor()
         }
-        if (width === 390) await page.getByRole('button', { name: 'Открыть список чатов' }).click()
+        if (width === 390) await page.locator('.thumb-chats-btn').click()
         const menuTrigger = page.getByRole('button', { name: 'Меню', exact: true })
         await menuTrigger.click()
         const menu = page.getByRole('dialog', { name: 'Меню' })
