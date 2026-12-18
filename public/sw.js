@@ -1,6 +1,10 @@
 const prefix = 'cockpit-lite-shell-'
-const cacheName = prefix + '1'
+const cacheName = prefix + '2'
 const publicFiles = new Set(['/manifest.webmanifest', '/icon-192.png', '/icon-512.png', '/apple-touch-icon.png'])
+
+self.addEventListener('install', () => {
+  void self.skipWaiting()
+})
 
 self.addEventListener('activate', event => {
   event.waitUntil((async () => {
@@ -19,10 +23,10 @@ self.addEventListener('fetch', event => {
 
   const navigation = request.mode === 'navigate' && url.pathname === '/'
   if (!navigation && !url.pathname.startsWith('/assets/') && !publicFiles.has(url.pathname)) return
-  event.respondWith(networkFirst(request, navigation))
+  event.respondWith(networkFirst(event, request, navigation))
 })
 
-async function networkFirst(request, navigation) {
+async function networkFirst(event, request, navigation) {
   // The root always serves the same shell, including for links with chat IDs.
   const key = navigation ? '/' : request
   let response
@@ -39,7 +43,7 @@ async function networkFirst(request, navigation) {
   if (response.status === 200 && !response.redirected &&
       !/\b(?:private|no-store)\b/i.test(response.headers.get('Cache-Control') ?? '')) {
     const saved = response.clone()
-    await caches.open(cacheName).then(cache => cache.put(key, saved)).catch(() => {})
+    event.waitUntil(caches.open(cacheName).then(cache => cache.put(key, saved)).catch(() => {}))
   }
   return response
 }
