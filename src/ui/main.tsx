@@ -15,7 +15,15 @@ import { applyIncomingMessageToChats, isNeedReplyChat, matchesRunningFilter, nee
 import { selectSmartSortChats } from './smart-sort'
 import { loadModelMenuPrefs, modelSortOptions, prepareModelMenuProfiles, saveModelMenuPrefs, type ModelMenuPrefs } from './model-menu'
 import { clearOfflineCache, loadChatList, loadChatPage, resolveFeedState, saveChatList, saveChatPage } from './offline-cache'
-import { createDrawerHistoryController, shouldCloseDrawerOnSwipe, type DrawerHistoryController, type TouchPoint } from './mobile-drawer'
+import {
+  createDrawerHistoryController,
+  getFeedSwipeOpenAction,
+  isInsideHorizontalScrollable,
+  shouldCloseDrawerOnSwipe,
+  shouldCollapseSidebarOnSwipe,
+  type DrawerHistoryController,
+  type TouchPoint,
+} from './mobile-drawer'
 import './styles.css'
 
 type Theme = 'auto' | 'light' | 'dark'
@@ -274,7 +282,7 @@ function Workspace({ account, signOut, refreshAccount }: {
   const panelTrigger = useRef<HTMLButtonElement>(null)
   const delegateRequest = useRef(0)
   const chatsTrigger = useRef<HTMLButtonElement>(null)
-  const touch = useRef<{ x: number; y: number }>()
+  const touch = useRef<{ x: number; y: number; inHorizontalScroll: boolean }>()
   const noticeTimer = useRef<number>()
   const historyRequest = useRef<AbortController>()
   const tts = useTts(user, report)
@@ -1281,6 +1289,10 @@ function Workspace({ account, signOut, refreshAccount }: {
     setPanel(null)
     panelTrigger.current?.focus()
   }
+  function setSidebarCollapsedState(next: boolean) {
+    setSidebarCollapsed(next)
+    localStorage.setItem(sidebarCollapsedKey, String(next))
+  }
   function closeDrawer() { setDrawer(false); chatsTrigger.current?.focus() }
   function onDrawerTouchStart(event: TouchEvent) {
     const first = event.touches[0]
@@ -1291,8 +1303,11 @@ function Workspace({ account, signOut, refreshAccount }: {
     drawerTouch.current = null
     const end = event.changedTouches[0]
     if (!start || !end) return
-    if (shouldCloseDrawerOnSwipe(start, { x: end.clientX, y: end.clientY }, innerWidth, drawer)) {
+    const endPoint = { x: end.clientX, y: end.clientY }
+    if (shouldCloseDrawerOnSwipe(start, endPoint, innerWidth, drawer)) {
       closeDrawer()
+    } else if (shouldCollapseSidebarOnSwipe(start, endPoint, innerWidth, sidebarCollapsed)) {
+      setSidebarCollapsedState(true)
     }
   }
   function onDrawerTouchCancel() {
@@ -1874,9 +1889,7 @@ function Workspace({ account, signOut, refreshAccount }: {
               onClick={() => setDrawer(true)}><Icon name="back" /></button>
             <button class="icon-btn desktop-only sidebar-toggle" aria-controls="chat-sidebar" aria-expanded={!sidebarCollapsed}
               aria-label={sidebarToggleLabel} title={sidebarToggleLabel} onClick={() => {
-                const next = !sidebarCollapsed
-                setSidebarCollapsed(next)
-                localStorage.setItem(sidebarCollapsedKey, String(next))
+                setSidebarCollapsedState(!sidebarCollapsed)
               }}><Icon name={sidebarCollapsed ? 'menu' : 'sidebar'} /></button>
             <h1 class="chat-header__title" title={chat && `${chat.title} · ${drivers[chat.driver]} · ${chat.profileLabel}`}>
               {chat?.title ?? 'Smart Desk'}
@@ -2040,13 +2053,37 @@ function Workspace({ account, signOut, refreshAccount }: {
           }} onKeyDown={event => {
             if (['End', 'PageDown', 'ArrowDown'].includes(event.key) && atHistoryEnd()) releaseUnreadLanding()
           }} onTouchStart={event => {
-          touch.current = { x: event.touches[0].clientX, y: event.touches[0].clientY }
+          const first = event.touches[0]
+          if (!first) {
+            touch.current = undefined
+            return
+          }
+          const rawTarget = event.target as Node | null
+          const element = rawTarget instanceof Element ? rawTarget : rawTarget?.parentElement ?? null
+          touch.current = {
+            x: first.clientX,
+            y: first.clientY,
+            inHorizontalScroll: isInsideHorizontalScrollable(element),
+          }
         }} onTouchEnd={event => {
           updateSelectionQuote()
           const start = touch.current
+          touch.current = undefined
           const end = event.changedTouches[0]
-          if (start && start.y - end.clientY > 24 && atHistoryEnd()) releaseUnreadLanding()
-          if (start && innerWidth < 720 && start.x < 36 && end.clientX - start.x > 62 && Math.abs(end.clientY - start.y) < 70) setDrawer(true)
+          if (!start || !end) return
+          if (start.y - end.clientY > 24 && atHistoryEnd()) releaseUnreadLanding()
+          const swipeAction = getFeedSwipeOpenAction(
+            start,
+            { x: end.clientX, y: end.clientY },
+            innerWidth,
+            drawer,
+            sidebarCollapsed,
+            start.inHorizontalScroll,
+          )
+          if (swipeAction === 'open-drawer') setDrawer(true)
+          else if (swipeAction === 'expand-sidebar') setSidebarCollapsedState(false)
+        }} onTouchCancel={() => {
+          touch.current = undefined
         }}>
           <div class="feed__inner">
             {feedState === 'cached-offline' && <div class="cache-banner" role="status">
@@ -2116,9 +2153,13 @@ function Workspace({ account, signOut, refreshAccount }: {
         {selectionQuote?.chatId === id && createPortal(<button ref={quoteButton} class="selection-quote" type="button"
           onMouseDown={event => event.preventDefault()} onClick={insertSelectionQuote}>❝ Цитировать</button>, document.body)}
         {chat && <div class="feed-jumps" role="group" aria-label="Навигация и озвучка">
-          <button type="button" class="icon-btn mobile-only feed-chats-btn"
+          <button type="button" class="icon-btn feed-chats-btn"
             aria-label="Открыть список чатов" title="Список чатов"
-            aria-expanded={drawer} onClick={() => setDrawer(true)}>
+            aria-expanded={innerWidth < 720 ? drawer : !sidebarCollapsed}
+            onClick={() => {
+              if (innerWidth < 720) setDrawer(true)
+              else setSidebarCollapsedState(false)
+            }}>
             <Icon name="back" />
           </button>
           <button type="button"

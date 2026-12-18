@@ -2919,7 +2919,16 @@ textarea:focus-visible,
   }
 
   .feed {
-    padding: var(--sp-3) var(--sp-3) var(--sp-4);
+    padding: var(--sp-3) 6px var(--sp-6);
+  }
+
+  .msg--assistant .msg__bubble,
+  .msg--script .msg__bubble,
+  .msg--chat .msg__bubble,
+  .msg--user .msg__bubble {
+    max-width: 100%;
+    padding: 10px 10px;
+    border-radius: var(--r-lg);
   }
 
   .live-progress {
@@ -2965,6 +2974,10 @@ textarea:focus-visible,
 /* Дублирование мобильного поведения для предпросмотра 390px на десктопе */
 .app-stage.is-preview-390 .mobile-only {
   display: inline-flex !important;
+}
+
+.app-stage.is-preview-390 .feed-jumps .feed-chats-btn {
+  display: inline-flex;
 }
 
 .app-stage.is-preview-390 .sheet-handle.mobile-only {
@@ -3239,16 +3252,35 @@ textarea:focus-visible,
   min-height: 34px;
   border: 1px solid var(--border);
   border-radius: var(--r-pill);
-  background: color-mix(in srgb, var(--bg-surface) 88%, transparent);
-  backdrop-filter: blur(6px);
+  background: color-mix(in srgb, var(--bg-surface) 78%, transparent);
+  backdrop-filter: blur(2px);
   box-shadow: var(--shadow-sm);
   color: var(--text-secondary);
+  opacity: 0.52;
+  transition: opacity 0.16s ease, border-color 0.16s ease, color 0.16s ease, background 0.16s ease;
 }
 .feed-jumps .feed-chats-btn {
+  display: none;
   width: 44px;
   min-width: 44px;
   height: 44px;
   min-height: 44px;
+}
+.app-shell.is-sidebar-collapsed .feed-jumps .feed-chats-btn {
+  display: inline-flex;
+}
+@media (max-width: 719px) {
+  .feed-jumps .feed-chats-btn {
+    display: inline-flex;
+  }
+}
+.feed-jumps .icon-btn:hover,
+.feed-jumps .icon-btn:focus-visible,
+.feed-jumps .icon-btn:active,
+.feed-jumps .icon-btn.is-speaking,
+.feed-jumps .feed-speak-btn.is-active,
+.feed-jumps .feed-speak-btn.is-waiting {
+  opacity: 0.95;
 }
 .feed-jumps .icon-btn:hover {
   border-color: var(--accent);

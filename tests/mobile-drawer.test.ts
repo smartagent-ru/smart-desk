@@ -2,8 +2,11 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import {
   createDrawerHistoryController,
+  getFeedSwipeOpenAction,
   isDrawerHistoryState,
+  isInsideHorizontalScrollable,
   shouldCloseDrawerOnSwipe,
+  shouldCollapseSidebarOnSwipe,
   type DrawerHistoryLike,
 } from '../src/ui/mobile-drawer.js'
 
@@ -83,6 +86,74 @@ test('shouldCloseDrawerOnSwipe ignores vertical scroll, short swipe, opposite sw
   assert.equal(shouldCloseDrawerOnSwipe({ x: 240, y: 300 }, { x: 140, y: 300 }, 800, true), false)
   // Drawer already closed
   assert.equal(shouldCloseDrawerOnSwipe({ x: 240, y: 300 }, { x: 140, y: 300 }, 390, false), false)
+})
+
+test('getFeedSwipeOpenAction opens drawer on narrow screen from anywhere in feed', () => {
+  // Middle-of-screen right-hand thumb swipe
+  assert.equal(getFeedSwipeOpenAction({ x: 190, y: 400 }, { x: 250, y: 408 }, 390, false, false), 'open-drawer')
+  // Exact dx = 48 threshold
+  assert.equal(getFeedSwipeOpenAction({ x: 120, y: 300 }, { x: 168, y: 300 }, 390, false, false), 'open-drawer')
+  // Too short (dx = 47)
+  assert.equal(getFeedSwipeOpenAction({ x: 120, y: 300 }, { x: 167, y: 300 }, 390, false, false), null)
+  // Diagonal too vertical (54 <= 40 * 1.35 = 54)
+  assert.equal(getFeedSwipeOpenAction({ x: 120, y: 300 }, { x: 174, y: 340 }, 390, false, false), null)
+  // Just past horizontal ratio (55 > 40 * 1.35 = 54)
+  assert.equal(getFeedSwipeOpenAction({ x: 120, y: 300 }, { x: 175, y: 340 }, 390, false, false), 'open-drawer')
+  // Vertical scroll
+  assert.equal(getFeedSwipeOpenAction({ x: 180, y: 500 }, { x: 210, y: 250 }, 390, false, false), null)
+  // Right-to-left swipe
+  assert.equal(getFeedSwipeOpenAction({ x: 240, y: 300 }, { x: 140, y: 300 }, 390, false, false), null)
+  // Drawer already open
+  assert.equal(getFeedSwipeOpenAction({ x: 120, y: 300 }, { x: 220, y: 300 }, 390, true, false), null)
+  // Started inside horizontally scrollable pre/code/table
+  assert.equal(getFeedSwipeOpenAction({ x: 120, y: 300 }, { x: 220, y: 300 }, 390, false, false, true), null)
+})
+
+test('getFeedSwipeOpenAction expands collapsed sidebar on wide screen and ignores expanded sidebar', () => {
+  assert.equal(getFeedSwipeOpenAction({ x: 260, y: 400 }, { x: 330, y: 405 }, 800, false, true), 'expand-sidebar')
+  assert.equal(getFeedSwipeOpenAction({ x: 300, y: 400 }, { x: 380, y: 400 }, 1440, false, true), 'expand-sidebar')
+  // Sidebar already visible on wide screen
+  assert.equal(getFeedSwipeOpenAction({ x: 260, y: 400 }, { x: 330, y: 405 }, 800, false, false), null)
+  assert.equal(getFeedSwipeOpenAction({ x: 300, y: 400 }, { x: 380, y: 400 }, 1440, false, false), null)
+  // Started inside horizontal scroll
+  assert.equal(getFeedSwipeOpenAction({ x: 260, y: 400 }, { x: 330, y: 405 }, 800, false, true, true), null)
+  // Vertical scroll on wide screen with collapsed sidebar
+  assert.equal(getFeedSwipeOpenAction({ x: 260, y: 500 }, { x: 320, y: 300 }, 800, false, true), null)
+})
+
+test('shouldCollapseSidebarOnSwipe collapses expanded sidebar on wide screen right-to-left swipe', () => {
+  assert.equal(shouldCollapseSidebarOnSwipe({ x: 220, y: 300 }, { x: 160, y: 305 }, 800, false), true)
+  assert.equal(shouldCollapseSidebarOnSwipe({ x: 220, y: 300 }, { x: 172, y: 300 }, 720, false), true)
+  assert.equal(shouldCollapseSidebarOnSwipe({ x: 220, y: 300 }, { x: 140, y: 300 }, 1440, false), true)
+  // Already collapsed
+  assert.equal(shouldCollapseSidebarOnSwipe({ x: 220, y: 300 }, { x: 140, y: 300 }, 800, true), false)
+  // Narrow screen (handled by shouldCloseDrawerOnSwipe)
+  assert.equal(shouldCollapseSidebarOnSwipe({ x: 220, y: 300 }, { x: 140, y: 300 }, 390, false), false)
+  // Vertical scroll inside sidebar
+  assert.equal(shouldCollapseSidebarOnSwipe({ x: 180, y: 400 }, { x: 160, y: 200 }, 800, false), false)
+  // Short swipe / opposite swipe
+  assert.equal(shouldCollapseSidebarOnSwipe({ x: 220, y: 300 }, { x: 173, y: 300 }, 800, false), false)
+  assert.equal(shouldCollapseSidebarOnSwipe({ x: 120, y: 300 }, { x: 220, y: 300 }, 800, false), false)
+})
+
+test('isInsideHorizontalScrollable detects scrollable pre/code/table ancestors only', () => {
+  const scrollablePre = { tagName: 'PRE', scrollWidth: 640, clientWidth: 320, parentElement: null }
+  const innerCode = { tagName: 'CODE', scrollWidth: 320, clientWidth: 320, parentElement: scrollablePre }
+  const innerSpan = { tagName: 'SPAN', scrollWidth: 100, clientWidth: 100, parentElement: innerCode }
+  assert.equal(isInsideHorizontalScrollable(innerSpan), true)
+  assert.equal(isInsideHorizontalScrollable(scrollablePre), true)
+
+  const scrollableTable = { tagName: 'TABLE', scrollWidth: 500, clientWidth: 300, parentElement: null }
+  const cell = { tagName: 'TD', scrollWidth: 100, clientWidth: 100, parentElement: scrollableTable }
+  assert.equal(isInsideHorizontalScrollable(cell), true)
+
+  const fittingPre = { tagName: 'PRE', scrollWidth: 300, clientWidth: 300, parentElement: null }
+  const fittingCode = { tagName: 'CODE', scrollWidth: 280, clientWidth: 280, parentElement: fittingPre }
+  assert.equal(isInsideHorizontalScrollable(fittingCode), false)
+
+  const paragraph = { tagName: 'P', scrollWidth: 360, clientWidth: 360, parentElement: null }
+  assert.equal(isInsideHorizontalScrollable(paragraph), false)
+  assert.equal(isInsideHorizontalScrollable(null), false)
 })
 
 test('drawer history pushes state on narrow open and closes drawer on Android Back popstate without extra back()', () => {

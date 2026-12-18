@@ -240,8 +240,6 @@ export function Message({ entry, jump, reply, retry, showImage, copy, copyLink, 
     human: entry.senderLabel || 'Вы', agent: 'Агент',
     script: `🤖 ${entry.senderLabel || 'Скрипт'}`, chat: `✉️ ${entry.senderLabel || 'Другой чат'}`
   }[kind]
-  const steps = entry.toolSteps ?? []
-  const lastStep = steps.findLast(step => step.kind === 'tool_use') ?? steps.at(-1)
   return <article id={`msg-${entry.id}`} data-msg-id={entry.id} tabIndex={-1}
       class={`msg msg--${kind === 'human' ? 'user' : kind === 'agent' ? 'assistant' : kind}${speaking ? ' is-speaking' : ''}`}>
     <div class="msg__meta-top"><span class="msg__author">{label}</span>
@@ -261,10 +259,6 @@ export function Message({ entry, jump, reply, retry, showImage, copy, copyLink, 
         <a key={id} href={imageUrl(id)} class="file-card" download>
           <span aria-hidden="true">▤</span><span>{fileLabel(id, entry.attachmentInfo?.find(file => file.id === id))}</span>
         </a>)}
-      {lastStep && <details class="agent-steps">
-        <summary title={lastStep.label}>Шаги ({steps.length}) · {lastStep.label}</summary>
-        <ol>{steps.map((step, index) => <li key={index}>{step.label}</li>)}</ol>
-      </details>}
       {(entry.receipt || read) && <div class="msg__status-inline">
         {entry.receipt && <ReceiptView receipt={entry.receipt} retry={retry} />}
         {read && <span class="msg__read">✓ Прочитано</span>}
