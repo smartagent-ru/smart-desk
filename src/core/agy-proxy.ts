@@ -12,6 +12,7 @@ export const DEFAULT_AGY_NO_PROXY = [
   '172.16.0.0/12',
   '192.168.0.0/16',
   '.local',
+  'api.telegram.org',
   'cockpit.aidevtime.com',
   'lite.cockpit.aidevtime.com',
   'aidevtime.com',

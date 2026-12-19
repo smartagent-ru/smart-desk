@@ -125,7 +125,7 @@ test('agyProxyEnv resolves active entries, skips disabled, and tolerates missing
   assert.equal(env.NO_PROXY, env.no_proxy)
   for (const host of [
     'internal.local', 'localhost', '127.0.0.1', '127.0.0.2', '::1', '127.0.0.0/8',
-    '188.40.237.159', '.local', '10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16',
+    '188.40.237.159', '.local', 'api.telegram.org', '10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16',
     'cockpit.aidevtime.com', 'lite.cockpit.aidevtime.com', 'aidevtime.com', '.aidevtime.com'
   ]) {
     assert.ok(env.NO_PROXY.split(',').includes(host), `expected ${host} in NO_PROXY: ${env.NO_PROXY}`)
