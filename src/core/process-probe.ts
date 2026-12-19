@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process'
-import { closeSync, openSync, readdirSync, readFileSync, readSync, statSync } from 'node:fs'
+import { open, readdir, readFile, stat } from 'node:fs/promises'
 import { join } from 'node:path'
 import type { ProcessProbe } from '../shared/protocol.js'
 
@@ -114,8 +114,24 @@ function fetchRemoteLog(host: string, logPath: string, now: number): Promise<voi
   return task
 }
 
-function readText(path: string): string | null {
-  try { return readFileSync(path, 'utf8') } catch { return null }
+const PROC_CONCURRENCY = 16
+
+async function mapConcurrent<T, R>(items: readonly T[], limit: number, fn: (item: T) => Promise<R>): Promise<R[]> {
+  const results = new Array<R>(items.length)
+  let next = 0
+  const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (true) {
+      const idx = next++
+      if (idx >= items.length) return
+      results[idx] = await fn(items[idx])
+    }
+  })
+  await Promise.all(workers)
+  return results
+}
+
+async function readText(path: string): Promise<string | null> {
+  try { return await readFile(path, 'utf8') } catch { return null }
 }
 
 function parseStat(raw: string): { ppid: number; cpuTicks: number } | null {
@@ -155,32 +171,34 @@ export function sanitizeCommand(cmdline: string): string {
   return trimmed.length > 96 ? trimmed.slice(0, 95) + '…' : trimmed
 }
 
-function readProcTable(): Map<number, ProcEntry> {
+async function readProcTable(): Promise<Map<number, ProcEntry>> {
   const table = new Map<number, ProcEntry>()
   let entries: string[]
-  try { entries = readdirSync('/proc') } catch { return table }
-  for (const name of entries) {
-    if (!/^\d+$/.test(name)) continue
-    const pid = Number(name)
-    const statRaw = readText(`/proc/${name}/stat`)
-    if (!statRaw) continue
-    const stat = parseStat(statRaw)
-    if (!stat) continue
-    const cmdRaw = readText(`/proc/${name}/cmdline`)
+  try { entries = await readdir('/proc') } catch { return table }
+  const pidNames = entries.filter(name => /^\d+$/.test(name))
+  const parsed = await mapConcurrent(pidNames, PROC_CONCURRENCY, async name => {
+    const statRaw = await readText(`/proc/${name}/stat`)
+    if (!statRaw) return null
+    const parsedStat = parseStat(statRaw)
+    if (!parsedStat) return null
+    const cmdRaw = await readText(`/proc/${name}/cmdline`)
     const cmd = cmdRaw ? cmdRaw.replace(/\0+/g, ' ').trim() : ''
-    table.set(pid, {
-      pid,
-      ppid: stat.ppid,
-      cpuTicks: stat.cpuTicks,
+    return {
+      pid: Number(name),
+      ppid: parsedStat.ppid,
+      cpuTicks: parsedStat.cpuTicks,
       ioBytes: 0,
       cmd,
       isHelper: HELPER_CMD.test(cmd)
-    })
+    }
+  })
+  for (const entry of parsed) {
+    if (entry) table.set(entry.pid, entry)
   }
   return table
 }
 
-function collectDescendants(rootPid: number, table: Map<number, ProcEntry>): { entries: ProcEntry[]; leaf: ProcEntry | null } {
+async function collectDescendants(rootPid: number, table: Map<number, ProcEntry>): Promise<{ entries: ProcEntry[]; leaf: ProcEntry | null }> {
   const byParent = new Map<number, ProcEntry[]>()
   for (const entry of table.values()) {
     let list = byParent.get(entry.ppid)
@@ -200,7 +218,6 @@ function collectDescendants(rootPid: number, table: Map<number, ProcEntry>): { e
       if (seen.has(child.pid)) continue
       seen.add(child.pid)
       if (child.isHelper) continue
-      child.ioBytes = parseIoBytes(readText(`/proc/${child.pid}/io`))
       result.push(child)
       const isWrapper = SHELL_WRAPPER.test(child.cmd.split(/\s+/)[0] ?? '') && (byParent.get(child.pid)?.length ?? 0) > 0
       if (!isWrapper && depth + 1 >= maxDepth) {
@@ -210,19 +227,22 @@ function collectDescendants(rootPid: number, table: Map<number, ProcEntry>): { e
       queue.push({ pid: child.pid, depth: depth + 1 })
     }
   }
+  await mapConcurrent(result, PROC_CONCURRENCY, async child => {
+    child.ioBytes = parseIoBytes(await readText(`/proc/${child.pid}/io`))
+  })
   if (!leaf && result.length) leaf = result[result.length - 1]
   return { entries: result, leaf }
 }
 
-function readTailLine(filePath: string): string | null {
-  let fd: number | null = null
+async function readTailLine(filePath: string): Promise<string | null> {
+  let handle: Awaited<ReturnType<typeof open>> | null = null
   try {
-    const st = statSync(filePath)
+    const st = await stat(filePath)
     if (!st.size) return null
     const readSize = Math.min(st.size, 4096)
     const buf = Buffer.alloc(readSize)
-    fd = openSync(filePath, 'r')
-    readSync(fd, buf, 0, readSize, st.size - readSize)
+    handle = await open(filePath, 'r')
+    await handle.read(buf, 0, readSize, st.size - readSize)
     const lines = buf.toString('utf8').split(/\r?\n/)
     for (let i = lines.length - 1; i >= 0; i--) {
       const clean = cleanLogLine(lines[i])
@@ -232,60 +252,73 @@ function readTailLine(filePath: string): string | null {
   } catch {
     return null
   } finally {
-    if (fd !== null) try { closeSync(fd) } catch {}
+    if (handle !== null) try { await handle.close() } catch {}
   }
   return null
 }
 
-function readAgyLiveOutput(home?: string, nativeId?: string, startedAt?: number): { line: string | null; updatedAt: number | null } {
+async function readAgyLiveOutput(home?: string, nativeId?: string, startedAt?: number): Promise<{ line: string | null; updatedAt: number | null }> {
   if (!home || !nativeId || !/^[a-zA-Z0-9_-]+$/.test(nativeId)) return { line: null, updatedAt: null }
   const base = join(home, '.gemini', 'antigravity-cli', 'brain', nativeId, '.system_generated')
   const candidates: { path: string; mtimeMs: number }[] = []
   const minTime = (startedAt ?? 0) - 5_000
 
   try {
-    for (const dir of readdirSync(join(base, 'steps'))) {
+    const stepDirs = await readdir(join(base, 'steps'))
+    await mapConcurrent(stepDirs, PROC_CONCURRENCY, async dir => {
       const p = join(base, 'steps', dir, 'output.txt')
       try {
-        const st = statSync(p)
+        const st = await stat(p)
         if (st.isFile() && st.mtimeMs >= minTime) candidates.push({ path: p, mtimeMs: st.mtimeMs })
       } catch {}
-    }
+    })
   } catch {}
 
   try {
-    for (const file of readdirSync(join(base, 'tasks'))) {
-      if (!file.endsWith('.log')) continue
+    const taskFiles = (await readdir(join(base, 'tasks'))).filter(file => file.endsWith('.log'))
+    await mapConcurrent(taskFiles, PROC_CONCURRENCY, async file => {
       const p = join(base, 'tasks', file)
       try {
-        const st = statSync(p)
+        const st = await stat(p)
         if (st.isFile() && st.mtimeMs >= minTime) candidates.push({ path: p, mtimeMs: st.mtimeMs })
       } catch {}
-    }
+    })
   } catch {}
 
   candidates.sort((a, b) => b.mtimeMs - a.mtimeMs)
   for (const cand of candidates.slice(0, 3)) {
-    const line = readTailLine(cand.path)
+    const line = await readTailLine(cand.path)
     if (line) return { line, updatedAt: Math.floor(cand.mtimeMs) }
   }
   return { line: null, updatedAt: null }
 }
 
-export function probeProcess(target: ProbeTarget, now = Date.now()): ProcessProbe {
+async function probeProcessInternal(target: ProbeTarget, now = Date.now()): Promise<{
+  probe: ProcessProbe
+  remoteTarget: { host: string; logPath: string } | null
+}> {
   const { key, pid, nativeId, home, startedAt } = target
   if (!pid || process.platform !== 'linux') {
     return {
-      state: 'idle', pid, childCount: 0, leafCommand: null,
-      cpuTicks: 0, ioBytes: 0, lastChangeAt: null,
-      outputLine: null, outputUpdatedAt: null, checkedAt: now
+      probe: {
+        state: 'idle', pid, childCount: 0, leafCommand: null,
+        cpuTicks: 0, ioBytes: 0, lastChangeAt: null,
+        outputLine: null, outputUpdatedAt: null, checkedAt: now
+      },
+      remoteTarget: null
     }
   }
 
-  const table = readProcTable()
+  const [table, liveOutput] = await Promise.all([
+    readProcTable(),
+    readAgyLiveOutput(home, nativeId, startedAt)
+  ])
   const root = table.get(pid)
-  const { entries, leaf } = root ? collectDescendants(pid, table) : { entries: [], leaf: null }
-  const rootIo = root ? parseIoBytes(readText(`/proc/${pid}/io`)) : 0
+  const [{ entries, leaf }, rootIoRaw] = await Promise.all([
+    root ? collectDescendants(pid, table) : Promise.resolve({ entries: [], leaf: null }),
+    root ? readText(`/proc/${pid}/io`) : Promise.resolve(null)
+  ])
+  const rootIo = parseIoBytes(rootIoRaw)
   const childCount = entries.length
   // When child commands exist, track ONLY child CPU/IO so parent `agy` keepalive ticks
   // cannot mask a dead-hung child process (e.g. stuck `docker exec` with 0% CPU).
@@ -296,7 +329,7 @@ export function probeProcess(target: ProbeTarget, now = Date.now()): ProcessProb
     ? entries.reduce((sum, e) => sum + e.ioBytes, 0)
     : rootIo
   const leafCommand = leaf ? sanitizeCommand(leaf.cmd) || null : null
-  let output = readAgyLiveOutput(home, nativeId, startedAt)
+  let output = liveOutput
 
   const remoteTarget = leaf ? extractRemoteLog(leaf.cmd) : null
   if (remoteTarget) {
@@ -346,27 +379,30 @@ export function probeProcess(target: ProbeTarget, now = Date.now()): ProcessProb
   }
 
   return {
-    state,
-    pid,
-    childCount,
-    leafCommand,
-    cpuTicks,
-    ioBytes,
-    lastChangeAt,
-    outputLine: output.line,
-    outputUpdatedAt: output.updatedAt,
-    checkedAt: now
+    probe: {
+      state,
+      pid,
+      childCount,
+      leafCommand,
+      cpuTicks,
+      ioBytes,
+      lastChangeAt,
+      outputLine: output.line,
+      outputUpdatedAt: output.updatedAt,
+      checkedAt: now
+    },
+    remoteTarget
   }
 }
 
+export async function probeProcess(target: ProbeTarget, now = Date.now()): Promise<ProcessProbe> {
+  return (await probeProcessInternal(target, now)).probe
+}
+
 export async function probeProcessAsync(target: ProbeTarget, now = Date.now()): Promise<ProcessProbe> {
-  const first = probeProcess(target, now)
+  const { probe: first, remoteTarget } = await probeProcessInternal(target, now)
   if (!target.pid || process.platform !== 'linux') return first
   // If an SSH remote log fetch just started and we have no remote line yet, wait briefly (up to 3s) for the first answer.
-  const table = readProcTable()
-  const root = table.get(target.pid)
-  const { leaf } = root ? collectDescendants(target.pid, table) : { leaf: null }
-  const remoteTarget = leaf ? extractRemoteLog(leaf.cmd) : null
   if (remoteTarget) {
     const cached = remoteLogs.get(`${remoteTarget.host}:${remoteTarget.logPath}`)
     if (cached?.inFlight && !cached.line) {

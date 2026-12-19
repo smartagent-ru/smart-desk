@@ -23,7 +23,7 @@ test('probeProcess detects active child process and reads latest agy step output
   const child = spawn('sh', ['-c', 'sleep 3'], { stdio: 'ignore' })
   try {
     await new Promise(r => setTimeout(r, 80))
-    const res = probeProcess({
+    const res = await probeProcess({
       key: 'chat-1:ticket-1',
       pid: process.pid,
       nativeId,
@@ -49,9 +49,9 @@ test('extractRemoteLog parses ssh host and safe log path', () => {
   assert.equal(extractRemoteLog('ssh ds-web ls /etc/passwd'), null)
 })
 
-test('probeProcess reports idle when no pid is present', () => {
+test('probeProcess reports idle when no pid is present', async () => {
   clearProbeSnapshots()
-  const res = probeProcess({ key: 'chat-2:ticket-2', pid: null })
+  const res = await probeProcess({ key: 'chat-2:ticket-2', pid: null })
   assert.equal(res.state, 'idle')
   assert.equal(res.childCount, 0)
   assert.equal(res.leafCommand, null)

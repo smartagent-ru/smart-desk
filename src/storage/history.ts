@@ -170,13 +170,47 @@ export function lastTurnIssue(db: Db, chatId: string): 'interrupted' | 'failed' 
   return null
 }
 
+export function allLastTurnIssues(db: Db): Map<string, 'interrupted' | 'failed' | 'uncertain'> {
+  const rows = db.prepare(`
+    WITH latest_q AS (
+      SELECT q.chat_id, q.status, q.outcome, m.row_id AS msg_seq, MAX(q.position) AS max_pos
+      FROM queue_items q
+      JOIN messages m ON m.id=q.message_id
+      WHERE q.status!='cancelled'
+      GROUP BY q.chat_id
+    )
+    SELECT lq.chat_id, lq.status, lq.outcome
+    FROM latest_q lq
+    WHERE lq.status NOT IN ('queued', 'dispatching')
+      AND lq.outcome NOT IN ('completed', 'pending')
+      AND NOT EXISTS (
+        SELECT 1 FROM messages a
+        WHERE a.chat_id=lq.chat_id
+          AND a.bridge_staging<>${bridgeStage.hidden}
+          AND a.role='assistant'
+          AND trim(a.text)!=''
+          AND a.row_id>lq.msg_seq
+      )
+  `).all() as { chat_id: string; status: string; outcome: string }[]
+  const result = new Map<string, 'interrupted' | 'failed' | 'uncertain'>()
+  for (const row of rows) {
+    if (row.status === 'uncertain') result.set(row.chat_id, 'uncertain')
+    else if (row.outcome === 'failed') result.set(row.chat_id, 'failed')
+    else if (row.outcome === 'interrupted') result.set(row.chat_id, 'interrupted')
+  }
+  return result
+}
+
 type MessageCountsResult = { unread_count: number; question_count: number }
 type MessageCountsCache = {
   versionStmt: ReturnType<Db['prepare']>
   dirtyStmt: ReturnType<Db['prepare']>
+  allDirtyStmt: ReturnType<Db['prepare']>
   syncStmt: ReturnType<Db['prepare']>
   clearDirtyStmt: ReturnType<Db['prepare']>
   countsStmt: ReturnType<Db['prepare']>
+  batchUnreadStmt: ReturnType<Db['prepare']>
+  batchQuestionsStmt: ReturnType<Db['prepare']>
   version: number
   entries: Map<string, MessageCountsResult>
 }
@@ -189,6 +223,7 @@ function getMessageCountsCache(db: Db): MessageCountsCache {
     cache = {
       versionStmt: db.prepare('SELECT version FROM message_counts_version WHERE id=1'),
       dirtyStmt: db.prepare('SELECT min_row_id FROM message_counts_dirty WHERE chat_id=?'),
+      allDirtyStmt: db.prepare('SELECT chat_id, min_row_id FROM message_counts_dirty'),
       syncStmt: db.prepare(`
         WITH init AS (
           SELECT COALESCE((
@@ -230,6 +265,27 @@ function getMessageCountsCache(db: Db): MessageCountsCache {
             SELECT MAX(h.row_id) FROM messages h WHERE h.chat_id=?1
               AND h.role='user' AND COALESCE(h.sender_kind, 'human')='human'
           ), 0)) AS question_count`),
+      batchUnreadStmt: db.prepare(`
+        SELECT m.chat_id, COUNT(*) AS unread_count
+        FROM messages m
+        LEFT JOIN user_chats uc ON uc.chat_id=m.chat_id AND uc.user_id=?
+        WHERE m.human_unread=1 AND m.row_id > COALESCE(uc.last_read_seq, 0)
+        GROUP BY m.chat_id
+      `),
+      batchQuestionsStmt: db.prepare(`
+        WITH last_human AS (
+          SELECT chat_id, MAX(row_id) AS max_row_id
+          FROM messages
+          WHERE role='user' AND COALESCE(sender_kind, 'human')='human'
+          GROUP BY chat_id
+        )
+        SELECT m.chat_id, COUNT(*) AS question_count
+        FROM messages m
+        LEFT JOIN last_human lh ON lh.chat_id=m.chat_id
+        WHERE m.bridge_staging<>${bridgeStage.hidden} AND m.needs_answer=1
+          AND m.row_id > COALESCE(lh.max_row_id, 0)
+        GROUP BY m.chat_id
+      `),
       version: -1,
       entries: new Map()
     }
@@ -262,6 +318,65 @@ export function messageCounts(db: Db, chatId: string, lastReadSeq: number): Mess
   if (cache.entries.size >= MESSAGE_COUNTS_CACHE_LIMIT) cache.entries.clear()
   cache.entries.set(key, result)
   return { unread_count: result.unread_count, question_count: result.question_count }
+}
+
+export function batchMessageCounts(
+  db: Db,
+  userId: string,
+  chatIds: readonly string[],
+  seenSeqByChat: ReadonlyMap<string, number>
+): Map<string, MessageCountsResult> {
+  const result = new Map<string, MessageCountsResult>()
+  if (chatIds.length === 0) return result
+
+  const cache = getMessageCountsCache(db)
+  const version = Number(cache.versionStmt.get()?.version ?? 0)
+  if (version !== cache.version) {
+    cache.entries.clear()
+    cache.version = version
+  }
+
+  const missing: { chatId: string; seenSeq: number; key: string }[] = []
+  const missingSet = new Set<string>()
+  for (const chatId of chatIds) {
+    const seenSeq = seenSeqByChat.get(chatId) ?? 0
+    const key = `${chatId}\0${seenSeq}`
+    const cached = cache.entries.get(key)
+    if (cached) {
+      result.set(chatId, { unread_count: cached.unread_count, question_count: cached.question_count })
+    } else {
+      missing.push({ chatId, seenSeq, key })
+      missingSet.add(chatId)
+    }
+  }
+  if (missing.length === 0) return result
+
+  const dirtyRows = cache.allDirtyStmt.all() as { chat_id: string; min_row_id: number }[]
+  for (const dirty of dirtyRows) {
+    if (!missingSet.has(dirty.chat_id)) continue
+    cache.syncStmt.run(dirty.chat_id, Number(dirty.min_row_id))
+    cache.clearDirtyStmt.run(dirty.chat_id)
+  }
+
+  const unreadByChat = new Map<string, number>()
+  for (const row of cache.batchUnreadStmt.all(userId) as { chat_id: string; unread_count: number }[]) {
+    unreadByChat.set(row.chat_id, Number(row.unread_count))
+  }
+  const questionsByChat = new Map<string, number>()
+  for (const row of cache.batchQuestionsStmt.all() as { chat_id: string; question_count: number }[]) {
+    questionsByChat.set(row.chat_id, Number(row.question_count))
+  }
+
+  for (const item of missing) {
+    const counts = {
+      unread_count: unreadByChat.get(item.chatId) ?? 0,
+      question_count: questionsByChat.get(item.chatId) ?? 0
+    }
+    if (cache.entries.size >= MESSAGE_COUNTS_CACHE_LIMIT) cache.entries.clear()
+    cache.entries.set(item.key, counts)
+    result.set(item.chatId, { unread_count: counts.unread_count, question_count: counts.question_count })
+  }
+  return result
 }
 
 export type ChatSortMetrics = {
@@ -365,6 +480,9 @@ type SortMetricStmts = {
   lastUser: ReturnType<Db['prepare']>
   lastHuman: ReturnType<Db['prepare']>
   recentHuman: ReturnType<Db['prepare']>
+  lastUserBatch: ReturnType<Db['prepare']>
+  lastHumanBatch: ReturnType<Db['prepare']>
+  recentHumanBatch: ReturnType<Db['prepare']>
   questions: ReturnType<Db['prepare']>
   userChatsByUser: ReturnType<Db['prepare']>
   userChatSingle: ReturnType<Db['prepare']>
@@ -389,6 +507,21 @@ function getSortMetricStmts(db: Db): SortMetricStmts {
          WHERE chat_id=? AND created_at >= ? AND role='user'
            AND COALESCE(sender_kind, 'human')='human' AND bridge_staging<>${bridgeStage.hidden}`
       ),
+      lastUserBatch: db.prepare(
+        `SELECT chat_id, sender_kind, MAX(row_id) AS row_id FROM messages
+         WHERE role='user' AND bridge_staging<>${bridgeStage.hidden}
+         GROUP BY chat_id`
+      ),
+      lastHumanBatch: db.prepare(
+        `SELECT chat_id, MAX(row_id) AS row_id, created_at FROM messages
+         WHERE role='user' AND (sender_kind IS NULL OR sender_kind='human') AND bridge_staging<>${bridgeStage.hidden}
+         GROUP BY chat_id`
+      ),
+      recentHumanBatch: db.prepare(
+        `SELECT chat_id, created_at FROM messages
+         WHERE created_at >= ? AND role='user'
+           AND COALESCE(sender_kind, 'human')='human' AND bridge_staging<>${bridgeStage.hidden}`
+      ),
       questions: db.prepare(
         `SELECT chat_id, row_id, created_at FROM messages
          WHERE needs_answer=1 AND bridge_staging<>${bridgeStage.hidden}`
@@ -405,64 +538,110 @@ function getSortMetricStmts(db: Db): SortMetricStmts {
   return stmts
 }
 
+function accumulateHumanRows(
+  rows: readonly { created_at: number }[],
+  now: number,
+  cutoff7d: number
+): number {
+  const buckets = new Map<number, { count: number; maxCreatedAt: number }>()
+  const days7d = new Set<number>()
+  for (const row of rows) {
+    const createdAt = Number(row.created_at)
+    const bucketKey = Math.floor(createdAt / HOUR_MS)
+    const bucket = buckets.get(bucketKey)
+    if (bucket) {
+      bucket.count += 1
+      if (createdAt > bucket.maxCreatedAt) bucket.maxCreatedAt = createdAt
+    } else {
+      buckets.set(bucketKey, { count: 1, maxCreatedAt: createdAt })
+    }
+    if (createdAt >= cutoff7d) {
+      days7d.add(Math.floor((createdAt + UTC_PLUS_3_MS) / DAY_MS))
+    }
+  }
+  let score = 0
+  for (const bucket of buckets.values()) {
+    const ageDays = Math.max(0, (now - bucket.maxCreatedAt) / DAY_MS)
+    score += (1 + 0.25 * Math.log(bucket.count)) * Math.pow(2, -ageDays / SESSION_HALF_LIFE_DAYS)
+  }
+  return score + HABIT_DAY_WEIGHT * days7d.size
+}
+
 export function allBaseChatSortMetrics(db: Db, chatIds: readonly string[], now = Date.now()): Map<string, BaseChatSortMetrics> {
   const result = new Map<string, BaseChatSortMetrics>()
   if (chatIds.length === 0) return result
 
   const stmts = getSortMetricStmts(db)
   const lastHumanRowId = new Map<string, number>()
+  const cutoff14d = now - SESSION_WINDOW_MS
+  const cutoff7d = now - HABIT_WINDOW_MS
 
-  for (const chatId of chatIds) {
+  if (chatIds.length === 1) {
+    const chatId = chatIds[0]
     const lastUser = stmts.lastUser.get(chatId) as { sender_kind: string | null } | undefined
     const lastTurnByHuman = lastUser !== undefined && (lastUser.sender_kind === null || lastUser.sender_kind === 'human')
     const lastHuman = stmts.lastHuman.get(chatId) as { row_id: number; created_at: number } | undefined
     if (lastHuman) lastHumanRowId.set(chatId, Number(lastHuman.row_id))
-    result.set(chatId, {
-      oldestQuestionAt: null,
-      lastTurnByHuman,
-      lastHumanAt: lastHuman ? Number(lastHuman.created_at) : null,
-      baseHumanScore: 0
-    })
-  }
-
-  const cutoff14d = now - SESSION_WINDOW_MS
-  const cutoff7d = now - HABIT_WINDOW_MS
-  for (const chatId of chatIds) {
-    const entry = result.get(chatId)
-    if (!entry || entry.lastHumanAt === null) continue
-
-    const recencyAgeHours = Math.max(0, (now - entry.lastHumanAt) / HOUR_MS)
-    let score = RECENCY_BOOST_WEIGHT * Math.pow(2, -recencyAgeHours / RECENCY_HALF_LIFE_HOURS)
-
-    if (entry.lastHumanAt >= cutoff14d) {
-      const rows = stmts.recentHuman.all(chatId, cutoff14d) as { created_at: number }[]
-      const buckets = new Map<number, { count: number; maxCreatedAt: number }>()
-      const days7d = new Set<number>()
-
-      for (const row of rows) {
-        const createdAt = Number(row.created_at)
-        const bucketKey = Math.floor(createdAt / HOUR_MS)
-        const bucket = buckets.get(bucketKey)
-        if (bucket) {
-          bucket.count += 1
-          if (createdAt > bucket.maxCreatedAt) bucket.maxCreatedAt = createdAt
-        } else {
-          buckets.set(bucketKey, { count: 1, maxCreatedAt: createdAt })
-        }
-        if (createdAt >= cutoff7d) {
-          days7d.add(Math.floor((createdAt + UTC_PLUS_3_MS) / DAY_MS))
-        }
+    const lastHumanAt = lastHuman ? Number(lastHuman.created_at) : null
+    let baseHumanScore = 0
+    if (lastHumanAt !== null) {
+      const recencyAgeHours = Math.max(0, (now - lastHumanAt) / HOUR_MS)
+      baseHumanScore = RECENCY_BOOST_WEIGHT * Math.pow(2, -recencyAgeHours / RECENCY_HALF_LIFE_HOURS)
+      if (lastHumanAt >= cutoff14d) {
+        const rows = stmts.recentHuman.all(chatId, cutoff14d) as { created_at: number }[]
+        baseHumanScore += accumulateHumanRows(rows, now, cutoff7d)
       }
-
-      for (const bucket of buckets.values()) {
-        const ageDays = Math.max(0, (now - bucket.maxCreatedAt) / DAY_MS)
-        score += (1 + 0.25 * Math.log(bucket.count)) * Math.pow(2, -ageDays / SESSION_HALF_LIFE_DAYS)
-      }
-
-      score += HABIT_DAY_WEIGHT * days7d.size
+    }
+    result.set(chatId, { oldestQuestionAt: null, lastTurnByHuman, lastHumanAt, baseHumanScore })
+  } else {
+    for (const chatId of chatIds) {
+      result.set(chatId, {
+        oldestQuestionAt: null,
+        lastTurnByHuman: false,
+        lastHumanAt: null,
+        baseHumanScore: 0
+      })
     }
 
-    entry.baseHumanScore = score
+    for (const row of stmts.lastUserBatch.all() as { chat_id: string; sender_kind: string | null }[]) {
+      const entry = result.get(row.chat_id)
+      if (entry) entry.lastTurnByHuman = row.sender_kind === null || row.sender_kind === 'human'
+    }
+
+    let anyRecentHuman = false
+    for (const row of stmts.lastHumanBatch.all() as { chat_id: string; row_id: number; created_at: number }[]) {
+      const entry = result.get(row.chat_id)
+      if (!entry) continue
+      lastHumanRowId.set(row.chat_id, Number(row.row_id))
+      const createdAt = Number(row.created_at)
+      entry.lastHumanAt = createdAt
+      if (createdAt >= cutoff14d) anyRecentHuman = true
+    }
+
+    const recentByChat = new Map<string, { created_at: number }[]>()
+    if (anyRecentHuman) {
+      for (const row of stmts.recentHumanBatch.all(cutoff14d) as { chat_id: string; created_at: number }[]) {
+        const entry = result.get(row.chat_id)
+        if (!entry || entry.lastHumanAt === null || entry.lastHumanAt < cutoff14d) continue
+        let list = recentByChat.get(row.chat_id)
+        if (!list) {
+          list = []
+          recentByChat.set(row.chat_id, list)
+        }
+        list.push(row)
+      }
+    }
+
+    for (const [chatId, entry] of result) {
+      if (entry.lastHumanAt === null) continue
+      const recencyAgeHours = Math.max(0, (now - entry.lastHumanAt) / HOUR_MS)
+      let score = RECENCY_BOOST_WEIGHT * Math.pow(2, -recencyAgeHours / RECENCY_HALF_LIFE_HOURS)
+      if (entry.lastHumanAt >= cutoff14d) {
+        const rows = recentByChat.get(chatId)
+        if (rows) score += accumulateHumanRows(rows, now, cutoff7d)
+      }
+      entry.baseHumanScore = score
+    }
   }
 
   const questionRows = stmts.questions.all() as { chat_id: string; row_id: number; created_at: number }[]

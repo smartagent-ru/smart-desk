@@ -289,7 +289,7 @@ export function openDb(dataDir: string) {
 export function openDbFile(path: string) {
   const db = new DatabaseSync(path)
   try {
-    db.exec('PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;')
+    db.exec('PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON;')
     transaction(db, () => {
       const current = Number(db.prepare('PRAGMA user_version').get()?.user_version)
       if (current > migrations.length) throw new Error('Database schema is newer than this application')

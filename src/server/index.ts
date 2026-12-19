@@ -9,7 +9,7 @@ import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } 
 import { fileURLToPath } from 'node:url'
 import { bridgeStage, databaseName, openDb, transaction } from '../storage/db.js'
 import { Attachments, maxAttachmentBytes } from '../storage/attachments.js'
-import { allBaseChatSortMetrics, applySingleUserChatSortBoost, applyUserChatSortBoost, canAccessChat, chatById, chatSortMetrics, createChat, firstMessageAfter, history, lastTurnIssue, messageById, messageCounts, jumpMessage, quoteFor, readDraft, seenSequence, setManualUnread, storeDraft, updateUserChatPreferences, type BaseChatSortMetrics, type Chat, type ChatSortMetrics } from '../storage/history.js'
+import { allBaseChatSortMetrics, allLastTurnIssues, applySingleUserChatSortBoost, applyUserChatSortBoost, batchMessageCounts, canAccessChat, chatById, chatSortMetrics, createChat, firstMessageAfter, history, lastTurnIssue, messageById, messageCounts, jumpMessage, quoteFor, readDraft, seenSequence, setManualUnread, storeDraft, updateUserChatPreferences, type BaseChatSortMetrics, type Chat, type ChatSortMetrics } from '../storage/history.js'
 import { createDrivers, modelCapabilities } from '../drivers/registry.js'
 import type { Driver } from '../drivers/types.js'
 import { HttpError } from '../core/errors.js'
@@ -331,22 +331,132 @@ export async function createServer(config: Config, driver?: Driver) {
     }
     return chatSortMetrics(db, chatId, now, userId)
   }
-  function summary(chat: Chat, account: UserAccount, sortMetrics?: ChatSortMetrics): ChatSummary {
+  type ChatSummaryBatch = {
+    latestByChat: Map<string, { text: string; role: string; created_at: number }>
+    prefsByChat: Map<string, { last_read_seq: number; pinned: number; manual_unread: number }>
+    countsByChat: Map<string, { unread_count: number; question_count: number }>
+    usageByChat: Map<string, ChatSummary['usage']>
+    machineModelByChat: Map<string, string | null>
+    activeGoals: Set<string>
+    lastTurnIssues: Map<string, 'interrupted' | 'failed' | 'uncertain'>
+    bridgeSegmentsByKey: Map<string, string | null> | null
+    sortMetricsByChat: Map<string, ChatSortMetrics>
+  }
+  const batchLatestMessagesStmt = db.prepare(`
+    SELECT m.chat_id, m.text, m.role, m.created_at, MAX(m.row_id) AS row_id
+    FROM (
+      SELECT chat_id, MAX(created_at) AS max_at
+      FROM messages
+      WHERE bridge_staging<>${bridgeStage.hidden}
+      GROUP BY chat_id
+    ) lm
+    JOIN messages m ON m.chat_id=lm.chat_id AND m.created_at=lm.max_at AND m.bridge_staging<>${bridgeStage.hidden}
+    GROUP BY m.chat_id
+  `)
+  const batchUserPrefsStmt = db.prepare(
+    'SELECT chat_id, last_read_seq, pinned, manual_unread FROM user_chats WHERE user_id=?'
+  )
+  const batchUsageStmt = db.prepare(
+    'SELECT chat_id, used, context_limit AS "limit", updated_at AS updatedAt FROM chat_usage'
+  )
+  const batchWritableModelStmt = db.prepare(
+    'SELECT chat_id, model, MAX(id) AS id FROM session_segments WHERE writable=1 GROUP BY chat_id'
+  )
+  const batchActiveGoalsStmt = db.prepare(
+    "SELECT chat_id FROM goals WHERE status='active'"
+  )
+  const batchBridgeSegmentsStmt = db.prepare(
+    'SELECT source_id, chat_id, native_id FROM session_segments WHERE source_id IS NOT NULL'
+  )
+  function loadChatSummaryBatch(chats: readonly Chat[], userId: string): ChatSummaryBatch {
+    const chatIds = chats.map(chat => chat.id)
+    const latestByChat = new Map<string, { text: string; role: string; created_at: number }>()
+    for (const row of batchLatestMessagesStmt.all() as { chat_id: string; text: string; role: string; created_at: number }[]) {
+      latestByChat.set(row.chat_id, row)
+    }
+    const prefsByChat = new Map<string, { last_read_seq: number; pinned: number; manual_unread: number }>()
+    const seenSeqByChat = new Map<string, number>()
+    for (const row of batchUserPrefsStmt.all(userId) as { chat_id: string; last_read_seq: number; pinned: number; manual_unread: number }[]) {
+      prefsByChat.set(row.chat_id, row)
+      seenSeqByChat.set(row.chat_id, Number(row.last_read_seq ?? 0))
+    }
+    const countsByChat = batchMessageCounts(db, userId, chatIds, seenSeqByChat)
+    const usageByChat = new Map<string, ChatSummary['usage']>()
+    for (const row of batchUsageStmt.all() as ({ chat_id: string } & NonNullable<ChatSummary['usage']>)[]) {
+      usageByChat.set(row.chat_id, { used: row.used, limit: row.limit, updatedAt: row.updatedAt })
+    }
+    const machineModelByChat = new Map<string, string | null>()
+    for (const row of batchWritableModelStmt.all() as { chat_id: string; model: string | null }[]) {
+      machineModelByChat.set(row.chat_id, typeof row.model === 'string' ? row.model : null)
+    }
+    const activeGoals = new Set<string>()
+    for (const row of batchActiveGoalsStmt.all() as { chat_id: string }[]) {
+      activeGoals.add(row.chat_id)
+    }
+    const lastTurnIssues = allLastTurnIssues(db)
+    let bridgeSegmentsByKey: Map<string, string | null> | null = null
+    if (bridgeChatIds.size > 0) {
+      bridgeSegmentsByKey = new Map()
+      for (const row of batchBridgeSegmentsStmt.all() as { source_id: string; chat_id: string; native_id: string | null }[]) {
+        bridgeSegmentsByKey.set(`${row.source_id}\0${row.chat_id}`, row.native_id)
+      }
+    }
+    const sortMetricsByChat = getSortMetrics(chatIds, userId)
+    return {
+      latestByChat,
+      prefsByChat,
+      countsByChat,
+      usageByChat,
+      machineModelByChat,
+      activeGoals,
+      lastTurnIssues,
+      bridgeSegmentsByKey,
+      sortMetricsByChat
+    }
+  }
+  const resolveBridgePrefs = (chat: Chat, batch?: ChatSummaryBatch) => {
+    if (!batch) return queue.bridgePrefs(chat)
+    let bridgeNativeId: string | undefined
+    if (bridgeChatIds.has(chat.id)) {
+      for (const source of config.sources) {
+        if (source.chatId !== chat.id || !source.bridgeSendCommand) continue
+        const nativeId = source.nativeId ?? batch.bridgeSegmentsByKey?.get(`${source.id}\0${source.chatId}`) ?? undefined
+        if (typeof nativeId === 'string') { bridgeNativeId = nativeId; break }
+      }
+    }
+    const bridgeAvailable = bridgeNativeId !== undefined
+    const bridgeEnabled = bridgeAvailable && chat.bridge_enabled !== 0
+    return { bridgeAvailable, bridgeEnabled, bridgeNativeId }
+  }
+  function summary(chat: Chat, account: UserAccount, sortMetrics?: ChatSortMetrics, batch?: ChatSummaryBatch): ChatSummary {
     const user = account.id
     const profile = config.profiles[chat.profile_id]
-    const latest = db.prepare(`SELECT text,role,created_at FROM messages WHERE chat_id=? AND bridge_staging<>${bridgeStage.hidden}
+    const latest = batch
+      ? batch.latestByChat.get(chat.id)
+      : db.prepare(`SELECT text,role,created_at FROM messages WHERE chat_id=? AND bridge_staging<>${bridgeStage.hidden}
       ORDER BY created_at DESC,row_id DESC LIMIT 1`).get(chat.id)
-    const prefs = db.prepare('SELECT last_read_seq,pinned,manual_unread FROM user_chats WHERE user_id=? AND chat_id=?').get(user, chat.id)
+    const prefs = batch
+      ? batch.prefsByChat.get(chat.id)
+      : db.prepare('SELECT last_read_seq,pinned,manual_unread FROM user_chats WHERE user_id=? AND chat_id=?').get(user, chat.id)
     const seenSeq = Number(prefs?.last_read_seq ?? 0)
     const manualUnread = Boolean(prefs?.manual_unread)
-    const counts = messageCounts(db, chat.id, seenSeq)
-    const metrics = sortMetrics ?? getSortMetric(chat.id, user)
-    const usage = db.prepare(`SELECT used,context_limit AS "limit",updated_at AS updatedAt FROM chat_usage WHERE chat_id=?`)
-      .get(chat.id) as ChatSummary['usage'] | undefined
-    const machine = db.prepare('SELECT model FROM session_segments WHERE chat_id=? AND writable=1 ORDER BY id DESC LIMIT 1').get(chat.id)
+    const counts = batch
+      ? (batch.countsByChat.get(chat.id) ?? { unread_count: 0, question_count: 0 })
+      : messageCounts(db, chat.id, seenSeq)
+    const metrics = sortMetrics ?? batch?.sortMetricsByChat.get(chat.id) ?? getSortMetric(chat.id, user)
+    const usage = batch
+      ? batch.usageByChat.get(chat.id)
+      : db.prepare(`SELECT used,context_limit AS "limit",updated_at AS updatedAt FROM chat_usage WHERE chat_id=?`)
+        .get(chat.id) as ChatSummary['usage'] | undefined
+    const actualModel = batch
+      ? (batch.machineModelByChat.get(chat.id) ?? null)
+      : (() => {
+        const machine = db.prepare('SELECT model FROM session_segments WHERE chat_id=? AND writable=1 ORDER BY id DESC LIMIT 1').get(chat.id)
+        return typeof machine?.model === 'string' ? machine.model : null
+      })()
     const progress = queue.progress(chat.id)
     const processState = queue.state(chat.id)
-    const { bridgeAvailable, bridgeEnabled, bridgeNativeId } = queue.bridgePrefs(chat)
+    const { bridgeAvailable, bridgeEnabled, bridgeNativeId } = resolveBridgePrefs(chat, batch)
     const external = legacyStatuses.get(bridgeNativeId ?? '')
     const externalItems = external?.delegateItems
     const localRuns = queue.liveDelegates(chat.id)
@@ -370,9 +480,9 @@ export async function createServer(config: Config, driver?: Driver) {
       : (bridgeEnabled ? external : undefined) ?? (processState === 'asleep' ? { state: 'stopped', label: 'Остановился' }
         : { state: 'idle', label: 'Ожидает' })
     return { id: chat.id, title: chat.title, profileId: chat.profile_id, profileLabel: profile?.label ?? chat.profile_id,
-      model: chat.selected_model ?? profile?.model ?? null, actualModel: typeof machine?.model === 'string' ? machine.model : null, effort: chat.effort ?? profile?.effort ?? null, updatedAt: chat.updated_at,
+      model: chat.selected_model ?? profile?.model ?? null, actualModel, effort: chat.effort ?? profile?.effort ?? null, updatedAt: chat.updated_at,
       preview: visibleMessageText(String(latest?.text ?? '')).slice(0, 240), progress, usage: usage ?? null,
-      activeGoal: getGoal(chat.id)?.status === 'active', pinned: Boolean(chat.pinned_at || prefs?.pinned),
+      activeGoal: batch ? batch.activeGoals.has(chat.id) : getGoal(chat.id)?.status === 'active', pinned: Boolean(chat.pinned_at || prefs?.pinned),
       folder: chat.owner === user ? chat.folder : null, sortOrder: chat.sort_order, owner: chat.owner === user, canManage: account.role !== 'viewer' && (chat.owner === user || account.role === 'admin'), archived: Boolean(chat.archived),
       bridgeAvailable, bridgeEnabled, liveStatus: { ...liveStatus,
         ...(bridgeEnabled && external?.queuedItems && { queuedItems: external.queuedItems }),
@@ -380,7 +490,7 @@ export async function createServer(config: Config, driver?: Driver) {
         ...((delegates > 0 || external?.delegates !== undefined) && { delegates }), ...(delegateItems && { delegateItems }) },
       routerLocked: Boolean(chat.router_locked), pinned_at: chat.pinned_at, seenSeq, unread: counts.unread_count > 0 || manualUnread, manual_unread: manualUnread, ...counts,
       ...metrics,
-      lastTurnIssue: lastTurnIssue(db, chat.id),
+      lastTurnIssue: batch ? (batch.lastTurnIssues.get(chat.id) ?? null) : lastTurnIssue(db, chat.id),
       sleeping: processState === 'asleep', processState, driver: profile?.driver ?? 'agy', approvals: queue.approvals(chat.id),
       canPauseGoal: chatCapabilities(chat)?.goalPause ?? !chatCapabilities(chat)?.nativeGoal,
       images: chatCapabilities(chat)?.images ?? false }
@@ -493,8 +603,8 @@ export async function createServer(config: Config, driver?: Driver) {
     const { account } = auth(request)
     const visible = (db.prepare('SELECT * FROM chats WHERE deleted_at IS NULL ORDER BY sort_order ASC,updated_at DESC,id').all() as Chat[])
       .filter(chat => canRead(account, chat))
-    const metricsByChat = getSortMetrics(visible.map(chat => chat.id), account.id)
-    return visible.map(chat => summary(chat, account, metricsByChat.get(chat.id)))
+    const batch = loadChatSummaryBatch(visible, account.id)
+    return visible.map(chat => summary(chat, account, undefined, batch))
   })
   app.get('/api/chats/:id', async request => {
     const { chat } = requireChat(request)
