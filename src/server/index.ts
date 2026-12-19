@@ -990,7 +990,8 @@ export async function createServer(config: Config, driver?: Driver) {
   for (const file of ['manifest.webmanifest', 'sw.js', 'icon-192.png', 'icon-512.png', 'apple-touch-icon.png']) {
     app.get('/' + file, async (_req, reply) => {
       const asset = await staticFile(file)
-      return reply.type(asset.mime).header('Cache-Control', 'no-cache').send(asset.stream)
+      const cacheControl = file === 'sw.js' ? 'no-cache, no-store, must-revalidate' : 'no-cache'
+      return reply.type(asset.mime).header('Cache-Control', cacheControl).send(asset.stream)
     })
   }
   app.get('/assets/*', async (request, reply) => {

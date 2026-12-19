@@ -2640,4 +2640,4 @@ function App() {
 }
 
 render(<App />, document.getElementById('app')!)
-if ('serviceWorker' in navigator) void navigator.serviceWorker.register('/sw.js').catch(() => {})
+if ('serviceWorker' in navigator) void navigator.serviceWorker.register('/sw.js', { updateViaCache: 'none' }).catch(() => {})

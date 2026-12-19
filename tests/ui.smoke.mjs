@@ -140,17 +140,24 @@ bridge_send_command = ${JSON.stringify([process.execPath, bridgeScript, bridgeTr
       const response = await fetch(address + path, { redirect: 'manual' })
       assert.equal(response.status, 200, path)
       assert.equal(response.headers.get('content-type').split(';')[0], mime, path)
-      if (size) {
+      if (path === '/sw.js') {
+        assert.equal(response.headers.get('cache-control'), 'no-cache, no-store, must-revalidate', path)
+        const swText = await response.text()
+        assert.doesNotMatch(swText, /addEventListener\(\s*['"]fetch['"]/)
+        assert.match(swText, /skipWaiting\(\)/)
+        assert.match(swText, /clients\.claim\(\)/)
+      } else if (size) {
         const data = Buffer.from(await response.arrayBuffer())
         assert.equal(data.subarray(0, 8).toString('hex'), '89504e470d0a1a0a', path)
         assert.deepEqual([data.readUInt32BE(16), data.readUInt32BE(20)], [size, size], path)
       } else if (path === '/manifest.webmanifest') {
+        assert.equal(response.headers.get('cache-control'), 'no-cache', path)
         const manifest = await response.json()
         assert.equal(manifest.name, 'Smart Desk')
         assert.equal(manifest.short_name, 'Smart Desk')
         assert.equal(manifest.display, 'standalone')
         assert.ok(manifest.icons.some(icon => icon.purpose === 'maskable'))
-      } else assert.match(await response.text(), /addEventListener\('fetch'/)
+      }
     }
   })
   async function memory() {
@@ -1618,25 +1625,80 @@ bridge_send_command = ${JSON.stringify([process.execPath, bridgeScript, bridgeTr
       assert.ok(await feed.evaluate(element => element.scrollHeight - element.clientHeight - element.scrollTop <= 2))
     } finally { await page.close() }
   })
-  await t.test('service worker serves the cached shell offline and never caches API responses', async () => {
-    const page = await browser.newPage()
+  await t.test('service worker on mobile viewport clears legacy shell caches, does not intercept navigation, and recovers after offline', async () => {
+    const context = await browser.newContext({
+      viewport: { width: 390, height: 844 },
+      extraHTTPHeaders: { 'x-cockpit-user': 'local' }
+    })
+    const page = await context.newPage()
     try {
+      const rootResponse = await fetch(address + '/', { redirect: 'manual' })
+      assert.equal(rootResponse.status, 200)
+      assert.equal(rootResponse.headers.get('cache-control'), 'no-cache')
+
+      // Open `/` first so we can seed legacy `cockpit-lite-shell-*` caches and then re-register SW.
       await page.goto(address)
       await page.waitForFunction(() => navigator.serviceWorker.controller?.scriptURL.endsWith('/sw.js'))
-      await page.reload()
-      assert.equal(await page.evaluate(async () => {
-        const [icon, health] = await Promise.all([fetch('/icon-192.png'), fetch('/api/health')])
-        return icon.ok && health.ok && !(await caches.match('/api/health'))
-      }), true)
-      await page.context().setOffline(true)
-      assert.equal((await page.reload()).fromServiceWorker(), true)
-      assert.equal(await page.evaluate(async () => {
-        const icon = await fetch('/icon-192.png')
-        const healthAvailable = await fetch('/api/health').then(() => true, () => false)
-        const shellCached = Boolean(await caches.match('/'))
-        return icon.ok && shellCached && !healthAvailable
-      }), true)
-    } finally { await page.close() }
+      await page.locator('.model-pill').waitFor()
+
+      // Seed legacy caches + an unrelated cache, unregister and re-register SW to simulate upgrade from v1/v2.
+      await page.evaluate(async () => {
+        const regs = await navigator.serviceWorker.getRegistrations()
+        await Promise.all(regs.map(reg => reg.unregister()))
+        await caches.open('cockpit-lite-shell-1')
+        await caches.open('cockpit-lite-shell-2')
+        await caches.open('unrelated-keep-cache')
+      })
+
+      const authRequests = []
+      page.on('request', req => {
+        if (new URL(req.url()).pathname === '/api/auth/me') authRequests.push(req.url())
+      })
+
+      // Reload `/` -> SW activates, purges `cockpit-lite-shell-*`, and navigation is NOT intercepted by SW.
+      const reloadResponse = await page.reload()
+      assert.equal(reloadResponse.status(), 200)
+      assert.equal(reloadResponse.fromServiceWorker(), false)
+      await page.waitForFunction(() => navigator.serviceWorker.controller?.scriptURL.endsWith('/sw.js'))
+      await page.locator('.model-pill').waitFor()
+      assert.ok(authRequests.length >= 1, 'GET /api/auth/me must fire after GET /')
+
+      // Confirm legacy shell caches were deleted and unrelated cache preserved, and second reload also bypasses SW fetch.
+      const remainingCaches = await page.evaluate(async () => {
+        const keys = await caches.keys()
+        await caches.delete('unrelated-keep-cache')
+        return keys
+      })
+      assert.deepEqual(remainingCaches, ['unrelated-keep-cache'])
+
+      // Second reload with active SW: still no fetch interception and `/api/auth/me` fires immediately.
+      authRequests.length = 0
+      const secondReload = await page.reload()
+      assert.equal(secondReload.status(), 200)
+      assert.equal(secondReload.fromServiceWorker(), false)
+      await page.locator('.model-pill').waitFor()
+      assert.ok(authRequests.length >= 1, 'GET /api/auth/me must fire on subsequent PWA reloads')
+
+      // Deep link with `?chat=...` loads cleanly with active SW.
+      const chatLinkResponse = await page.goto(address + '/?chat=smoke-bridge')
+      assert.equal(chatLinkResponse.status(), 200)
+      assert.equal(chatLinkResponse.fromServiceWorker(), false)
+      await page.locator('.model-pill').waitFor()
+
+      // Offline -> online transition recovers cleanly on reload.
+      await context.setOffline(true)
+      const offlineFetchFailed = await page.evaluate(() => fetch('/api/health').then(() => false, () => true))
+      assert.equal(offlineFetchFailed, true)
+      await context.setOffline(false)
+      authRequests.length = 0
+      const recovered = await page.reload()
+      assert.equal(recovered.status(), 200)
+      assert.equal(recovered.fromServiceWorker(), false)
+      await page.locator('.model-pill').waitFor()
+      assert.ok(authRequests.length >= 1, 'GET /api/auth/me must fire after coming back online')
+    } finally {
+      await context.close()
+    }
   })
   await until(async () => (await readFile(`/proc/${server.pid}/task/${server.pid}/children`, 'utf8')).trim() === '')
   t.diagnostic(`release pid=${server.pid} after UI turns ${await memory()}`)
