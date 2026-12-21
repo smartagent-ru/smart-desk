@@ -8,6 +8,7 @@ export interface Capabilities {
   contextUsage: boolean
   delegates: boolean
   interruptTurn: boolean
+  steerTurn?: boolean
   nativeGoal: boolean
   goalPause?: boolean
   approvals: boolean
@@ -63,6 +64,7 @@ export interface DriverSession {
   events: AsyncIterable<DriverEvent>
   waitUntilIdle?(signal: AbortSignal): Promise<void>
   send(turn: TurnInput): Promise<void>
+  steer?(turnId: string, turn: TurnInput): Promise<void>
   interrupt(turnId: string): Promise<void>
   close(): Promise<void>
   replyToApproval?(requestId: string, decision: ApprovalDecision): Promise<void>

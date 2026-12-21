@@ -1,6 +1,6 @@
 import { bridgeRoute, sendLegacy } from '../adapters/legacy-bridge.js'
 import { createHash, randomUUID } from 'node:crypto'
-import type { ApprovalDecision, Driver, DriverEvent, DriverSession, GoalAction } from '../drivers/types.js'
+import type { ApprovalDecision, Driver, DriverEvent, DriverSession, GoalAction, TurnInput } from '../drivers/types.js'
 import { isMissingSessionMessage } from '../drivers/agy.js'
 import type { Account, Approval, Goal, ProcessProbe, Progress, Quote, Receipt, QueueView, Sender, ToolStep } from '../shared/protocol.js'
 import type { Attachments } from '../storage/attachments.js'
@@ -27,12 +27,15 @@ export type QueueWatchdogOptions = {
 export type Enqueue = {
   text: string; clientMessageId: string; attachments: string[]; quote: Quote | null; draftRevision?: number
   urgent?: boolean
+  preempt?: boolean
   attribution?: Sender
   metadata?: { sender?: string; replyAddress?: string }
 }
 type Segment = { id: number; native_id: string | null; driver: DriverName; profile_id: string; model: string | null
   selected_model: string | null; carry_text: string | null; carry_sent: number }
-type Active = { row: QueueRow; segment: Segment; nativeCompact: boolean; stopped: boolean; wait: AbortController; done: (end: End) => void; progress: Progress; steps: Map<string, ToolStep>; toolStarted: boolean }
+type Active = { row: QueueRow; segment: Segment; isCompact: boolean; nativeCompact: boolean; nativeId?: string;
+  stopped: boolean; preemptedByUrgent?: boolean; accumulatedText: string; wait: AbortController;
+  done: (end: End) => void; progress: Progress; steps: Map<string, ToolStep>; toolStarted: boolean }
 type End = Pick<Extract<DriverEvent, { type: 'turnEnd' }>, 'outcome' | 'text' | 'safeToRetry' | 'quotaExhausted' | 'failureKind' | 'toolSteps'>
 type ChatWorker = { running?: Promise<void>; session?: DriverSession; active?: Active; generation: number;
   sleep: Sleep; closing?: Promise<void>; opening?: Promise<DriverSession>; stream?: Promise<void>
@@ -108,6 +111,7 @@ export class Queue {
     // Keep idempotency keys issued before priority was added valid.
     const senderLabel = userById(this.db, user)?.displayName ?? this.config.displayNames[user] ?? user
     const attribution = input.attribution ?? (scheduledId ? { senderKind: 'human', senderLabel } : classifySender('user', text, senderLabel))
+    const shouldPreempt = urgent && (input.preempt ?? (user !== 'system' && attribution.senderKind !== 'script'))
     const fields = [text, quote, attachments, metadata]
     const hashed = input.attribution && input.attribution.senderKind !== 'human' ? [...fields, input.attribution] : fields
     const hash = createHash('sha256').update(JSON.stringify(urgent ? [...hashed, true] : hashed)).digest('hex')
@@ -133,7 +137,7 @@ export class Queue {
       if (known) {
         if (known.input_hash !== hash) throw new HttpError(409, 'clientMessageId already has different content')
         markSent(known.ticket)
-        return receipt(known)
+        return { receipt: receipt(known), inserted: false, row: known }
       }
       if (!text.trim() && !attachments.length) throw new HttpError(400, 'Message or attachment required')
       for (const id of attachments) {
@@ -160,11 +164,15 @@ export class Queue {
         this.hub.append(chatId, 'draft', draft, user)
       }
       markSent(ticket)
-      return receipt(this.get(ticket))
+      const created = this.get(ticket)
+      return { receipt: receipt(created), inserted: true, row: created }
     })
     this.hub.notify()
+    if (result.inserted && shouldPreempt && !result.row.bridge_source) {
+      this.deliverUrgent(chatId, result.row)
+    }
     this.kick(chatId)
-    return result
+    return result.receipt
   }
 
   snapshot(chatId: string, user: string, admin = false): QueueView {
@@ -516,6 +524,60 @@ export class Queue {
       this.workers.get(chatId) === worker) this.workers.delete(chatId)
   }
 
+  private deliverUrgent(chatId: string, urgentRow: QueueRow) {
+    if (this.stopping || !this.canDispatch(chatId)) return
+    const worker = this.workers.get(chatId)
+    const active = worker?.active
+    if (!worker?.running || !active) return
+    if (active.stopped || active.preemptedByUrgent || active.isCompact || active.row.urgent) return
+
+    void (async () => {
+      const session = worker.session
+      const nativeId = active.nativeId
+      if (session?.steer && nativeId) {
+        const input = messageById(this.db, urgentRow.message_id)
+        if (input) {
+          const attachments = attachmentIds(this.db, urgentRow.message_id).map(id => ({ id, path: this.files.path(id) }))
+          const turnInput: TurnInput = {
+            id: this.turnId(urgentRow),
+            messageId: urgentRow.message_id,
+            text: input.text,
+            quote: input.quote,
+            attachments
+          }
+          try {
+            await session.steer(nativeId, turnInput)
+            transaction(this.db, () => {
+              const current = this.get(urgentRow.ticket)
+              if (!current || current.status !== 'queued') return
+              const now = Date.now()
+              this.db.prepare(`UPDATE queue_items SET status='delivered',outcome='completed',started_at=?,finished_at=?,native_id=?
+                WHERE ticket=?`).run(now, now, nativeId, urgentRow.ticket)
+              this.db.prepare('UPDATE messages SET segment_id=? WHERE id=?').run(active.segment.id, urgentRow.message_id)
+              this.publish(this.get(urgentRow.ticket))
+              this.hub.append(chatId, 'queue', {})
+            })
+            this.hub.notify()
+            return
+          } catch {
+            // Fall through to preemption when native steer is rejected or fails.
+          }
+        }
+      }
+
+      if (this.stopping || worker.active !== active || active.stopped || active.preemptedByUrgent) return
+      if (this.get(urgentRow.ticket)?.status !== 'queued') return
+      active.preemptedByUrgent = true
+      active.stopped = true
+      active.wait.abort()
+      active.progress.action = 'Прерываю ход для срочного сообщения…'
+      active.progress.activeToolCount = 0
+      this.hub.append(chatId, 'progress', active.progress)
+      this.hub.notify()
+      await worker.session?.interrupt(this.turnId(active.row)).catch(() => {})
+    })()
+  }
+
   private kick(chatId: string) {
     if (this.stopping || !this.canDispatch(chatId)) return
     const worker = this.worker(chatId)
@@ -718,13 +780,14 @@ export class Queue {
         }
       }
       const { segment } = active
-      if (end.outcome === 'completed') this.consecutiveWatchdogStops.delete(chatId)
+      const effectiveOutcome = active.preemptedByUrgent ? 'interrupted' : end.outcome
+      if (effectiveOutcome === 'completed') this.consecutiveWatchdogStops.delete(chatId)
       const trailingDelta = this.takeDelta(worker)
       worker.active = undefined
       transaction(this.db, () => {
         if (trailingDelta) this.hub.append(chatId, 'delta', { ticket: row.ticket, text: trailingDelta })
         const item = this.get(row.ticket)
-        if (this.restartRecovery && end.outcome === 'interrupted' && item.status !== 'delivered') {
+        if (this.restartRecovery && !active.preemptedByUrgent && effectiveOutcome === 'interrupted' && item.status !== 'delivered') {
           this.db.prepare("UPDATE queue_items SET status='queued',outcome='pending',started_at=NULL,finished_at=NULL,retry_safe=1 WHERE ticket=?")
             .run(row.ticket)
           this.publish(this.get(row.ticket))
@@ -733,11 +796,11 @@ export class Queue {
         }
         const status = item.status === 'delivered' ? 'delivered' : 'uncertain'
         this.db.prepare('UPDATE queue_items SET status=?,outcome=?,finished_at=?,retry_safe=? WHERE ticket=?')
-          .run(status, end.outcome, Date.now(), Number(end.safeToRetry), row.ticket)
-        const answerText = end.text || (isCompact && end.outcome === 'completed' ? '✓ Контекст сжат' : '')
+          .run(status, effectiveOutcome, Date.now(), Number(!active.preemptedByUrgent && end.safeToRetry), row.ticket)
+        const answerText = end.text || (active.preemptedByUrgent ? active.accumulatedText : '') || (isCompact && effectiveOutcome === 'completed' ? '✓ Контекст сжат' : '')
         if (answerText || active.steps.size) this.saveAnswer(chatId, segment.id, answerText, [...active.steps.values()])
-        if (isCompact && end.outcome === 'completed') this.saveCompactSummary(chatId, row.message_id, end.text)
-        if (this.restartRecovery && status === 'delivered' && end.outcome === 'interrupted' && !end.text.trim()) {
+        if (isCompact && effectiveOutcome === 'completed') this.saveCompactSummary(chatId, row.message_id, end.text)
+        if (this.restartRecovery && !active.preemptedByUrgent && status === 'delivered' && effectiveOutcome === 'interrupted' && !end.text.trim()) {
           const resumeClientId = `restart-resume:${row.ticket}`
           const already = this.db.prepare('SELECT 1 FROM queue_items WHERE chat_id=? AND client_id=?').get(chatId, resumeClientId)
           if (!already) {
@@ -768,8 +831,8 @@ export class Queue {
     this.db.prepare('UPDATE messages SET segment_id=? WHERE id=?').run(segment.id, row.message_id)
     let done!: Active['done']
     const completed = new Promise<End>(resolve => { done = resolve })
-    const active: Active = { row, segment, nativeCompact: false, stopped: false, wait: new AbortController(), done,
-      progress, steps: new Map(), toolStarted: false }
+    const active: Active = { row, segment, isCompact, nativeCompact: false, stopped: false, accumulatedText: '',
+      wait: new AbortController(), done, progress, steps: new Map(), toolStarted: false }
     worker.active = active
     this.hub.append(chatId, 'progress', progress)
     this.hub.notify()
@@ -990,6 +1053,7 @@ export class Queue {
     }
     if (!active || event.turnId !== this.turnId(active.row)) return
     if (event.type === 'accepted') {
+      if (event.nativeId) active.nativeId = event.nativeId
       transaction(this.db, () => {
         this.db.prepare("UPDATE queue_items SET status='delivered',native_id=? WHERE ticket=? AND attempt=?")
           .run(event.nativeId ?? null, active.row.ticket, active.row.attempt)
@@ -1004,6 +1068,7 @@ export class Queue {
         active.progress.action = 'Пишет ответ…'
         this.hub.append(chatId, 'progress', active.progress)
       }
+      active.accumulatedText += event.text
       worker.delta += event.text
       worker.flush ??= setTimeout(() => {
         worker.flush = undefined

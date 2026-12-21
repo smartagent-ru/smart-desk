@@ -12,7 +12,7 @@ import { cliEnv, DriverEvents, isImageAttachment, promptText, Stdio, type JsonFr
 import type { ApprovalDecision, Capabilities, Driver, DriverSession, GoalAction, NativeSession, SessionSpec, TurnInput } from './types.js'
 
 export const codexCapabilities: Capabilities = { lifecycle: 'shared-process', resume: true, images: true,
-  contextUsage: true, delegates: false, interruptTurn: true, nativeGoal: true, approvals: true, goalPause: true }
+  contextUsage: true, delegates: false, interruptTurn: true, steerTurn: true, nativeGoal: true, approvals: true, goalPause: true }
 const approvals = new Set(['item/commandExecution/requestApproval', 'item/fileChange/requestApproval',
   'item/permissions/requestApproval'])
 const exec = promisify(execFile)
@@ -243,13 +243,17 @@ class CodexSession implements DriverSession {
     if (!this.ended) this.output.emit({ type: 'account', account })
   }
 
+  private buildInput(input: TurnInput) {
+    const text = promptText(input)
+    return [...(text ? [{ type: 'text', text }] : []),
+      ...input.attachments.filter(isImageAttachment).map(({ path }) => ({ type: 'localImage', path }))]
+  }
+
   send(input: TurnInput) {
     if (this.active || this.ended || this.closing) throw new Error('Codex thread is unavailable')
     const turn = this.active = { ...newTurn(), inputId: input.id }
     turn.compact = input.text.trim() === '/compact' && !input.quote && !input.attachments.length
-    const text = promptText(input)
-    const blocks = [...(text ? [{ type: 'text', text }] : []),
-      ...input.attachments.filter(isImageAttachment).map(({ path }) => ({ type: 'localImage', path }))]
+    const blocks = this.buildInput(input)
     const request = turn.compact ? this.connection.request('thread/compact/start', { threadId: this.threadId })
       : this.connection.request('turn/start', { threadId: this.threadId, input: blocks,
         clientUserMessageId: input.id, model: this.spec.model, effort: this.spec.effort })
@@ -268,6 +272,23 @@ class CodexSession implements DriverSession {
       for (const frame of frames) this.frame(frame)
     })
     return this.starting
+  }
+
+  async steer(turnId: string, turn: TurnInput): Promise<void> {
+    if (this.ended || this.closing) throw new Error('Codex thread is unavailable')
+    if (this.starting) await this.starting
+    const active = this.active
+    if (!active || !this.threadId) throw new Error('No active Codex turn to steer')
+    if (active.compact) throw new Error('Cannot steer compact turn')
+    const expectedTurnId = active.nativeId
+    if (!expectedTurnId || (turnId !== expectedTurnId && turnId !== active.inputId)) {
+      throw new Error('Active Codex turn does not match')
+    }
+    await this.connection.request('turn/steer', {
+      threadId: this.threadId,
+      expectedTurnId,
+      input: this.buildInput(turn)
+    })
   }
 
   async interrupt(turnId: string) {

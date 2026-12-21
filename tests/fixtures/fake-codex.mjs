@@ -6,7 +6,7 @@ import { createInterface } from 'node:readline'
 import { setTimeout as sleep } from 'node:timers/promises'
 
 const args = process.argv.slice(2)
-const methods = ['thread/start', 'thread/resume', 'thread/unsubscribe', 'turn/start', 'turn/interrupt',
+const methods = ['thread/start', 'thread/resume', 'thread/unsubscribe', 'turn/start', 'turn/steer', 'turn/interrupt',
   'thread/goal/set', 'thread/goal/get', 'thread/goal/clear', 'thread/compact/start']
 if (args.includes('generate-json-schema')) {
   const directory = args[args.indexOf('--out') + 1]
@@ -109,6 +109,16 @@ for await (const line of createInterface({ input: process.stdin })) {
       write({ id: requestId, method: 'item/commandExecution/requestApproval',
         params: { threadId, turnId: turn.id, command: 'fixture-action' } })
     } else if (text !== 'interrupt') finish(turn, 'completed')
+  } else if (method === 'turn/steer') {
+    const target = turns.get(params.expectedTurnId)
+    if (!target || target.threadId !== threadId || process.env.FAKE_CODEX_STEER_FAIL === '1') {
+      reject(id)
+    } else {
+      const steerText = (params.input?.[0]?.text ?? '').split('\n\nТекущее сообщение:\n').at(-1)
+      result(id, { turnId: target.id })
+      notify('item/agentMessage/delta', { threadId, turnId: target.id, delta: ' + Steer: ' + steerText })
+      if (steerText === 'finish') finish(target, 'completed')
+    }
   } else if (method === 'turn/interrupt' && turns.get(turnId)?.threadId === threadId) {
     result(id)
     finish(turns.get(turnId), 'interrupted')
