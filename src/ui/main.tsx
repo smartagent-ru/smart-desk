@@ -24,6 +24,7 @@ import {
   type DrawerHistoryController,
   type TouchPoint,
 } from './mobile-drawer'
+import { createLightboxHistoryController, type LightboxHistoryController, type LightboxImage } from './lightbox'
 import './styles.css'
 
 type Theme = 'auto' | 'light' | 'dark'
@@ -257,7 +258,14 @@ function Workspace({ account, signOut, refreshAccount }: {
     if (modelList.current) modelList.current.scrollTop = 0
   }
   const [context, setContext] = useState(false)
-  const [image, setImage] = useState<string | null>(null)
+  const [image, setImage] = useState<LightboxImage | null>(null)
+  const imageRef = useRef(image)
+  imageRef.current = image
+  const prevImageOpenRef = useRef(false)
+  const lightboxHistory = useRef<LightboxHistoryController | null>(null)
+  if (!lightboxHistory.current) {
+    lightboxHistory.current = createLightboxHistoryController(window.history)
+  }
   const [theme, setTheme] = useState<Theme>(() =>
     themes.find(([value]) => value === localStorage.getItem(`cockpit.theme:${user}`))?.[0] ?? 'auto')
   const [bridgeFailure, setBridgeFailure] = useState<Receipt>()
@@ -972,8 +980,19 @@ function Workspace({ account, signOut, refreshAccount }: {
       drawerHistory.current!.onDrawerClose()
     }
   }, [drawer])
+  const lightboxOpen = Boolean(image)
+  useEffect(() => {
+    const prev = prevImageOpenRef.current
+    prevImageOpenRef.current = lightboxOpen
+    if (!prev && lightboxOpen) {
+      lightboxHistory.current!.onOpen()
+    } else if (prev && !lightboxOpen) {
+      lightboxHistory.current!.onClose()
+    }
+  }, [lightboxOpen])
   useEffect(() => {
     const onPopState = () => {
+      if (lightboxHistory.current!.onPopState(Boolean(imageRef.current), () => setImage(null))) return
       drawerHistory.current!.onPopState(drawerRef.current, () => {
         setDrawer(false)
         chatsTrigger.current?.focus()
@@ -2521,10 +2540,20 @@ function Workspace({ account, signOut, refreshAccount }: {
         </div>}
     </Modal>}
 
-    {image && <div class="lightbox" role="dialog" aria-modal="true" aria-label="Просмотр изображения">
-      <div class="lightbox__bar"><span class="lightbox__caption">Вложение</span>
-        <button class="icon-btn lightbox__close" aria-label="Закрыть просмотр" title="Закрыть" onClick={() => setImage(null)}><Icon name="close" /></button></div>
-      <div class="lightbox__stage"><img src={imageUrl(image)} alt="Увеличенное изображение" /></div>
+    {image && <div class="lightbox" role="dialog" aria-modal="true" aria-label="Просмотр изображения"
+      onClick={event => { if (event.target === event.currentTarget) setImage(null) }}>
+      <div class="lightbox__bar">
+        <span class="lightbox__caption" title={image.alt}>{image.alt || 'Изображение'}</span>
+        <div class="lightbox__actions">
+          {image.downloadUrl && <a class="lightbox__btn lightbox__download" href={image.downloadUrl} download
+            aria-label="Скачать изображение" title="Скачать">Скачать</a>}
+          <button type="button" class="lightbox__btn lightbox__close" aria-label="Закрыть просмотр" title="Закрыть"
+            onClick={() => setImage(null)}><span aria-hidden="true">✕</span><span>Закрыть</span></button>
+        </div>
+      </div>
+      <div class="lightbox__stage" onClick={event => { if (event.target === event.currentTarget) setImage(null) }}>
+        <img src={image.src} alt={image.alt || 'Увеличенное изображение'} />
+      </div>
     </div>}
     {chatContextMenu && (() => {
       const target = chats.find(entry => entry.id === chatContextMenu.chatId)

@@ -11,7 +11,7 @@ export type UserPatch = Partial<Omit<NewUser, 'username'>> & { disabled?: boolea
 
 export type QueueStatus = 'queued' | 'dispatching' | 'delivered' | 'uncertain' | 'cancelled'
 export type TurnOutcome = 'pending' | 'completed' | 'failed' | 'interrupted'
-export const absoluteFilePath = /(?<![\p{L}\p{N}_:/.-])\/(?:var|tmp|etc|opt|srv|home|root|usr)\/[^\s<>()"'\x60]+/u
+export const absoluteFilePath = /(?<![\p{L}\p{N}_:/.-])\/(?:var|tmp|etc|opt|srv|home|root|usr|nvme)\/[^\s<>()"'\x60]+/u
 export function fileLinkPath(href: string) {
   try {
     const url = new URL(href)

@@ -954,8 +954,10 @@ export async function createServer(config: Config, driver?: Driver) {
       for (const chat of candidates) {
         if (linked) break
         if (!canAccessChat(account, chat)) continue
-        if (chat.senderSource === path || Array.from(chat.text.matchAll(reference)).some(([link]) =>
-          (link.startsWith('file://') ? fileLinkPath(link) : link) === path)) {
+        if (chat.senderSource === path || Array.from(chat.text.matchAll(reference)).some(([link]) => {
+          const resolved = link.startsWith('file://') ? fileLinkPath(link) : link
+          return resolved === path || resolved?.replace(/[.,!?;:]+$/, '') === path
+        })) {
           linked = true
           break
         }

@@ -1,9 +1,11 @@
 import { Marked } from 'marked'
-import { useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks'
-import { absoluteFilePath, fileLinkPath } from '../shared/protocol'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'preact/hooks'
+import { absoluteFilePath } from '../shared/protocol'
 import { estimateProgress } from '../core/activity'
 import type { AttachmentInfo, HistoryMessage, LiveStatus, ProcessProbe, Receipt } from '../shared/protocol'
 import { imageUrl } from './api'
+import { extractLocalImagePaths, isImagePath, resolveLocalFileHref } from './inline-images'
+import type { LightboxImage } from './lightbox'
 
 const paths = {
   menu: 'M3.5 5.5h13M3.5 10h13M3.5 14.5h9',
@@ -88,9 +90,14 @@ const escape = (text: string) => text.replace(/[&<>"']/g, char =>
 const plainLink = new RegExp(`https?://[^\\s<>()"'\\x60]+|${absoluteFilePath.source}`, 'gu')
 export const fileUrl = (path: string) => '/api/files?' + new URLSearchParams({ path })
 function fileReference(path: string, label: string) {
-  const url = escape(fileUrl(path))
+  const rawUrl = fileUrl(path)
+  const url = escape(rawUrl)
   const fullPath = escape(path)
-  return `<span class="file-reference"><a href="${url}" target="_blank" rel="noopener noreferrer" title="${fullPath}">${label}</a>` +
+  const name = path.split('/').filter(Boolean).at(-1) ?? path
+  const lightboxAttrs = isImagePath(path)
+    ? ` data-lightbox-src="${url}" data-lightbox-alt="${escape(name)}" data-lightbox-download="${url}&amp;download=1"`
+    : ''
+  return `<span class="file-reference"><a href="${url}" target="_blank" rel="noopener noreferrer" title="${fullPath}"${lightboxAttrs}>${label}</a>` +
     `<a class="msg-action-btn" href="${url}&amp;download=1" download aria-label="Скачать файл" title="Скачать файл"><span aria-hidden="true">⬇</span></a>` +
     `<button type="button" class="msg-action-btn" data-copy-path="${fullPath}" aria-label="Копировать путь" title="Копировать путь">` +
     '<svg viewBox="0 0 20 20" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linejoin="round" aria-hidden="true">' +
@@ -105,7 +112,7 @@ function plainText(value: string) {
   for (const match of value.matchAll(plainLink)) {
     const raw = match[0]
     const web = raw.startsWith('http')
-    const link = web ? raw.replace(/[.,!?;:]+$/, '') : raw
+    const link = raw.replace(/[.,!?;:]+$/, '')
     html += escape(value.slice(offset, match.index))
     html += web ? webLink(link, escape(link)) : fileReference(link, escape(link))
     html += escape(raw.slice(link.length))
@@ -120,22 +127,42 @@ const markdown = new Marked({
     tokenizer(src) {
       if (this.lexer.state.inLink) return
       const match = absoluteFilePath.exec(src)
-      if (match?.index === 0) return { type: 'absolutePath', raw: match[0] }
+      if (match?.index === 0) {
+        const clean = match[0].replace(/[.,!?;:]+$/, '')
+        return { type: 'absolutePath', raw: clean }
+      }
     },
     renderer(token) { return fileReference(token.raw, escape(token.raw)) }
   }],
   renderer: {
     html(token) { return escape(token.raw) },
-    image(token) { return escape(token.text) },
-    link(token) {
-      const title = this.parser.parseInline(token.tokens)
+    image(token) {
+      const alt = token.text?.trim() || ''
+      const localPath = resolveLocalFileHref(token.href)
+      if (localPath) {
+        const name = localPath.split('/').filter(Boolean).at(-1) ?? localPath
+        return fileReference(localPath, escape(alt || name))
+      }
       try {
         const url = new URL(token.href)
-        const path = fileLinkPath(url.href)
-        if (path) {
-          const name = path.split('/').filter(Boolean).at(-1) ?? path
-          return fileReference(path, escape(name))
+        if (url.protocol === 'https:' || url.protocol === 'http:') {
+          const safeUrl = escape(url.href)
+          const safeAlt = escape(alt || url.href)
+          return `<a href="${safeUrl}" target="_blank" rel="noopener noreferrer" referrerpolicy="no-referrer" data-lightbox-src="${safeUrl}" data-lightbox-alt="${safeAlt}">${safeAlt}</a>`
         }
+      } catch { /* malformed or relative image */ }
+      return escape(token.text)
+    },
+    link(token) {
+      const title = this.parser.parseInline(token.tokens)
+      const localPath = resolveLocalFileHref(token.href)
+      if (localPath) {
+        const name = localPath.split('/').filter(Boolean).at(-1) ?? localPath
+        const label = token.href.startsWith('file:') ? escape(name) : (title || escape(name))
+        return fileReference(localPath, label)
+      }
+      try {
+        const url = new URL(token.href)
         if (url.protocol === 'https:' || url.protocol === 'http:') {
           return webLink(url.href, title)
         }
@@ -160,23 +187,36 @@ const markdown = new Marked({
     }
   }
 })
-function LinkedText({ value, copy, rich = false, path = false }: {
-  value: string; copy: (value: string) => void; rich?: boolean; path?: boolean
+export function renderMessageHtml(value: string, rich = false, path = false): string {
+  return path ? fileReference(value, escape(value)) : rich ? markdown.parse(value, { async: false }) : plainText(value)
+}
+
+function LinkedText({ value, copy, showImage, rich = false, path = false }: {
+  value: string; copy: (value: string) => void; showImage?: (image: LightboxImage) => void; rich?: boolean; path?: boolean
 }) {
   return <div class="msg__text" onClick={event => {
-    const button = (event.target as Element).closest('[data-copy-code]')
+    const target = event.target as Element
+    const button = target.closest('[data-copy-code]')
     if (button) copy(button.closest('.code-block')?.querySelector('code')?.textContent ?? '')
-    const file = (event.target as Element).closest<HTMLElement>('[data-copy-path]')
+    const file = target.closest<HTMLElement>('[data-copy-path]')
     if (file?.dataset.copyPath) copy(file.dataset.copyPath)
-  }} dangerouslySetInnerHTML={{ __html: path ? fileReference(value, escape(value)) :
-    rich ? markdown.parse(value, { async: false }) : plainText(value) }} />
+    const lightboxLink = target.closest<HTMLElement>('[data-lightbox-src]')
+    if (lightboxLink?.dataset.lightboxSrc && showImage && !event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey && event.button === 0) {
+      event.preventDefault()
+      showImage({
+        src: lightboxLink.dataset.lightboxSrc,
+        alt: lightboxLink.dataset.lightboxAlt || lightboxLink.textContent?.trim() || 'Изображение',
+        downloadUrl: lightboxLink.dataset.lightboxDownload || undefined,
+      })
+    }
+  }} dangerouslySetInnerHTML={{ __html: renderMessageHtml(value, rich, path) }} />
 }
 
 const collapseMinChars = 3500
 const collapseMinHeight = 1100
 
-function MessageBody({ entry, copy, expanded, toggleExpanded }: {
-  entry: HistoryMessage; copy: (text: string) => void; expanded: boolean; toggleExpanded: () => void
+function MessageBody({ entry, copy, showImage, expanded, toggleExpanded }: {
+  entry: HistoryMessage; copy: (text: string) => void; showImage: (image: LightboxImage) => void; expanded: boolean; toggleExpanded: () => void
 }) {
   const content = useRef<HTMLDivElement>(null)
   const [long, setLong] = useState(false)
@@ -198,7 +238,7 @@ function MessageBody({ entry, copy, expanded, toggleExpanded }: {
       }
     }}>
       <div class="msg__body-content" ref={content}>
-        <LinkedText value={entry.text} copy={copy} rich={entry.role === 'assistant'} />
+        <LinkedText value={entry.text} copy={copy} showImage={showImage} rich={entry.role === 'assistant'} />
       </div>
     </div>
     {long && <button type="button" class="text-btn msg__body-toggle" aria-controls={bodyId}
@@ -232,9 +272,12 @@ export function fileLabel(id: string, info?: AttachmentInfo) {
 
 export function Message({ entry, jump, reply, retry, showImage, copy, copyLink, read, expanded, toggleExpanded, speak, speaking }: {
   entry: HistoryMessage; jump: (id: string) => void; reply?: (entry: HistoryMessage) => void
-  retry?: (entry: Receipt) => void; showImage: (id: string) => void; copy: (text: string) => void; copyLink: (id: string) => void
+  retry?: (entry: Receipt) => void; showImage: (image: LightboxImage) => void; copy: (text: string) => void; copyLink: (id: string) => void
   read: boolean; expanded: boolean; toggleExpanded: () => void; speak: () => void; speaking: boolean
 }) {
+  const [brokenPaths, setBrokenPaths] = useState<Record<string, true>>({})
+  const inlineImages = useMemo(() => (entry.text ? extractLocalImagePaths(entry.text) : []), [entry.text])
+  const visibleInlineImages = inlineImages.filter(path => !brokenPaths[path])
   const kind = entry.senderKind
   const label = {
     human: entry.senderLabel || 'Вы', agent: 'Агент',
@@ -244,7 +287,7 @@ export function Message({ entry, jump, reply, retry, showImage, copy, copyLink, 
       class={`msg msg--${kind === 'human' ? 'user' : kind === 'agent' ? 'assistant' : kind}${speaking ? ' is-speaking' : ''}`}>
     <div class="msg__meta-top"><span class="msg__author">{label}</span>
       {kind === 'script' && entry.senderSource && <div class="msg__sender-source">
-        <LinkedText value={entry.senderSource} copy={copy} path={entry.senderSource.startsWith('/')} />
+        <LinkedText value={entry.senderSource} copy={copy} showImage={showImage} path={entry.senderSource.startsWith('/')} />
       </div>}
       <time dateTime={new Date(entry.createdAt).toISOString()}>{messageTime(entry.createdAt)}</time></div>
     <div class="msg__bubble">
@@ -253,12 +296,32 @@ export function Message({ entry, jump, reply, retry, showImage, copy, copyLink, 
           <span class="msg-quote__author">Цитата</span><span class="msg-quote__snippet">{entry.quote.text}</span>
         </span>
       </button>}
-      {entry.text && <MessageBody entry={entry} copy={copy} expanded={expanded} toggleExpanded={toggleExpanded} />}
-      {entry.attachments.map(id => isImageId(id) ? <button key={id} class="msg-image-btn" onClick={() => showImage(id)}
-        aria-label="Открыть изображение"><img src={imageUrl(id)} alt="Вложение" loading="lazy" /></button> :
-        <a key={id} href={imageUrl(id)} class="file-card" download>
-          <span aria-hidden="true">▤</span><span>{fileLabel(id, entry.attachmentInfo?.find(file => file.id === id))}</span>
-        </a>)}
+      {entry.text && <MessageBody entry={entry} copy={copy} showImage={showImage} expanded={expanded} toggleExpanded={toggleExpanded} />}
+      {entry.attachments.map(id => {
+        const info = entry.attachmentInfo?.find(file => file.id === id)
+        if (isImageId(id)) {
+          const src = imageUrl(id)
+          const alt = info?.name || 'Вложение'
+          return <button key={id} type="button" class="msg-image-btn" onClick={() => showImage({ src, alt, downloadUrl: src })}
+            aria-label="Открыть изображение"><img src={src} alt={alt} loading="lazy" decoding="async" /></button>
+        }
+        return <a key={id} href={imageUrl(id)} class="file-card" download>
+          <span aria-hidden="true">▤</span><span>{fileLabel(id, info)}</span>
+        </a>
+      })}
+      {visibleInlineImages.length > 0 && <div class={`msg__attachments${visibleInlineImages.length > 1 ? ' msg__attachments--grid' : ''}`}>
+        {visibleInlineImages.map(path => {
+          const src = fileUrl(path)
+          const downloadUrl = `${src}&download=1`
+          const name = path.split('/').filter(Boolean).at(-1) ?? path
+          return <button key={path} type="button" class="msg-image-btn"
+            onClick={() => showImage({ src, alt: name, downloadUrl })}
+            aria-label={`Открыть изображение ${name}`} title={path}>
+            <img src={src} alt={name} loading="lazy" decoding="async"
+              onError={() => setBrokenPaths(prev => (prev[path] ? prev : { ...prev, [path]: true }))} />
+          </button>
+        })}
+      </div>}
       {(entry.receipt || read) && <div class="msg__status-inline">
         {entry.receipt && <ReceiptView receipt={entry.receipt} retry={retry} />}
         {read && <span class="msg__read">✓ Прочитано</span>}

@@ -1747,6 +1747,22 @@ textarea:focus-visible,
 }
 
 /* Вложение-картинка */
+.msg__attachments {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--sp-2);
+  margin-top: 10px;
+}
+
+.msg__attachments .msg-image-btn {
+  margin-top: 0;
+}
+
+.msg__attachments--grid .msg-image-btn {
+  flex: 1 1 180px;
+  max-width: min(100%, 260px);
+}
+
 .msg-image-btn {
   display: block;
   margin-top: 10px;
@@ -1756,6 +1772,7 @@ textarea:focus-visible,
   border: 1px solid var(--border);
   max-width: min(100%, 360px);
   background: var(--bg-surface);
+  cursor: zoom-in;
   transition: transform 0.15s ease, border-color 0.15s ease;
 }
 
@@ -2745,7 +2762,7 @@ textarea:focus-visible,
   position: fixed;
   inset: 0;
   z-index: 100;
-  background: rgba(10, 12, 18, 0.9);
+  background: rgba(10, 12, 18, 0.92);
   display: flex;
   flex-direction: column;
 }
@@ -2754,21 +2771,65 @@ textarea:focus-visible,
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: var(--sp-3) var(--sp-4);
+  gap: var(--sp-3);
+  padding: max(var(--sp-3), env(safe-area-inset-top)) var(--sp-4) var(--sp-3);
   color: #ECEEF3;
+  flex: none;
 }
 
 .lightbox__caption {
-  font-size: 13px;
+  font-size: 14px;
   font-weight: 500;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.lightbox__actions {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  flex: none;
+}
+
+.lightbox__btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-width: 44px;
+  min-height: 44px;
+  padding: 0 var(--sp-4);
+  border-radius: var(--r-md);
+  font-size: 14px;
+  font-weight: 600;
+  text-decoration: none;
+  cursor: pointer;
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  background: rgba(255, 255, 255, 0.12);
+  color: #FFFFFF;
+  transition: background 0.15s ease, border-color 0.15s ease;
+}
+
+.lightbox__btn:hover {
+  background: rgba(255, 255, 255, 0.22);
+  border-color: rgba(255, 255, 255, 0.36);
+  color: #FFFFFF;
+}
+
+.lightbox__btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
 }
 
 .lightbox__close {
-  color: #ECEEF3;
+  background: rgba(255, 255, 255, 0.18);
+  color: #FFFFFF;
 }
 
 .lightbox__close:hover {
-  background: rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.28);
   color: #FFFFFF;
 }
 
@@ -2777,15 +2838,18 @@ textarea:focus-visible,
   display: flex;
   align-items: center;
   justify-content: center;
-  padding: var(--sp-4);
+  padding: var(--sp-3) var(--sp-4) max(var(--sp-4), env(safe-area-inset-bottom));
   min-height: 0;
+  cursor: zoom-out;
 }
 
 .lightbox__stage img {
   max-width: 100%;
   max-height: 100%;
+  object-fit: contain;
   border-radius: var(--r-lg);
   box-shadow: var(--shadow-lg);
+  cursor: default;
 }
 
 /* Тост */
