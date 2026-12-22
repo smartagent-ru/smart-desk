@@ -6,7 +6,7 @@ import { loadConfig } from '../src/core/config.js'
 import { createServer } from '../src/server/index.js'
 import { createChat } from '../src/storage/history.js'
 import { Users } from '../src/storage/users.js'
-import { renderMessageHtml } from '../src/ui/components.js'
+import { isImageAttachment, renderMessageHtml } from '../src/ui/components.js'
 import { extractLocalImagePaths, isImagePath, resolveLocalFileHref } from '../src/ui/inline-images.js'
 import { createLightboxHistoryController, isLightboxHistoryState } from '../src/ui/lightbox.js'
 import { createDrawerHistoryController, isDrawerHistoryState, type DrawerHistoryLike } from '../src/ui/mobile-drawer.js'
@@ -193,6 +193,17 @@ test('lightbox history does not conflict with mobile-drawer history', () => {
   assert.equal(drawerOpen, false)
   drawer.onDrawerClose()
   assert.equal(fake.getIndex(), 0)
+})
+
+test('isImageAttachment detects images by id extension, mime type, or file name', () => {
+  assert.equal(isImageAttachment('abc123.png'), true)
+  assert.equal(isImageAttachment('abc123.JPEG'), true)
+  assert.equal(isImageAttachment('abc123.webp'), true)
+  assert.equal(isImageAttachment('abc123.gif'), true)
+  assert.equal(isImageAttachment('abc123.bin', { id: 'abc123.bin', mime: 'image/png', size: 12, name: null }), true)
+  assert.equal(isImageAttachment('abc123.bin', { id: 'abc123.bin', mime: 'application/octet-stream', size: 12, name: 'photo.jpg' }), true)
+  assert.equal(isImageAttachment('abc123.txt', { id: 'abc123.txt', mime: 'text/plain', size: 12, name: 'notes.txt' }), false)
+  assert.equal(isImageAttachment('abc123.pdf'), false)
 })
 
 test('GET /api/files authorizes restricted user for images referenced in all 4 formats', async (t: TestContext) => {

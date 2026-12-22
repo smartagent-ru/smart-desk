@@ -266,6 +266,10 @@ function ReceiptView({ receipt, retry }: { receipt: Receipt; retry?: (receipt: R
 }
 export function isImageId(id: string) { return /\.(?:png|jpe?g|gif|webp)$/i.test(id) }
 
+export function isImageAttachment(id: string, info?: AttachmentInfo) {
+  return isImageId(id) || Boolean(info?.mime?.startsWith('image/')) || Boolean(info?.name && isImageId(info.name))
+}
+
 export function fileLabel(id: string, info?: AttachmentInfo) {
   return info?.name ?? `Документ · ${id.split('.').at(-1)?.toUpperCase()}`
 }
@@ -299,7 +303,7 @@ export function Message({ entry, jump, reply, retry, showImage, copy, copyLink, 
       {entry.text && <MessageBody entry={entry} copy={copy} showImage={showImage} expanded={expanded} toggleExpanded={toggleExpanded} />}
       {entry.attachments.map(id => {
         const info = entry.attachmentInfo?.find(file => file.id === id)
-        if (isImageId(id)) {
+        if (isImageAttachment(id, info)) {
           const src = imageUrl(id)
           const alt = info?.name || 'Вложение'
           return <button key={id} type="button" class="msg-image-btn" onClick={() => showImage({ src, alt, downloadUrl: src })}

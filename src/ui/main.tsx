@@ -3,7 +3,7 @@ import { createPortal } from 'preact/compat'
 import { useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks'
 import type { Approval, AttachmentInfo, ChatSummary, DelegateRun, Draft, Folder, Goal, HistoryMessage, HistoryPage, JumpMode, LiveEvent, ProcessProbe, ProcessState, Progress, QueueView, QuotaWindow, Receipt, ScheduledMessage, Usage, UserProfile } from '../shared/protocol'
 import { api, ApiError, imageUrl, type Profile } from './api'
-import { chatTime, date, DelegateGear, duration, fileLabel, fileUrl, Icon, isImageId, Message, MiniProgress, ProgressBar, time } from './components'
+import { chatTime, date, DelegateGear, duration, fileLabel, fileUrl, Icon, isImageAttachment, isImageId, Message, MiniProgress, ProgressBar, time } from './components'
 import { Drafts, emptyDraft } from './drafts'
 import { AccountQuotas, AnchoredPopover, BulkModels, ChatControls, FolderControls, Modal, ScheduleControls, WaitingQueue } from './wave-controls'
 import { Login, roleLabels, UserManager } from './accounts'
@@ -1347,7 +1347,7 @@ function Workspace({ account, signOut, refreshAccount }: {
         setFilePreview({ chatId, url: image ? URL.createObjectURL(file) : null, name: file.name })
         const stored = await api.upload(file)
         if (!mounted.current) return
-        setAttachmentInfo(all => ({ ...all, [stored.id]: stored }))
+        setAttachmentInfo(all => ({ ...all, [stored.id]: stored.name ? stored : { ...stored, name: file.name || null } }))
         book.update(chatId, { attachments: [...new Set([...book.get(chatId).attachments, stored.id])] })
       }
     } finally {
@@ -2241,13 +2241,30 @@ function Workspace({ account, signOut, refreshAccount }: {
               {filePreview.url && <img src={filePreview.url} alt="Загружаемое изображение" />}
               <span class="composer-attach__name">{filePreview.name} · Загружаем</span>
             </div>}
-            {draft.attachments.map(attachment => <div key={attachment} class="composer-attach__item">
-              {isImageId(attachment) && <img src={imageUrl(attachment)} alt="Прикреплённое изображение" />}
-              <div class="composer-attach__info"><span class="composer-attach__name">{isImageId(attachment) ? 'Изображение' : fileLabel(attachment, attachmentInfo[attachment])}</span>
-                <span class="composer-attach__meta">Готово к отправке</span></div>
-              <button class="icon-btn icon-btn--xs" aria-label="Удалить вложение" title="Удалить вложение"
-                onClick={() => book.update(id, { attachments: draft.attachments.filter(value => value !== attachment) })}><Icon name="close" size={14} /></button>
-            </div>)}
+            {draft.attachments.map(attachment => {
+              const info = attachmentInfo[attachment]
+              const isImage = isImageAttachment(attachment, info)
+              const src = imageUrl(attachment)
+              const label = info?.name || (isImage ? 'Изображение' : fileLabel(attachment, info))
+              return <div key={attachment} class={`composer-attach__item${isImage ? ' composer-attach__item--image' : ''}`}>
+                {isImage ? <button type="button" class="composer-attach__preview" aria-label="Открыть изображение" title="Открыть изображение"
+                  onClick={() => setImage({ src, alt: info?.name || 'Изображение', downloadUrl: src })}>
+                  <img src={src} alt="Прикреплённое изображение" />
+                  <span class="composer-attach__info">
+                    <span class="composer-attach__name">{label}</span>
+                    <span class="composer-attach__meta">Готово к отправке</span>
+                  </span>
+                </button> : <div class="composer-attach__info">
+                  <span class="composer-attach__name">{fileLabel(attachment, info)}</span>
+                  <span class="composer-attach__meta">Готово к отправке</span>
+                </div>}
+                <button type="button" class="icon-btn icon-btn--xs" aria-label="Удалить вложение" title="Удалить вложение"
+                  onClick={event => {
+                    event.stopPropagation()
+                    book.update(id, { attachments: draft.attachments.filter(value => value !== attachment) })
+                  }}><Icon name="close" size={14} /></button>
+              </div>
+            })}
           </div>}
           {chat && <div class="composer__input-row">
             <textarea ref={input} class="composer__textarea" rows={1} placeholder="Написать сообщение агенту…"
