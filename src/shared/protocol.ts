@@ -62,7 +62,7 @@ export type HistoryPage = {
 }
 export type Draft = { text: string; quote: Quote | null; attachments: string[]; revision: number }
 export type Goal = { text: string; status: 'active' | 'paused' | 'completed' | 'blocked' | 'usageLimited' | 'budgetLimited'; updatedAt: number }
-export type Delegate = { id: string; title: string; status: 'running' | 'done' | 'failed'; messageId: string | null;
+export type Delegate = { id: string; title: string; status: 'running' | 'done' | 'failed' | 'interrupted'; messageId: string | null;
   startedAt: number; finishedAt: number | null; detail: string | null }
 export type DelegateItem = { id: string; title: string; summary?: string; kind?: string; engine?: string;
   startedAt?: number; status: 'running' | 'completed' | 'failed'; logPath?: string }

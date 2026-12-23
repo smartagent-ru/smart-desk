@@ -4,7 +4,7 @@ import { join } from 'node:path'
 import { test, type TestContext } from 'node:test'
 import {
   AgyFailover, agySnapshotAccount, evaluateAgyAccountQuota, isAccountBannedMessage, isAccountVerificationMessage,
-  isAgyFailoverError, isQuotaFailureMessage, isSnapshotAccountBlocked,
+  isAgyFailoverError, isQuotaFailureMessage, isSnapshotAccountBlocked, profileSupportsModel,
   selectAlternativeAgyProfile, selectInitialAgyProfile, shouldProactivelySwitchAccount
 } from '../src/core/agy-failover.js'
 import { loadConfig, type Profile } from '../src/core/config.js'
@@ -340,13 +340,128 @@ test('queue honors the off file for proactive and reactive failover', async t =>
   assert.deepEqual((await turns()).map(turn => turn.profile), ['default'])
 })
 
-test('a locked chat stays on its profile even when the turn fails due to quota', async t => {
+test('a locked chat stays on its profile on quota failure when no candidate supports its model', async t => {
   const { db, chat, send, finish, turns } = await queueFixture(t, 1.2)
   db.prepare('UPDATE chats SET router_locked=1 WHERE id=?').run(chat.id)
   const result = await finish(send('quota failure').ticket)
   assert.equal(result.attempt, 1)
   assert.equal(result.outcome, 'failed')
+  assert.equal(chatById(db, chat.id)?.profile_id, 'default')
+  assert.equal(chatById(db, chat.id)?.selected_model, 'gemini-4-neon')
   assert.deepEqual((await turns()).map(turn => turn.profile), ['default'])
+})
+
+test('a locked chat allows reactive agy failover to another live agy account supporting the same model and preserves it', async t => {
+  const { directory, clean } = await scratch()
+  t.after(clean)
+  const snapshotFile = join(directory, 'snapshot.json')
+  const log = join(directory, 'turns.ndjson')
+  const binary = join(directory, 'agy.mjs')
+  const configPath = join(directory, 'test.toml')
+
+  const accounts = [
+    account('345', 1.2, 92),
+    account('185', 85, 95),
+    account('635', 75, 90)
+  ]
+  await writeFile(snapshotFile, JSON.stringify({ accounts }))
+  await writeFile(binary, `#!${process.execPath}
+import { appendFileSync } from 'node:fs'
+import { createInterface } from 'node:readline'
+const profile = process.env.TEST_PROFILE
+const emit = frame => console.log(JSON.stringify(frame))
+emit({ event: 'init', conversation_id: 'native-' + profile })
+for await (const line of createInterface({ input: process.stdin })) {
+  const text = JSON.parse(line).message.content
+  appendFileSync(${JSON.stringify(log)}, JSON.stringify({ profile, text, args: process.argv.slice(2) }) + '\\n')
+  emit({ event: 'step_update', step_update: { step_type: 'user_input', state: 'DONE', step_index: 1 } })
+  const failed = text.includes('quota failure') && profile === 'default'
+  emit({ event: 'result', result: failed ? { status: 'ERROR', error: { code: 'RESOURCE_EXHAUSTED' } }
+    : { status: 'SUCCESS', response: 'answer from ' + profile } })
+}
+`, { mode: 0o700 })
+
+  // agy_185 has higher quota (85%) but only supports claude; agy_635 has default claude AND supports gemini in models.
+  await writeFile(configPath, `
+[quotas]
+file = ${JSON.stringify(snapshotFile)}
+format = "accounts-snapshot"
+
+[profiles.default]
+driver = "agy"
+model = "${gemini}"
+env = { HOME = "/fixture/345", TEST_PROFILE = "default" }
+
+[profiles.agy_185]
+driver = "agy"
+model = "${claude}"
+models = { "${claude}" = {} }
+env = { HOME = "/fixture/185", TEST_PROFILE = "agy_185" }
+
+[profiles.agy_635]
+driver = "agy"
+model = "${claude}"
+models = { "${claude}" = {}, "${gemini}" = {} }
+env = { HOME = "/fixture/635", TEST_PROFILE = "agy_635" }
+`)
+
+  const config = loadConfig({ COCKPIT_CONFIG: configPath, COCKPIT_DATA_DIR: directory,
+    COCKPIT_AUTH_MODE: 'proxy', COCKPIT_AGY_BIN: binary })
+  const db = openDb(':memory:')
+  const hub = new Hub(db)
+  const driver = new AgyDriver(binary)
+  const failover = new AgyFailover(config, {
+    AGY_FAILOVER_DISABLED: '0',
+    AGY_FAILOVER_OFF_FILE: join(directory, 'off'),
+    AGY_DIRECT_ACCOUNTS_PATH: join(directory, 'absent-pool.json')
+  })
+  const queue = new Queue(db, hub, new Attachments(db, directory),
+    { agy: driver, codex: driver, claude: driver, 'openai-compat': driver }, config, undefined, undefined, failover)
+  t.after(async () => { await queue.close(); hub.close(); db.close() })
+
+  const turns = async () => (await readFile(log, 'utf8').catch(() => '')).trim().split('\n').filter(Boolean)
+    .map(line => JSON.parse(line) as { profile: string; text: string; args: string[] })
+  const finish = (ticket: string) =>
+    until(() => db.prepare('SELECT attempt,outcome,status FROM queue_items WHERE ticket=? AND finished_at IS NOT NULL').get(ticket))
+
+  // Unit check for profileSupportsModel & requireModel filtering.
+  assert.equal(profileSupportsModel(config.profiles.agy_185, gemini), false)
+  assert.equal(profileSupportsModel(config.profiles.agy_635, gemini), true)
+  assert.equal(selectAlternativeAgyProfile({
+    profiles: Object.values(config.profiles),
+    snapshotAccounts: accounts,
+    currentProfileId: 'default',
+    model: gemini,
+    requireModel: true,
+    limits,
+    chatLoadByProfile: new Map()
+  })?.profileId, 'agy_635')
+
+  // Chat has router_locked=1 and selected_model=null (effective model = default's gemini).
+  const chat = createChat(db, { owner: 'alice', title: 'Locked Failover', profileId: 'default' })
+  db.prepare('UPDATE chats SET router_locked=1 WHERE id=?').run(chat.id)
+
+  // Proactive failover must NOT switch a locked chat when the turn succeeds.
+  const ok = queue.enqueue(chat.id, chat.owner, { text: 'normal turn', clientMessageId: 'normal', quote: null, attachments: [] })
+  assert.equal((await finish(ok.ticket)).outcome, 'completed')
+  assert.equal(chatById(db, chat.id)?.profile_id, 'default')
+
+  // Reactive failover on quota error MUST skip agy_185 (wrong model), switch to agy_635, and explicitly preserve gemini.
+  const fail = queue.enqueue(chat.id, chat.owner, { text: 'quota failure', clientMessageId: 'quota', quote: null, attachments: [] })
+  const res = await finish(fail.ticket)
+  assert.equal(res.outcome, 'completed')
+  assert.equal(res.attempt, 2)
+  const updated = chatById(db, chat.id)
+  assert.equal(updated?.profile_id, 'agy_635')
+  assert.equal(updated?.selected_model, gemini)
+  assert.equal(updated?.router_locked, 1)
+
+  const trace = await turns()
+  assert.deepEqual(trace.map(t => t.profile), ['default', 'default', 'agy_635'])
+  assert.deepEqual(trace[2].args.slice(-2), ['--model', gemini])
+  const latestSeg = db.prepare('SELECT profile_id,selected_model,writable FROM session_segments WHERE chat_id=? ORDER BY id DESC LIMIT 1')
+    .get(chat.id)
+  assert.deepEqual({ ...latestSeg }, { profile_id: 'agy_635', selected_model: gemini, writable: 1 })
 })
 
 test('POST /api/chats spreads default requests using current loads and honors explicit profiles and access', async t => {

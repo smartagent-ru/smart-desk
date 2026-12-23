@@ -11,7 +11,7 @@ import { userById } from '../storage/users.js'
 import { classifySender } from '../storage/senders.js'
 import { buildCarryText, refreshChatSummary, storeChatSummary } from '../storage/context.js'
 import { AgyFailover, agyChatLoad, agySnapshotAccount, evaluateAgyAccountQuota, isAgyFailoverError,
-  selectAlternativeAgyProfile } from './agy-failover.js'
+  profileSupportsModel, selectAlternativeAgyProfile } from './agy-failover.js'
 import { Sleep } from './sleep.js'
 import { HttpError } from './errors.js'
 import type { Hub } from './hub.js'
@@ -233,13 +233,20 @@ export class Queue {
 
   recover() {
     transaction(this.db, () => {
+      const now = Date.now()
       const interrupted = this.db.prepare(`SELECT * FROM queue_items
         WHERE started_at IS NOT NULL AND finished_at IS NULL`).all() as QueueRow[]
       for (const item of interrupted) {
         this.db.prepare(`UPDATE queue_items SET status=?,outcome='interrupted',finished_at=?
-          WHERE ticket=?`).run(item.status === 'delivered' ? 'delivered' : 'uncertain', Date.now(), item.ticket)
+          WHERE ticket=?`).run(item.status === 'delivered' ? 'delivered' : 'uncertain', now, item.ticket)
         this.publish(this.get(item.ticket))
         this.hub.append(item.chat_id, 'progress', null)
+      }
+      const runningDelegates = this.db.prepare(`SELECT chat_id, id FROM delegates WHERE status='running'`)
+        .all() as { chat_id: string; id: string }[]
+      if (runningDelegates.length) {
+        this.db.prepare(`UPDATE delegates SET status='interrupted', finished_at=? WHERE status='running'`).run(now)
+        for (const row of runningDelegates) this.hub.append(row.chat_id, 'delegate', { id: row.id })
       }
     })
     this.hub.notify()
@@ -924,9 +931,9 @@ export class Queue {
     return rotated.retry
   }
 
-  private canSwitchAgyProfile(chatId: string, worker: ChatWorker, profileId?: string) {
+  private canSwitchAgyProfile(chatId: string, worker: ChatWorker, profileId?: string, allowLocked = false) {
     const chat = chatById(this.db, chatId)
-    if (!chat || chat.deleted_at !== null || chat.router_locked || (profileId && chat.profile_id !== profileId) ||
+    if (!chat || chat.deleted_at !== null || (!allowLocked && chat.router_locked) || (profileId && chat.profile_id !== profileId) ||
       this.config.profiles[chat.profile_id]?.driver !== 'agy' || this.stopping || worker.active?.stopped ||
       worker.restarting || worker.controls || worker.background || worker.dependent.size || worker.approvals.size) return
     return chat
@@ -934,12 +941,13 @@ export class Queue {
 
   private async switchChatProfileForFailover(chatId: string, worker: ChatWorker, retryTicket?: string,
     excludeMessageId?: string, excludedProfileIds?: ReadonlySet<string>) {
-    const chat = this.canSwitchAgyProfile(chatId, worker)
+    const reactive = Boolean(retryTicket)
+    const chat = this.canSwitchAgyProfile(chatId, worker, undefined, reactive)
     if (!chat) return
     const snapshot = await this.agyFailover.snapshot()
     if (!snapshot) return
     const currentProfile = this.config.profiles[chat.profile_id]
-    const latest = this.canSwitchAgyProfile(chatId, worker, currentProfile.id)
+    const latest = this.canSwitchAgyProfile(chatId, worker, currentProfile.id, reactive)
     if (!latest || !this.agyFailover.isEnabled()) return
     const model = latest.selected_model ?? currentProfile.model
     const limits = this.agyFailover.limits
@@ -948,18 +956,29 @@ export class Queue {
     const username = userById(this.db, latest.owner)?.username ?? latest.owner
     const profiles = Object.values(this.config.profiles).filter(profile => !profile.users || profile.users.includes(username))
     const next = selectAlternativeAgyProfile({ ...snapshot, currentProfileId: currentProfile.id,
-      model: latest.selected_model, profiles, chatLoadByProfile: agyChatLoad(this.db), limits, excludedProfileIds })
+      model: latest.router_locked ? model : latest.selected_model,
+      requireModel: Boolean(latest.router_locked),
+      profiles, chatLoadByProfile: agyChatLoad(this.db), limits, excludedProfileIds })
     if (!next) return
     await this.closeSession(chatId, worker)
     const result = transaction(this.db, () => {
-      const currentChat = this.canSwitchAgyProfile(chatId, worker, currentProfile.id)
+      const currentChat = this.canSwitchAgyProfile(chatId, worker, currentProfile.id, reactive)
       if (!currentChat || !this.agyFailover.isEnabled()) return
-      const context = buildCarryText(this.db, chatId, { excludeMessageId })
       const target = this.config.profiles[next.profileId]
+      const currentModel = currentChat.selected_model ?? currentProfile.model ?? null
+      if (currentChat.router_locked && !profileSupportsModel(target, currentModel)) return
+      const context = buildCarryText(this.db, chatId, { excludeMessageId })
+      const preservedModel = currentChat.router_locked
+        ? currentModel
+        : (currentChat.selected_model ?? target.model ?? null)
       this.db.prepare('UPDATE session_segments SET writable=0 WHERE chat_id=? AND writable=1').run(chatId)
       this.db.prepare('DELETE FROM chat_usage WHERE chat_id=?').run(chatId)
-      this.createSegment(chatId, target.id, target.driver, currentChat.selected_model ?? target.model ?? null, context || null)
-      this.db.prepare('UPDATE chats SET profile_id=? WHERE id=?').run(target.id, chatId)
+      this.createSegment(chatId, target.id, target.driver, preservedModel, context || null)
+      if (currentChat.router_locked && preservedModel !== null && currentChat.selected_model !== preservedModel) {
+        this.db.prepare('UPDATE chats SET profile_id=?,selected_model=? WHERE id=?').run(target.id, preservedModel, chatId)
+      } else {
+        this.db.prepare('UPDATE chats SET profile_id=? WHERE id=?').run(target.id, chatId)
+      }
       let retry: QueueRow | undefined
       if (retryTicket) {
         this.db.prepare('UPDATE queue_items SET attempt=attempt+1 WHERE ticket=?').run(retryTicket)
@@ -1125,6 +1144,17 @@ export class Queue {
       worker.background = false
       worker.dependent.clear()
       worker.delegates.clear()
+      const runningDelegates = this.db.prepare(`SELECT id FROM delegates WHERE chat_id=? AND status='running'`)
+        .all(chatId) as { id: string }[]
+      if (runningDelegates.length) {
+        const now = Date.now()
+        transaction(this.db, () => {
+          this.db.prepare(`UPDATE delegates SET status='interrupted', finished_at=? WHERE chat_id=? AND status='running'`)
+            .run(now, chatId)
+          for (const row of runningDelegates) this.hub.append(chatId, 'delegate', { id: row.id })
+        })
+        this.hub.notify()
+      }
       if (worker.approvals.size) {
         worker.approvals.clear()
         this.ephemera(chatId, 'approval', [])

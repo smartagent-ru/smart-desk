@@ -10,12 +10,20 @@ type AgyAccount = Record<string, unknown> & {
 }
 type Selection = {
   model?: string | null
+  requireModel?: boolean
   profiles: readonly Profile[]
   snapshotAccounts: unknown[]
   directPool?: unknown[]
   chatLoadByProfile: ReadonlyMap<string, number>
   limits: AgyLimits
   excludedProfileIds?: ReadonlySet<string>
+}
+
+export function profileSupportsModel(profile: Profile, model: string | null | undefined): boolean {
+  if (!model) return true
+  if (profile.model === model) return true
+  if (profile.models.length > 0) return profile.models.some(entry => entry.id === model)
+  return false
 }
 
 const finitePct = (value: unknown) => typeof value === 'number' && Number.isFinite(value) ? value : null
@@ -61,6 +69,7 @@ function healthyProfiles(options: Selection) {
   const sharedMinWeeklyPct = options.limits.sharedMinWeeklyPct ?? defaultLimits.sharedMinWeeklyPct
   return options.profiles.flatMap(profile => {
     if (profile.driver !== 'agy' || options.excludedProfileIds?.has(profile.id)) return []
+    if (options.requireModel && !profileSupportsModel(profile, options.model)) return []
     const account = matchProfileAccount(snapshot, profile)
     const { weeklyPct, h5Pct, effectiveRemaining, shouldSwitch } =
       evaluateAgyAccountQuota(account, options.model ?? profile.model, options.limits)
